@@ -134,19 +134,6 @@ fn settled_os_observation_and_none_fallback_reuse_the_decision_instant() {
 }
 
 #[test]
-fn structural_reset_intent_clears_switch_protection() {
-    let (mut sm, _) = two_outputs();
-    let start = Instant::now();
-    sm.protect_workspace_switch(start);
-    sm.accept_focus_at(200, start + ms(1));
-    assert_eq!(sm.displays.focused_output(), Some(1));
-
-    sm.reset_focus_protection();
-    sm.accept_focus_at(200, start + ms(1));
-    assert_eq!(sm.displays.focused_output(), Some(2));
-}
-
-#[test]
 fn destroyed_remembered_window_cannot_receive_none_fallback() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);

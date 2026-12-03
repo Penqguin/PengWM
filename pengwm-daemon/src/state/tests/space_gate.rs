@@ -18,11 +18,10 @@ fn layout_writes_are_deferred_while_the_display_is_off_its_first_desktop() {
     assert!(!sm.display_may_act(1));
 
     handle.displace(100, 300.0, 200.0);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
+    let now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
     let writes = handle.writes();
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(
         handle.writes(),
         writes,
@@ -40,11 +39,10 @@ fn returning_to_the_first_desktop_resyncs_the_layout() {
     sm.refresh_space_gate_for_test();
     handle.displace(100, 300.0, 200.0);
     // Displacement invalidates the applied cache, so a resync must write.
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
+    let now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
     let writes = handle.writes();
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(handle.writes(), writes);
 
     handle.set_first_desktop(1, true);
@@ -89,11 +87,10 @@ fn a_gated_display_does_not_freeze_its_neighbor() {
     sm.refresh_space_gate_for_test();
 
     handle.displace(100, 300.0, 200.0);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
+    let now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
     let writes = handle.writes();
-    sm.apply_layout(0);
+    sm.apply_layout_at(0, now);
     assert!(
         handle.writes() > writes,
         "display 1 is on its first desktop and stays fully managed"
@@ -152,17 +149,26 @@ fn deferred_hides_drain_when_the_display_returns() {
 
     handle.set_first_desktop(1, false);
     sm.refresh_space_gate_for_test();
-    sm.hide_window_in_workspace(100, 1);
-    assert!(sm.deferred_hides.contains_key(&100));
+    sm.hide_windows_for_workspace(1, &[100], std::time::Instant::now());
     assert_eq!(handle.rect(100), before, "no hide write while gated");
 
     handle.set_first_desktop(1, true);
     sm.refresh_space_gate_for_test();
-    assert!(sm.deferred_hides.is_empty());
     assert_ne!(
         handle.rect(100),
         before,
         "the deferred hide placement lands on return"
+    );
+
+    // Move the window away and re-refresh: the deferred entry has been
+    // drained, so refreshing again does not re-hide it.
+    handle.displace(100, 100.0, 100.0);
+    let displaced = handle.rect(100);
+    sm.refresh_space_gate_for_test();
+    assert_eq!(
+        handle.rect(100),
+        displaced,
+        "drained deferred hides must not repeat on subsequent refreshes"
     );
 }
 
@@ -226,9 +232,8 @@ fn detector_unavailable_fails_open_and_resyncs() {
 
     handle.set_space_detector_unavailable();
     handle.displace(100, 300.0, 200.0);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
+    let now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
     let writes = handle.writes();
     sm.refresh_space_gate_for_test();
     assert!(sm.display_may_act(1), "unavailable detector fails open");

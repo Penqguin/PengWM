@@ -17,8 +17,7 @@ impl StateManager {
             .active_displays()
             .into_iter()
             .filter(|display| {
-                self.displays.active().contains_key(&display.id)
-                    && !self.space_limbo.contains(&display.id)
+                self.displays.active().contains_key(&display.id) && self.display_may_act(display.id)
             })
             .map(|display| display.id)
             .collect();
@@ -29,12 +28,11 @@ impl StateManager {
         if !self.pill_enabled {
             return;
         }
-        let main_height = crate::macos::cg_display::raw_main_height();
         let active = self.displays.active();
         let focused = self.displays.focused_output();
         let mut cards = Vec::new();
         for display in self.os.active_displays() {
-            if self.space_limbo.contains(&display.id) {
+            if !self.display_may_act(display.id) {
                 continue;
             }
             let Some(&index) = active.get(&display.id) else {
@@ -48,10 +46,6 @@ impl StateManager {
                 number: index + 1,
                 name: workspace.name.clone(),
                 focused: focused == Some(display.id),
-                center: (
-                    display.origin.0 as f64 + display.size.0 as f64 / 2.0,
-                    main_height - (display.origin.1 as f64 + display.size.1 as f64 / 2.0),
-                ),
             });
         }
         self.bar_sender.send(BarMessage::Pill {

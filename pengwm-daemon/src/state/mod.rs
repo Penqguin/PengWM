@@ -1,13 +1,13 @@
 use crate::adapter::OsAdapter;
 use crate::bar_server::BarSender;
-use crate::config::keybinds::KeybindConfig;
+use crate::config::Settings;
 use crate::event_loop::DaemonEvent;
-use crate::prefix::{PrefixConfig, PrefixKey};
+use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
 use pengwm_core::command::{BarMessage, BarState, BarWorkspace};
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -20,13 +20,10 @@ pub mod drag;
 mod focus;
 pub mod layout_writer;
 pub mod lifecycle;
-mod live_restore;
 mod membership;
-pub mod monitors_wake;
+mod persistence;
 mod pill;
-pub mod placement;
 pub mod reconcile;
-pub mod reset;
 pub mod session;
 pub mod space_gate;
 pub mod store;
@@ -35,7 +32,7 @@ mod tests;
 pub mod untracked;
 use self::display::DisplaySet;
 use self::drag::DragState;
-use self::layout_writer::{AfterWrite, LayoutWriteCache};
+use self::layout_writer::LayoutWriter;
 use self::store::WindowStore;
 
 /// Propagate the popup overlay ratio from settings to every workspace.
@@ -61,8 +58,7 @@ pub struct StateManager {
     event_tx: mpsc::Sender<DaemonEvent>,
     gap_outer: f64,
     gap_inner: f64,
-    keybinds: Arc<Mutex<KeybindConfig>>,
-    prefix: Arc<Mutex<PrefixKey>>,
+    dispatcher: Arc<Mutex<KeyDispatcher>>,
     /// Share of the split the first window takes in the `main-*` presets.
     main_ratio: f64,
     restricted_apps: Vec<String>,
@@ -93,19 +89,12 @@ pub struct StateManager {
     app_labels: HashMap<i32, AppLabel>,
     /// Layout-write policy and the maps it reasons about (skip-if-unchanged,
     /// read-before-write, gone grace, pin backoff, hidden seeding). Owned by
-    /// `LayoutWriteCache` — `StateManager` never touches the maps directly.
-    layout_cache: LayoutWriteCache,
+    /// `LayoutWriter` — `StateManager` never touches the maps directly.
+    layout_writer: LayoutWriter,
     drag: DragState,
-    /// Native-Space gate (ADR-0007): monitors currently showing a
-    /// non-first user desktop. Empty = every display fully managed.
-    space_limbo: BTreeSet<u32>,
-    /// Hide placements deferred while the owning display was in limbo;
-    /// drained on return and on every snapshot (topology remaps).
-    deferred_hides: HashMap<WindowId, usize>,
-    /// When the space snapshot last ran (the 100 ms poll throttle).
-    space_snapshot_at: Option<Instant>,
-    /// Whether the detector-unavailable warning has been logged (once).
-    space_detector_warned: bool,
+    /// Native-Space gate (ADR-0007): limbo state, deferred hides, and poll
+    /// throttle, owned privately in `space_gate.rs`.
+    space_gate: space_gate::SpaceGate,
     /// Set when `Command::Quit` is handled; the event loop polls this and
     /// returns so the daemon process can exit.
     shutdown_requested: bool,
@@ -122,62 +111,13 @@ pub struct StateManager {
     /// no AX notification, or a transient non-manageable subrole at creation).
     /// Throttled so the AX query storm doesn't run on every tick.
     last_window_sweep: Instant,
-    /// Armed by `DaemonEvent::SystemWoke`, drained by `on_tick`. The wake
-    /// notification arrives while the AX subsystem is still blacked out —
-    /// polls come back empty and cached elements are stale — so the resync
-    /// cannot run inline. See `state::blackout` — the one owner of the
-    /// resync lifecycle and the no-judgment-while-blackout rules.
-    wake_resync: Option<WakeResync>,
-    /// The in-session placement seatbelt: window → (pid, workspace index,
-    /// bundle, title), re-noted at every placement change by
-    /// `state::placement::note_where`. A rediscovered window — untracked
-    /// by a misjudgment the shields can't see, a deadline-forced resync,
-    /// a minimized window whose untrack the listing diff got away with —
-    /// must not fall through to the active-workspace fallback; that is
-    /// the wake repro. Deliberately *not* evicted on
-    /// `on_window_destroyed` (see the module doc); entries die with the
-    /// pid. In-memory only: the session projection records placements
-    /// for diagnostics, but a birth never re-homes from remembered
-    /// placement (ADR-0005) — this is rediscovery *input*, never a
-    /// live membership owner (ADR-0003).
-    live_placement: BTreeMap<WindowId, placement::PlacementRecord>,
-    /// Set by `note_where` on any placement change; the tick drains it
-    /// to `session_path` at most once per `SESSION_SAVE_INTERVAL`.
-    /// Crash survival: a crash loses at most one interval of placement.
-    session_dirty: bool,
-    last_session_save: Instant,
-    /// Where the session snapshot is written. Real path in prod; a
-    /// tempdir path under `cfg!(test)` so the save funnel runs for real
-    /// in tests without touching the user's file.
-    session_path: std::path::PathBuf,
-    /// When the wake resync committed. It commits on any answered
-    /// listing while window-element reads can still be blacked out, so
-    /// the listing diff distrusts unreadable elements until the settle
-    /// window (`LayoutWriteCache::WAKE_GONE_GRACE` — the same patience
-    /// the write path uses) has passed; the sweep re-judges after it.
-    wake_committed_at: Option<Instant>,
-    /// When the last full WM reset ran (`state::reset`) — the hotplug
-    /// cooldown guard so a replug's event burst cannot reset-storm.
-    #[allow(dead_code)]
-    last_wm_reset: Option<Instant>,
+    /// AX blackout, wake resync lifecycle, and post-commit settle state.
+    wake: blackout::WakeState,
+    /// Placement seatbelt, diagnostic snapshot projection, live recovery,
+    /// and throttled atomic session persistence.
+    persistence: persistence::SessionPersistence,
     /// Quiet work, switch protection, and settled observation memory.
     focus: focus::FocusState,
-}
-
-/// A wake resync waiting for the AX subsystem to come back.
-///
-/// `NSWorkspaceDidWake` fires before apps can answer accessibility
-/// queries. A resync run at that moment polls every app and gets nothing,
-/// so the element cache keeps its stale refs, and the layout writes that
-/// follow all fail `kAXErrorInvalidUIElement` — starting a 10s gone-grace
-/// death timer on every live window. `on_tick` retries until a poll comes
-/// back with windows, or `DEADLINE` passes and it runs anyway.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WakeResync {
-    /// When the wake notification arrived.
-    pub(crate) since: Instant,
-    /// When the last probe ran, so retries are paced.
-    pub(crate) last_probe: Instant,
 }
 
 use crate::adapter::AppIdentity;
@@ -215,19 +155,14 @@ fn test_session_path() -> std::path::PathBuf {
 impl StateManager {
     pub fn new(
         event_tx: mpsc::Sender<DaemonEvent>,
-        keybinds: Arc<Mutex<KeybindConfig>>,
-        prefix: Arc<Mutex<PrefixKey>>,
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
         mut os: Box<dyn OsAdapter>,
         bar_sender: BarSender,
         excluded_pids: Vec<i32>,
     ) -> Self {
         let display_infos = os.active_displays();
         let mut store = WindowStore::new();
-
-        // The startup-shape decode (never quietly default — see
-        // `config::loader::resolve`). Keybinds are not consumed here —
-        // the running keybind Arc was built at boot.
-        let (settings, _scrape) = crate::config::loader::resolve();
         // Try session restore (topology + active + gaps) when enabled.
         // Skipped in `cargo test` so unit tests start from a deterministic
         // fresh state; session restore is exercised via `session::tests`.
@@ -296,8 +231,7 @@ impl StateManager {
             event_tx,
             gap_outer,
             gap_inner,
-            keybinds,
-            prefix,
+            dispatcher,
             main_ratio: pengwm_core::workspace::clamp_main_ratio(settings.main_ratio),
             restricted_apps: settings.restricted_apps,
             bar_sender,
@@ -307,12 +241,9 @@ impl StateManager {
             new_window_placement: settings.windows.new_window_placement,
             last_layout_rects: HashMap::new(),
             app_labels: HashMap::new(), // pid → AppLabel (positive or timestamped negative)
-            layout_cache: LayoutWriteCache::new(),
+            layout_writer: LayoutWriter::new(),
             drag: DragState::new(),
-            space_limbo: BTreeSet::new(),
-            deferred_hides: HashMap::new(),
-            space_snapshot_at: None,
-            space_detector_warned: false,
+            space_gate: space_gate::SpaceGate::default(),
             shutdown_requested: false,
             cached_hidden_strategy: Some(settings.windows.hidden_strategy),
             cached_fullscreen_strategy: Some(settings.windows.fullscreen),
@@ -325,22 +256,20 @@ impl StateManager {
             // after `new` returns — the first sweep + misplaced reconcile is
             // the startup second pass.
             last_window_sweep: Instant::now() - Duration::from_secs(5),
-            wake_resync: None,
-            live_placement: BTreeMap::new(),
-            session_dirty: false,
-            last_session_save: Instant::now(),
-            session_path: if cfg!(test) {
-                // Tests exercise the real save funnel against a harness
-                // path, never the user's file (mirrors the
-                // deterministic-fresh-state rule for restore above).
-                // Unique per manager: tests run in parallel threads
-                // within one process and must not race on one file.
-                test_session_path()
-            } else {
-                session::session_file_path()
-            },
-            wake_committed_at: None,
-            last_wm_reset: None,
+            wake: blackout::WakeState::default(),
+            persistence: persistence::SessionPersistence::new(
+                if cfg!(test) {
+                    // Tests exercise the real save funnel against a harness
+                    // path, never the user's file (mirrors the
+                    // deterministic-fresh-state rule for restore above).
+                    // Unique per manager: tests run in parallel threads
+                    // within one process and must not race on one file.
+                    test_session_path()
+                } else {
+                    session::session_file_path()
+                },
+                Instant::now(),
+            ),
             focus: focus::FocusState::default(),
         };
 
@@ -412,10 +341,18 @@ impl StateManager {
                 return;
             }
         };
-        {
-            let mut keybinds = self.keybinds.lock().expect("keybind mutex poisoned");
-            *keybinds = updated_keybinds;
-            log::info!("Config reloaded ({} bindings)", keybinds.bindings.len());
+        match self.dispatcher.lock() {
+            Ok(mut dispatcher) => {
+                let count = dispatcher.reload(
+                    updated_keybinds,
+                    PrefixConfig::parse_or_default(
+                        &updated_settings.prefix,
+                        updated_settings.prefix_timeout_ms,
+                    ),
+                );
+                log::info!("Config reloaded ({count} bindings)");
+            }
+            Err(_) => log::warn!("Key dispatcher mutex poisoned during reload"),
         }
         self.configure_pills(
             updated_settings.pill_enabled,
@@ -424,12 +361,6 @@ impl StateManager {
         self.gap_outer = updated_settings.gap_outer.max(0) as f64;
         self.gap_inner = updated_settings.gap_inner.max(0) as f64;
         self.main_ratio = pengwm_core::workspace::clamp_main_ratio(updated_settings.main_ratio);
-        if let Ok(mut prefix) = self.prefix.lock() {
-            prefix.set_config(PrefixConfig::parse_or_default(
-                &updated_settings.prefix,
-                updated_settings.prefix_timeout_ms,
-            ));
-        }
         self.displays.set_max_tiles(updated_settings.max_tiles);
         self.restricted_apps = updated_settings.restricted_apps;
         self.cached_hidden_strategy = Some(updated_settings.windows.hidden_strategy);
@@ -461,26 +392,43 @@ impl StateManager {
     }
 
     fn hide_workspace(&mut self, workspace_idx: usize) {
+        self.hide_workspace_at(workspace_idx, Instant::now());
+    }
+
+    pub(super) fn hide_workspace_at(&mut self, workspace_idx: usize, now: Instant) {
         let window_ids = self.workspaces[workspace_idx].all_owned();
+        self.hide_windows_for_workspace(workspace_idx, &window_ids, now);
+    }
+
+    /// Hide any subset of windows assigned to `workspace_idx` — shared by
+    /// workspace-wide switches/topology heals and per-window routing/deferred
+    /// hide drains. Defers cleanly while the workspace's display sits in Space
+    /// limbo.
+    pub(super) fn hide_windows_for_workspace(
+        &mut self,
+        workspace_idx: usize,
+        window_ids: &[WindowId],
+        now: Instant,
+    ) {
         if window_ids.is_empty() {
             return;
         }
         if !self.workspace_may_act(workspace_idx) {
             log::debug!(
-                "hide_workspace idx={} deferred — display {} on a non-first native desktop",
+                "hide_windows_for_workspace idx={} deferred — display {} on a non-first native desktop",
                 workspace_idx,
                 self.workspaces[workspace_idx].monitor_id
             );
-            for window_id in window_ids {
-                self.defer_hide(window_id, workspace_idx);
+            for &window_id in window_ids {
+                self.space_gate.defer_hide(window_id, workspace_idx);
             }
             return;
         }
         let placement = self.hidden_placement_for_workspace(workspace_idx);
         let placements: HashMap<WindowId, pengwm_core::layout::HidePlacement> =
-            window_ids.into_iter().map(|wid| (wid, placement)).collect();
+            window_ids.iter().map(|&wid| (wid, placement)).collect();
         log::debug!(
-            "hide_workspace idx={} mon={} strategy={:?} placement={:?} windows={:?}",
+            "hide_windows_for_workspace idx={} mon={} strategy={:?} placement={:?} windows={:?}",
             workspace_idx,
             self.workspaces[workspace_idx].monitor_id,
             self.windows_hidden_strategy(),
@@ -488,13 +436,12 @@ impl StateManager {
             placements.keys()
         );
         self.os.hide_windows(&placements);
-        self.layout_cache
-            .seed_hidden(placement.rect(), placements.keys().copied());
+        self.layout_writer
+            .seed_hidden(placement.rect(), placements.keys().copied(), now);
     }
 
-    /// The hide placement for tree windows of one workspace — the one
-    /// strategy read both hide funnels share (`hide_workspace` all at
-    /// once, `hide_window_in_workspace` a single post-routing member).
+    /// The hide placement for tree windows of one workspace — shared across all
+    /// workspace and single-window hide paths.
     fn hidden_placement_for_workspace(
         &self,
         workspace_idx: usize,
@@ -528,40 +475,7 @@ impl StateManager {
         }
     }
 
-    /// Hide one tree window at its workspace's placement: the routing tail
-    /// of the invariant "a member of a hidden workspace is offscreen".
-    /// Without it, a window routed into a hidden workspace (bootstrap
-    /// poll, sweep, a new window of a routed app) keeps whatever position
-    /// macOS gave it — floating visibly over the active workspace until
-    /// the next switch.
-    fn hide_window_in_workspace(&mut self, window_id: WindowId, workspace_idx: usize) {
-        if !self.workspace_may_act(workspace_idx) {
-            log::debug!(
-                "hide_window_in_workspace win={} ws={} deferred — display {} on a non-first native desktop",
-                window_id,
-                workspace_idx,
-                self.workspaces[workspace_idx].monitor_id
-            );
-            self.defer_hide(window_id, workspace_idx);
-            return;
-        }
-        let placement = self.hidden_placement_for_workspace(workspace_idx);
-        log::info!(
-            "hide_window_in_workspace win={} ws={} placement={:?}",
-            window_id,
-            workspace_idx,
-            placement
-        );
-        self.os
-            .hide_windows(&HashMap::from([(window_id, placement)]));
-        self.layout_cache.seed_hidden(placement.rect(), [window_id]);
-    }
-
     fn windows_hidden_strategy(&self) -> crate::config::HiddenStrategy {
-        self.windows_config_hidden_strategy()
-    }
-
-    fn windows_config_hidden_strategy(&self) -> crate::config::HiddenStrategy {
         self.cached_hidden_strategy.unwrap_or_default()
     }
 
@@ -622,34 +536,17 @@ impl StateManager {
         self.focus_first_on_switch = v;
     }
 
-    /// Apply the tiled layout for one workspace: compute targets, take one
-    /// cheap AX read per window (reads don't reflow; writes do), execute the
-    /// writer's plan, and untrack windows proven gone via the normal destroyed
-    /// path (removes from tree + store, re-layouts to fill the gap).
+    /// Apply the tiled layout for one workspace: compute targets, delegate
+    /// read/write/policy execution to [`LayoutWriter`], and handle fullscreen
+    /// probes and expired-gone untracks.
     pub(super) fn apply_layout(&mut self, workspace_idx: usize) {
+        self.apply_layout_at(workspace_idx, Instant::now());
+    }
+
+    pub(super) fn apply_layout_at(&mut self, workspace_idx: usize, now: Instant) {
         self.fill_workspace_slots(workspace_idx);
         let rects = self.workspaces[workspace_idx].layout(self.gap_inner, self.gap_outer);
-        let ws = &self.workspaces[workspace_idx];
-        let tiled_windows = ws.all_windows();
-        let top_y = tiled_windows
-            .iter()
-            .filter(|wid| ws.magnified != Some(**wid))
-            .filter_map(|wid| rects.get(wid).map(|rect| rect.y))
-            .min_by(f64::total_cmp);
-        let top_edge_tiles: HashSet<WindowId> = top_y
-            .map(|top_y| {
-                tiled_windows
-                    .iter()
-                    .filter(|wid| ws.magnified != Some(**wid))
-                    .filter(|wid| {
-                        rects
-                            .get(wid)
-                            .is_some_and(|rect| (rect.y - top_y).abs() <= 1.0)
-                    })
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let top_edge_tiles = self.workspaces[workspace_idx].top_edge_tiles(&rects);
         // Drag hit-testing must never target a popup: popups are not tree
         // members, and swapping a tile with an overlay is meaningless. The
         // write plan below still sees the full map (popups ride it).
@@ -687,39 +584,17 @@ impl StateManager {
             return;
         }
 
-        // The actual read is `plan_writes`' claim input, consumed only
-        // for windows with no applied entry — an existing entry either
-        // matches its target (skip, read never consulted) or mismatches
-        // it (write, read ignored either way). The gone-grace path is
-        // unchanged: no read → no actual → the write attempt observes
-        // `Gone` exactly as a `None` read did.
-        let actuals: HashMap<WindowId, Option<Rect>> = self
-            .layout_cache
-            .windows_needing_actual(&rects)
-            .iter()
-            .map(|&window_id| (window_id, self.os.window_rect(window_id)))
-            .collect();
-        let mut dead = Vec::new();
-        let mut pinned_fullscreen = Vec::new();
-        // `record_failure` routes `Ok` to `record_success` itself, so every
-        // executed write commits through one call — and answers the
-        // after-write decision (`ProbeFullscreen` / `Untrack`, the fullscreen
-        // self-heal included) instead of the caller re-branching on
-        // `WriteOutcome` shapes.
-        for (window_id, target) in self.layout_cache.plan_writes(&rects, &actuals) {
-            let outcome =
-                self.os
-                    .set_window_rect(window_id, target, top_edge_tiles.contains(&window_id));
-            match self.layout_cache.record_failure(window_id, target, outcome) {
-                AfterWrite::Keep => {}
-                AfterWrite::ProbeFullscreen => pinned_fullscreen.push(window_id),
-                AfterWrite::Untrack => dead.push(window_id),
-            }
-        }
-        for window_id in pinned_fullscreen {
+        let effects = self.layout_writer.apply(
+            &rects,
+            &top_edge_tiles,
+            &*self.os,
+            self.wake.gone_grace(),
+            now,
+        );
+        for window_id in effects.probe_fullscreen {
             self.try_park_fullscreen(window_id);
         }
-        for window_id in dead {
+        for window_id in effects.untrack {
             self.on_window_unlisted(window_id);
         }
     }

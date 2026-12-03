@@ -95,13 +95,9 @@ fn daemon_main() {
     // One decode for both halves; recovery policy and logging live in
     // `config::loader::resolve` (never quietly default).
     let (settings, keybind_config) = config::loader::resolve();
-    let keybinds = Arc::new(Mutex::new(keybind_config));
-    let prefix = Arc::new(Mutex::new(pengwm_daemon::prefix::PrefixKey::new(
-        pengwm_daemon::prefix::PrefixConfig::parse_or_default(
-            &settings.prefix,
-            settings.prefix_timeout_ms,
-        ),
-    )));
+    let dispatcher = Arc::new(Mutex::new(
+        pengwm_daemon::key_dispatch::KeyDispatcher::from_settings(&settings, keybind_config),
+    ));
 
     #[cfg(target_os = "macos")]
     {
@@ -128,13 +124,12 @@ fn daemon_main() {
     }
 
     eprintln!("[3/6] Initializing event loop and state…");
-    let (mut event_loop, tx) =
-        event_loop::EventLoop::new(Arc::clone(&keybinds), Arc::clone(&prefix));
+    let (mut event_loop, tx) = event_loop::EventLoop::new(settings, Arc::clone(&dispatcher));
 
     #[cfg(target_os = "macos")]
     let _event_tap = {
         eprintln!("[4/6] Starting global keybind tap…");
-        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&keybinds), Arc::clone(&prefix));
+        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&dispatcher));
 
         eprintln!("[5/6] Attaching app lifecycle observers…");
         macos::ns_workspace::observe(tx.clone());

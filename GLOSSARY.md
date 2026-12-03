@@ -21,9 +21,12 @@ comes from the design skill, not this file.
   intent according to its cause; it does not reclassify the window's
   routing verdict.
 
-- **Native-Space gate / Space limbo** — The per-display boundary between
+- **Native-Space gate / Space limbo** — The per-display transition between
   the first user desktop, which PengWM manages, and later user desktops,
-  where it preserves window membership but pauses management actions.
+  where it preserves window membership but pauses management actions. Owned
+  privately by `SpaceGate` in `state::space_gate` (limbo displays,
+  deferred hides, 100 ms poll throttle, fail-open recovery), with all hide
+  actuation executing through unified `hide_windows_for_workspace`.
 
 - **Routing verdict** — The store's durable answer to "what is this window
   to me": `Tiled`, `Popup`, or `Untracked`. Recorded once at routing in
@@ -42,23 +45,32 @@ comes from the design skill, not this file.
   scans.
 - **Placement memory** — The session's durable "where did this window
   live" record: bundle + title → workspace **name** (per window,
-  projected from the seatbelt at every save, `state::placement`).
-  Diagnostic data since ADR-0005: written to the session file but
-  never consumed at routing — a new window routes by config, then the
-  active workspace. Restore input only — membership stays
-  single-sourced in the trees (ADR-0003).
+  projected from the seatbelt at every save by `SessionPersistence` in
+  `state::persistence`). Diagnostic data since ADR-0005: written to the
+  session file but never consumed at routing — a new window routes by
+  config, then the active workspace. Restore input only — membership
+  stays single-sourced in the trees (ADR-0003).
 - **Placement seatbelt** — The in-session, continuously maintained
-  placement record (`state::placement`, `note_where`/`where_should`):
-  window → (pid, workspace index, bundle, title), noted at every
-  placement change including park time. Consulted at rediscovery
-  before anything else (a pid match admits the recall — the one
-  remembered home a window may return to, since it is the same
-  window), and projected into the session snapshot — so placement
-  survives sleep, crashes, and the listing-diff misjudgments the
-  hidden-member shield can't cover. Also restore input only — never a
-  second membership owner (ADR-0003). A birth never re-homes to a
-  remembered workspace, not even a re-created window's predecessor's
-  home (ADR-0005 removed the successor ask).
+  placement record (`state::persistence::SessionPersistence`,
+  `note_where`/`rediscovery_hint`):
+  window → (pid, workspace index, bundle, title, pending intent, order),
+  noted at every placement change including park time via memoized
+  `App identity`. Consulted at rediscovery before anything else (a pid
+  match and non-confirmed-destroyed tombstone admit `RediscoveryHint` —
+  the one remembered home a window may return to, since it is the same
+  window), and projected into the session snapshot with explicit `Instant`
+  throttling — so placement survives sleep, crashes, and the listing-diff
+  misjudgments the hidden-member shield can't cover. Also restore input
+  only — never a second membership owner (ADR-0003). A birth never
+  re-homes to a remembered workspace, not even a re-created window's
+  predecessor's home (ADR-0005 removed the successor ask).
+- **Live recovery** — Same-boot, same-process restart recovery owned by
+  `SessionPersistence` in `state::persistence` (`Session.live_windows`,
+  ADR-0008). Restores verified tiled, overflow, and parked window homes
+  and opening order on restart only when boot identity, process lifetime,
+  WindowId/PID, and a unique readable `AXIdentifier` all match;
+  unverifiable records fall back to fresh routing. Distinct from
+  diagnostic **Placement memory**.
 - **Hidden-member shield** — The listing diff never judges a window
   that is a member of a hidden workspace: macOS omits off-Space windows
   from listings and only listed windows get their element refs
@@ -80,24 +92,42 @@ comes from the design skill, not this file.
 - **DisplaySet** — The global workspace pool + per-output assignment
   (which Workspace is visible on which monitor) and the routing policy
   that answers move/switch/topology decisions.
-- **LayoutWriter** — The module owning the layout-write policy maps
-  (skip-if-unchanged, read-before-write, gone grace, pin backoff) behind
-  `plan_writes` / `record_failure` → `AfterWrite`.
+- **LayoutWriter** — The module owning layout-write execution and policy maps
+  (skip-if-unchanged, read-before-write, gone grace, pin backoff, misplaced
+  sweep) across the `OsAdapter` seam behind `apply` and `sweep_misplaced`,
+  with explicit `Instant` timing and caller-supplied gone grace.
 - **Listing** — An app's answer to the window poll (`WindowListing` at the
   adapter seam): `Answered` (AX gave the app's window list, possibly
   empty — a closed-only-window app's "zero windows" verdict) or
   `NoAnswer` (AX could not answer at all). Judgment sweeps ask
-  `listing_evidence`: an answered listing is admissible death evidence
-  **only for windows whose element no longer answers** — macOS Space
-  transitions make apps answer without their off-Space windows (live
+  `WindowListing::as_answered`: an answered listing is admissible death
+  evidence **only for windows whose element no longer answers** — macOS
+  Space transitions make apps answer without their off-Space windows (live
   tiled members included), so a live element outranks the omission; a
   dead one (unreadable rect) is judged dead on it. `NoAnswer` is never
   judged on.
 - **AX blackout** — The post-wake window where AX answers nothing
   (`NoAnswer` listings, unreadable attributes). No structural judgment
-  may run during a blackout; see the wake resync machinery. Distinct
-  from an answered-empty listing, which IS judgment evidence.
+  may run during a blackout; see **Wake resync**. Distinct from an
+  answered-empty listing, which IS judgment evidence.
+- **Wake resync** — The post-sleep probe-and-commit lifecycle owned by
+  `WakeState` in `state::blackout`. `SystemWoke` arms pending state (giving
+  `LayoutWriter` patient gone grace); ticks probe AX every 500 ms until an
+  app answers or a 20 s deadline commits, then run unified topology healing
+  (preserving workspace pills and batched `App identity` discovery) and open
+  the post-commit settle window before unreadable elements count as dead.
 - **Skip** — The menubar's persisted "Not now" verdict for one release
   tag, recorded in `$PENGWM_HOME/skip-update`. Silences the update ask
   for that tag only; a different, newer tag re-arms it. Explicit commands
   (`pengwm update`) never consult it.
+- **Top-band learning** — WindowServer-grounded top-row tile clamp
+  evidence owned per adapter instance in `DisplayGeometryTracker`,
+  promoting an extra per-display top inset after consistent downward
+  clamps and resetting when physical geometry changes or the display
+  disconnects.
+- **Key dispatch** — The single pure decision module (`KeyDispatcher` in
+  `key_dispatch.rs`) owning direct keybinds, tmux-style prefix arming
+  and timeout (`PrefixConfig`), modifier masking, `SYSTEM_SAFE_SHORTCUTS`
+  bypass, and `!Command::is_repeatable()` autorepeat swallowing behind
+  one lock and atomic `reload`, keeping `macos::event_tap` to CGEventTap
+  lifecycle and FFI marshalling.

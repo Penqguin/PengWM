@@ -17,7 +17,7 @@
 //! tick and refreshed immediately by the ActiveSpaceDidChange
 //! notification (and by every command, which cannot afford staleness).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use pengwm_core::tree::WindowId;
@@ -29,6 +29,161 @@ use super::StateManager;
 /// fullscreen changes).
 const SPACE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+struct SpaceTransition {
+    entered: Vec<u32>,
+    left: Vec<u32>,
+    fail_open_reason: Option<&'static str>,
+}
+
+enum DeferredHideDisposition {
+    Keep,
+    Drop,
+    Hide,
+}
+
+/// Encapsulates per-display Space limbo, deferred hides, 100 ms poll throttling,
+/// and one-shot detector warnings.
+#[derive(Default)]
+pub(super) struct SpaceGate {
+    limbo: BTreeSet<u32>,
+    deferred_hides: HashMap<WindowId, usize>,
+    snapshot_at: Option<Instant>,
+    detector_warned: bool,
+}
+
+impl SpaceGate {
+    /// Enforce the 100 ms tick throttle unless `force` is set.
+    fn begin_poll(&mut self, now: Instant, force: bool) -> bool {
+        if !force {
+            if let Some(last) = self.snapshot_at {
+                if now.saturating_duration_since(last) < SPACE_POLL_INTERVAL {
+                    return false;
+                }
+            }
+        }
+        self.snapshot_at = Some(now);
+        true
+    }
+
+    /// Reconcile a fresh detector snapshot against `active_monitors` and report
+    /// displays that entered or left Space limbo.
+    fn update(
+        &mut self,
+        states: Option<&HashMap<u32, bool>>,
+        active_monitors: impl IntoIterator<Item = u32>,
+    ) -> SpaceTransition {
+        let Some(states) = states else {
+            if !self.detector_warned {
+                self.detector_warned = true;
+                log::warn!(
+                    "native-space gate unavailable — every display stays fully managed (read-only query; no SIP changes involved)"
+                );
+            }
+            if self.limbo.is_empty() {
+                return SpaceTransition {
+                    entered: Vec::new(),
+                    left: Vec::new(),
+                    fail_open_reason: None,
+                };
+            }
+            let left = self.limbo.iter().copied().collect();
+            self.limbo.clear();
+            return SpaceTransition {
+                entered: Vec::new(),
+                left,
+                fail_open_reason: Some("detector unavailable"),
+            };
+        };
+
+        if self.detector_warned {
+            self.detector_warned = false;
+            log::info!("native-space gate recovered");
+        }
+
+        // Only displays that host a workspace matter. A display missing
+        // from the snapshot is allowed (fail open).
+        let next: BTreeSet<u32> = active_monitors
+            .into_iter()
+            .filter(|monitor| states.get(monitor) == Some(&false))
+            .collect();
+        let entered = next
+            .iter()
+            .filter(|monitor| !self.limbo.contains(*monitor))
+            .copied()
+            .collect();
+        let left = self
+            .limbo
+            .iter()
+            .filter(|monitor| !next.contains(*monitor))
+            .copied()
+            .collect();
+        self.limbo = next;
+        SpaceTransition {
+            entered,
+            left,
+            fail_open_reason: None,
+        }
+    }
+
+    /// True while `monitor` is on its first user desktop (not in Space limbo).
+    fn may_act(&self, monitor: u32) -> bool {
+        !self.limbo.contains(&monitor)
+    }
+
+    /// True if any hosted display is currently in Space limbo.
+    pub(super) fn has_gated_displays(&self) -> bool {
+        !self.limbo.is_empty()
+    }
+
+    /// Queue a hide placement deferred while `workspace_idx` sat in limbo.
+    pub(super) fn defer_hide(&mut self, window_id: WindowId, workspace_idx: usize) {
+        self.deferred_hides.insert(window_id, workspace_idx);
+    }
+
+    /// Drop any pending deferred hide when a window leaves or transfers.
+    pub(super) fn cancel_deferred_hide(&mut self, window_id: WindowId) {
+        self.deferred_hides.remove(&window_id);
+    }
+
+    /// Partition deferred hides according to `classify`, removing `Drop` and `Hide`
+    /// entries while preserving `Keep` entries, grouped by `workspace_idx`.
+    fn take_ready_deferred_hides(
+        &mut self,
+        classify: impl Fn(WindowId, usize, &dyn Fn(u32) -> bool) -> DeferredHideDisposition,
+    ) -> BTreeMap<usize, Vec<WindowId>> {
+        if self.deferred_hides.is_empty() {
+            return BTreeMap::new();
+        }
+        let limbo = &self.limbo;
+        let may_act = |monitor: u32| !limbo.contains(&monitor);
+        let actions: Vec<(WindowId, usize, DeferredHideDisposition)> = self
+            .deferred_hides
+            .iter()
+            .map(|(&window_id, &workspace_idx)| {
+                (
+                    window_id,
+                    workspace_idx,
+                    classify(window_id, workspace_idx, &may_act),
+                )
+            })
+            .collect();
+        let mut ready: BTreeMap<usize, Vec<WindowId>> = BTreeMap::new();
+        for (window_id, workspace_idx, disposition) in actions {
+            match disposition {
+                DeferredHideDisposition::Keep => {}
+                DeferredHideDisposition::Drop => {
+                    self.deferred_hides.remove(&window_id);
+                }
+                DeferredHideDisposition::Hide => {
+                    self.deferred_hides.remove(&window_id);
+                    ready.entry(workspace_idx).or_default().push(window_id);
+                }
+            }
+        }
+        ready
+    }
+}
+
 impl StateManager {
     /// Refresh the gate from the adapter and act on transitions.
     ///
@@ -39,78 +194,43 @@ impl StateManager {
     /// notification/command paths, where 100 ms of staleness could let an
     /// action land on the wrong Space.
     pub(super) fn refresh_space_gate(&mut self, now: Instant, force: bool) {
-        if !force {
-            if let Some(last) = self.space_snapshot_at {
-                if now.duration_since(last) < SPACE_POLL_INTERVAL {
-                    return;
-                }
-            }
-        }
-        self.space_snapshot_at = Some(now);
-
-        let Some(states) = self.os.displays_on_first_desktop() else {
-            if !self.space_detector_warned {
-                self.space_detector_warned = true;
-                log::warn!(
-                    "native-space gate unavailable — every display stays fully managed (read-only query; no SIP changes involved)"
-                );
-            }
-            self.leave_all_limbo("detector unavailable");
+        if !self.space_gate.begin_poll(now, force) {
             return;
-        };
-        if self.space_detector_warned {
-            self.space_detector_warned = false;
-            log::info!("native-space gate recovered");
         }
+        let states = self.os.displays_on_first_desktop();
+        let active_monitors: Vec<u32> = self.displays.active().keys().copied().collect();
+        let transition = self.space_gate.update(states.as_ref(), active_monitors);
 
-        // Only displays that host a workspace matter. A display missing
-        // from the snapshot is allowed (fail open).
-        let next: BTreeSet<u32> = self
-            .displays
-            .active()
-            .keys()
-            .copied()
-            .filter(|monitor| states.get(monitor) == Some(&false))
-            .collect();
-        let entered: Vec<u32> = next
-            .iter()
-            .filter(|monitor| !self.space_limbo.contains(*monitor))
-            .copied()
-            .collect();
-        let left: Vec<u32> = self
-            .space_limbo
-            .iter()
-            .filter(|monitor| !next.contains(*monitor))
-            .copied()
-            .collect();
-        self.space_limbo = next;
-
-        if !entered.is_empty() {
+        if !transition.entered.is_empty() {
             self.retain_workspace_pills();
         }
-        for monitor in entered {
+        for monitor in transition.entered {
             log::info!(
                 "display {} entered a non-first native desktop — WM idle there until it returns",
                 monitor
             );
             self.drag.clear();
         }
-        for monitor in left {
-            log::info!(
-                "display {} returned to its first native desktop — resyncing",
-                monitor
-            );
-            self.resync_display(monitor);
+        for monitor in transition.left {
+            if let Some(reason) = transition.fail_open_reason {
+                log::info!("display {} gate cleared ({}) — resyncing", monitor, reason);
+            } else {
+                log::info!(
+                    "display {} returned to its first native desktop — resyncing",
+                    monitor
+                );
+            }
+            self.resync_display(monitor, now);
         }
         // Workspaces can move displays while deferred hides wait (a
         // hotplug remap): drain any whose new display is allowed instead
         // of stranding the entry until a monitor id happens to return.
-        self.drain_deferred_hides();
+        self.drain_deferred_hides(now);
     }
 
     /// The one gate question: may the WM act on this display right now?
     pub(super) fn display_may_act(&self, monitor: u32) -> bool {
-        !self.space_limbo.contains(&monitor)
+        self.space_gate.may_act(monitor)
     }
 
     /// The gate for commands that act on the focused workspace.
@@ -150,24 +270,17 @@ impl StateManager {
         self.workspaces.get(idx).map(|ws| ws.monitor_id)
     }
 
-    /// Queue a hide placement that cannot be written while its display is
-    /// away. Drained by [`Self::resync_display`] on return; stale entries
-    /// (window destroyed, moved to another workspace) are discarded there.
-    pub(super) fn defer_hide(&mut self, window_id: WindowId, workspace_idx: usize) {
-        self.deferred_hides.insert(window_id, workspace_idx);
-    }
-
     /// Re-assert one returning display from the model: drain its deferred
     /// hide placements, re-tile whichever workspace it shows, restore
     /// stacking. Scoped by design — a display still in limbo is untouched.
-    fn resync_display(&mut self, monitor: u32) {
+    fn resync_display(&mut self, monitor: u32, now: Instant) {
         // Deferred hides first, so windows admitted to hidden workspaces
         // while away go offscreen before the visible layout is re-asserted.
-        self.drain_deferred_hides();
+        self.drain_deferred_hides(now);
 
         if let Some(idx) = self.displays.visible_on(monitor) {
             if idx < self.workspaces.len() {
-                self.apply_layout(idx);
+                self.apply_layout_at(idx, now);
             }
         }
         self.reveal_stack(Some(monitor));
@@ -179,61 +292,31 @@ impl StateManager {
     /// gated display stay queued; entries whose window left the workspace
     /// (destroyed or moved) and entries whose workspace became visible
     /// are dropped — the visible layout owns those windows.
-    fn drain_deferred_hides(&mut self) {
-        if self.deferred_hides.is_empty() {
-            return;
-        }
-        enum Action {
-            Keep,
-            Drop,
-            Hide,
-        }
-        let actions: Vec<(WindowId, usize, Action)> = self
-            .deferred_hides
-            .iter()
-            .map(|(&window_id, &workspace_idx)| {
-                let Some(ws) = self.workspaces.get(workspace_idx) else {
-                    return (window_id, workspace_idx, Action::Drop);
+    fn drain_deferred_hides(&mut self, now: Instant) {
+        let workspaces = &self.workspaces;
+        let displays = &self.displays;
+        let ready = self.space_gate.take_ready_deferred_hides(
+            |window_id, workspace_idx, display_may_act| {
+                let Some(ws) = workspaces.get(workspace_idx) else {
+                    return DeferredHideDisposition::Drop;
                 };
-                if self.displays.is_visible(workspace_idx, &self.workspaces) {
-                    return (window_id, workspace_idx, Action::Drop);
+                if displays.is_visible(workspace_idx, workspaces) {
+                    return DeferredHideDisposition::Drop;
                 }
-                if !self.display_may_act(ws.monitor_id) {
-                    return (window_id, workspace_idx, Action::Keep);
+                if !display_may_act(ws.monitor_id) {
+                    return DeferredHideDisposition::Keep;
                 }
-                let member = self.find_workspace_of_any(window_id) == Some(workspace_idx)
+                let member = pengwm_core::workspace::position_of_member(workspaces, window_id)
+                    == Some(workspace_idx)
                     || ws.is_popup(window_id);
                 if !member {
-                    return (window_id, workspace_idx, Action::Drop);
+                    return DeferredHideDisposition::Drop;
                 }
-                (window_id, workspace_idx, Action::Hide)
-            })
-            .collect();
-        for (window_id, workspace_idx, action) in actions {
-            match action {
-                Action::Keep => {}
-                Action::Drop => {
-                    self.deferred_hides.remove(&window_id);
-                }
-                Action::Hide => {
-                    self.deferred_hides.remove(&window_id);
-                    self.hide_window_in_workspace(window_id, workspace_idx);
-                }
-            }
-        }
-    }
-
-    /// Detector vanished: fail open and resync every display that was
-    /// gated (their deferred writes must not be stranded).
-    fn leave_all_limbo(&mut self, reason: &str) {
-        if self.space_limbo.is_empty() {
-            return;
-        }
-        let left: Vec<u32> = self.space_limbo.iter().copied().collect();
-        self.space_limbo.clear();
-        for monitor in left {
-            log::info!("display {} gate cleared ({}) — resyncing", monitor, reason);
-            self.resync_display(monitor);
+                DeferredHideDisposition::Hide
+            },
+        );
+        for (workspace_idx, window_ids) in ready {
+            self.hide_windows_for_workspace(workspace_idx, &window_ids, now);
         }
     }
 
@@ -245,5 +328,60 @@ impl StateManager {
     #[cfg(test)]
     pub(super) fn refresh_space_gate_for_test(&mut self) {
         self.refresh_space_gate(Instant::now(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_throttle_respects_interval_unless_forced() {
+        let mut gate = SpaceGate::default();
+        let t0 = Instant::now();
+        assert!(gate.begin_poll(t0, false));
+        assert!(!gate.begin_poll(t0 + Duration::from_millis(50), false));
+        assert!(gate.begin_poll(t0 + Duration::from_millis(50), true));
+        assert!(gate.begin_poll(t0 + SPACE_POLL_INTERVAL + Duration::from_millis(50), false));
+    }
+
+    #[test]
+    fn update_tracks_entered_left_and_fails_open_on_none() {
+        let mut gate = SpaceGate::default();
+        let snap1 = HashMap::from([(1u32, false), (2u32, true)]);
+        let tr1 = gate.update(Some(&snap1), [1u32, 2u32]);
+        assert_eq!(tr1.entered, vec![1]);
+        assert!(tr1.left.is_empty());
+        assert!(!gate.may_act(1));
+        assert!(gate.may_act(2));
+        assert!(gate.has_gated_displays());
+
+        let tr_fail = gate.update(None, [1u32, 2u32]);
+        assert_eq!(tr_fail.left, vec![1]);
+        assert_eq!(tr_fail.fail_open_reason, Some("detector unavailable"));
+        assert!(gate.may_act(1));
+        assert!(!gate.has_gated_displays());
+    }
+
+    #[test]
+    fn deferred_hides_partition_keep_drop_hide_and_cancel() {
+        let mut gate = SpaceGate::default();
+        gate.defer_hide(10, 1);
+        gate.defer_hide(11, 2);
+        gate.defer_hide(12, 1);
+        gate.defer_hide(13, 3);
+        gate.cancel_deferred_hide(12);
+
+        let ready = gate.take_ready_deferred_hides(|wid, ws, _| match wid {
+            10 => DeferredHideDisposition::Hide,
+            11 => DeferredHideDisposition::Keep,
+            13 if ws == 3 => DeferredHideDisposition::Drop,
+            _ => DeferredHideDisposition::Drop,
+        });
+        assert_eq!(ready, BTreeMap::from([(1usize, vec![10u64])]));
+
+        // Only window 11 should remain queued.
+        let second = gate.take_ready_deferred_hides(|_, _, _| DeferredHideDisposition::Hide);
+        assert_eq!(second, BTreeMap::from([(2usize, vec![11u64])]));
     }
 }

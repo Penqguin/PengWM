@@ -12,10 +12,10 @@
 ## Event Flow
 
 ```
-macOS Events ─┐
-CLI Commands ─┤── mpsc::channel ──▶ StateManager ──▶ Workspace    ──▶ OsAdapter
-Keybinds ─────┘                                    .layout()      .set_window_rect
-                                                    .all_windows() .hide_windows
+macOS Events ─────────┐
+CLI Commands ─────────┼── mpsc::channel ──▶ StateManager ──▶ Workspace    ──▶ OsAdapter
+event_tap ─▶ KeyDispatcher ┘                               .layout()      .set_window_rect
+                                                            .all_windows() .hide_windows
 ```
 
 ## Layered Interface
@@ -74,7 +74,7 @@ pub trait OsAdapter: ObserverRegistry {
 ```
 
 Layout writes return a typed `WriteOutcome` (`Ok`, `Pinned`, `Drift`, `Gone`,
-`Transient`) — the writer classifies, the `LayoutWriteCache` matches. Hidden
+`Transient`) — the writer classifies, and `LayoutWriter` applies policy. Hidden
 windows park position-only (never resized, so no app reflow): `HidePlacement`
 is either the bottom-edge strip of the window's own monitor or far offscreen.
 
@@ -91,12 +91,16 @@ forced into the popup fate by routing.
 Two implementations:
 
 - **MacOsAdapter** (prod) — owns a `WindowElementCache` (`HashMap<WindowId,
-  AXUIElementRef>`). Observer callbacks populate the cache on
-  `WindowCreated` (`CFRetain` + insert) and evict on `WindowDestroyed`
-  (remove + `CFRelease`). Hot-path operations like `set_window_rect` are
-  O(1) cache lookups instead of O(n) AX element scans. `with_callback`
-  (taking `Box<dyn Fn(DaemonEvent) + Send>`) is an inherent constructor,
-  not part of the trait.
+  AXUIElementRef>`), routes geometry writes through `macos::window_writer`
+  (unified AX retry/wedge nudge, stale refresh, and CG grounding behind a
+  narrow `WindowWriteBackend` seam), and owns per-instance
+  `DisplayGeometryTracker` state for AppKit/top-band insets without process
+  globals. Observer callbacks populate the element cache on `WindowCreated`
+  (`CFRetain` + insert) and evict on `WindowDestroyed` (remove + `CFRelease`).
+  Hot-path operations like `set_window_rect` are O(1) cache lookups instead
+  of O(n) AX element scans. `with_callback` (taking
+  `Box<dyn Fn(DaemonEvent) + Send>`) is an inherent constructor, not part of
+  the trait.
 - **TestAdapter** (tests) — in-memory implementation sharing cells with a
   `TestHandle` (`inject_window`, `inject_window_kind`, `set_fault`,
   `displace`, `rect`, `raised`, …), no FFI required.
@@ -104,25 +108,28 @@ Two implementations:
 ### 3. StateManager
 
 Thin coordinator split by responsibility (`state/mod.rs` construction +
-layout application, `lifecycle.rs` window/app lifecycle, `commands.rs`
+layout/hide coordination, `lifecycle.rs` window/app lifecycle, `commands.rs`
 `Command` dispatch, private `membership.rs` membership transitions and
 placement execution, private `focus.rs` focus timing and acceptance,
-`monitors_wake.rs` monitor + topology handling,
-`blackout.rs` wake resync + the blackout judgment gate,
-`reconcile.rs` tick path, `layout_writer.rs` write policy,
-`space_gate.rs` native-Space gate):
+`blackout.rs` private `WakeState` + blackout judgment gate + unified
+topology heal, `reconcile.rs` tick path, `layout_writer.rs` write execution
+and policy across `OsAdapter`, `space_gate.rs` private `SpaceGate`, and
+private `persistence.rs` `SessionPersistence` owning placement seatbelt,
+session persistence, and live recovery):
 
 ```
 event → StateManager → mutate Workspace → call .layout()
-                                       → call OsAdapter methods
+                                       → call LayoutWriter / OsAdapter
 ```
 
 StateManager does not know about `NodeId`, `Arena`, or monitor geometry.
 It orchestrates at the level of intents: "window created", "focus right",
 "switch workspace". Narrow supporting modules own their state:
 `DisplaySet` (workspace ↔ output assignment + routing), `WindowStore`
-(wid↔pid↔hidden), `DragState`
-(drag-to-swap gesture), `LayoutWriteCache` (write policy maps).
+(wid↔pid↔hidden), `DragState` (drag-to-swap gesture), `LayoutWriter`
+(write/sweep execution and policy maps), `WakeState` (wake probe/settle state),
+`SpaceGate` (limbo set, deferred hides, 100 ms poll throttle), and
+`SessionPersistence` (placement seatbelt, live recovery, and throttled session writes).
 
 The membership module executes admission, transfer, Park/return, and removal
 synchronously. It concentrates capture-before-removal, placement intent,
@@ -139,9 +146,8 @@ remembered window; DisplaySet retains focused output. A successful workspace
 selection installs 150 ms of output protection; external focus notifications
 arm a 250 ms quiet re-read. Settled memory records the OS observation before
 acceptance, including rejected candidates; only OS None uses the fallback.
-Wake judgment retains pending quiet work, while structural reset clears only
-switch protection. Activation and wake still share frontmost_pid on
-StateManager. See [the focus design](specs/0005-focus-timing.md).
+Wake judgment retains pending quiet work. Activation and wake still share
+frontmost_pid on StateManager. See [the focus design](specs/0005-focus-timing.md).
 
 ## Tree
 
@@ -180,10 +186,11 @@ routing policy; the `Vec<Workspace>` itself stays on `StateManager`.
   `state/membership.rs` coordinates admission, carry, and promotion through the
   existing hide/layout seams. `WindowStore` preserves pending intent while parked.
 - **Restart recovery** uses `Session.live_windows`, separately from diagnostic
-  bundle/title placements. `state/live_restore.rs` restores homes and opening
-  order when current boot, process lifetime, WindowId/PID, and a unique readable
-  AXIdentifier match. Unverifiable records use fresh routing. Snapshot capture
-  uses cached identity and covers all members, independently of the seatbelt cap.
+  bundle/title placements. `SessionPersistence` in `state/persistence.rs`
+  restores homes and opening order when current boot, process lifetime,
+  WindowId/PID, and a unique readable AXIdentifier match. Unverifiable records
+  use fresh routing. Snapshot capture uses cached identity and covers all
+  members, independently of the seatbelt cap.
 
 Hidden workspaces are emulated — `StateManager` sends their `all_owned()`
 to `OsAdapter::hide_windows`, which parks them position-only (bottom-edge
@@ -233,33 +240,45 @@ StateManager: recv DaemonEvent
         ──▶ on_command(cmd, reply_slot)
         ──▶ mutate Workspace tree
         ──▶ workspace.layout(gap_inner, gap_outer) → HashMap<WindowId, Rect>
-        ──▶ LayoutWriteCache.plan_writes (one cheap read per window)
-        ──▶ os.set_window_rect(window_id, rect) → WriteOutcome
+        ──▶ LayoutWriter::apply (reads uncached actuals, calls os.set_window_rect)
+        ──▶ handle fullscreen probes / expired gone untracks
         ──▶ if let Some(tx) = reply_slot { tx.send(Ack) }
 ```
 
 Every command source feeds the same `Command` vocabulary. The CLI parses clap
 subcommands; the keybind surface parses action strings (`Command::parse_action`)
-for the TOML config. The reply slot is nullable — only the IPC client gets one.
-Keybinds and the config watcher send `DaemonEvent::Command(cmd, None)`, so they
-never allocate a throwaway response channel.
+for the TOML config. At startup, `config::loader::resolve()` runs once to yield
+resolved `Settings` and `KeybindConfig`, constructing a single shared
+`Arc<Mutex<KeyDispatcher>>` passed through `EventLoop` into `StateManager` and
+`macos::event_tap` (`StateManager::reload_config` updates it via atomic
+`reload`). `macos::event_tap` is kept to CGEventTap lifecycle and FFI
+marshalling, delegating every keydown to `KeyDispatcher::on_keydown` (prefix
+arming/timeout, modifier masking, `SYSTEM_SAFE_SHORTCUTS` bypass, direct
+chords, and `!Command::is_repeatable()` autorepeat swallowing). The reply slot
+is nullable — only the IPC client gets one; keybinds and the config watcher
+send `DaemonEvent::Command(cmd, None)`, so they never allocate a throwaway
+response channel.
 
 ## Layout-Write Policy
 
-Every `set_window_rect` returns a `WriteOutcome` and the `LayoutWriteCache`
-decides what it means: skip-if-unchanged (no redundant AX writes), gone
-grace (a window is untracked only after repeated misses — any answering
-readback resets the timer), and pinned-write backoff (a window whose
+`LayoutWriter` executes reads, writes, and misplaced sweeps directly across
+`OsAdapter` using explicit `Instant` timing and caller-supplied gone grace.
+Every `set_window_rect` returns a `WriteOutcome` and `LayoutWriter` decides
+what it means: skip-if-unchanged (no redundant AX writes), read-before-write
+claiming, gone grace (250 ms normal / 10 s while wake resync is pending; any
+answering readback resets the timer), and pinned-write backoff (a window whose
 readbacks stop converging, e.g. a busy Firefox, is left alone for 15s after
-3 strikes instead of being rewritten every tick).
+3 strikes and silenced at 5 strikes until its target changes).
 
 ## Wake Resync
 
-`SystemWoke` only **arms** a resync — AX answers nothing for seconds after
+`SystemWoke` only **arms** `WakeState` — AX answers nothing for seconds after
 wake, and resyncing into the blackout would mark every live window gone.
-`on_tick` re-probes every 500ms and commits (re-attach observers, refresh
-display geometry, clear the write cache, re-tile) once a poll returns
-windows, or at a 20s deadline regardless.
+`on_tick` re-probes every 500ms and commits (re-attach observers, run unified
+topology heal while retaining workspace pills, batch `App identity` for new
+windows, clear `LayoutWriter`, re-tile visible workspaces) once a poll returns
+windows, or at a 20s deadline regardless, opening a 10s post-commit settle
+window for unreadable elements.
 
 ## Crate Layout
 

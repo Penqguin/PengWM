@@ -9,9 +9,8 @@ use pengwm_core::command::{Command, DaemonResponse, WorkspaceInfo};
 use pengwm_daemon::adapter::{ObserverRegistry, OsAdapter, WindowListing};
 use pengwm_daemon::adapter_macos::MacOsAdapter;
 use pengwm_daemon::bar_server::spawn_bar_server_with_path;
-use pengwm_daemon::config::keybinds::KeybindConfig;
+use pengwm_daemon::key_dispatch::KeyDispatcher;
 use pengwm_daemon::macos::ax_element;
-use pengwm_daemon::prefix::{PrefixConfig, PrefixKey};
 use pengwm_daemon::state::StateManager;
 use tokio::sync::mpsc;
 
@@ -380,10 +379,14 @@ name = "Fixture C"
         .filter(|other| *other != pid)
         .collect();
     let bar = spawn_bar_server_with_path(root.join("bar.sock").to_str().unwrap());
+    let (settings, keybinds) = pengwm_daemon::config::loader::resolve();
+    let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
+        &settings, keybinds,
+    )));
     let mut state = StateManager::new(
         tx,
-        Arc::new(Mutex::new(KeybindConfig::default())),
-        Arc::new(Mutex::new(PrefixKey::new(PrefixConfig::default()))),
+        settings,
+        dispatcher,
         Box::new(adapter),
         bar,
         excluded.clone(),
@@ -509,10 +512,14 @@ name = "Fixture C"
     std::fs::write(config_path, config).unwrap();
     let (tx, _rx) = mpsc::channel(512);
     let bar = spawn_bar_server_with_path(root.join("bar-restart.sock").to_str().unwrap());
+    let (settings, keybinds) = pengwm_daemon::config::loader::resolve();
+    let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
+        &settings, keybinds,
+    )));
     let mut state = StateManager::new(
         tx,
-        Arc::new(Mutex::new(KeybindConfig::default())),
-        Arc::new(Mutex::new(PrefixKey::new(PrefixConfig::default()))),
+        settings,
+        dispatcher,
         Box::new(MacOsAdapter::with_callback(Box::new(|_| {}))),
         bar,
         excluded,

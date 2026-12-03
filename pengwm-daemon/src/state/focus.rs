@@ -48,11 +48,6 @@ impl StateManager {
         self.focus.switch_until = Some(now + SWITCH_PROTECTION);
     }
 
-    /// Structural reset clears protection but retains quiet work and memory.
-    pub(super) fn reset_focus_protection(&mut self) {
-        self.focus.switch_until = None;
-    }
-
     /// Inspect whether a settle remains armed, including across wake blackout.
     #[cfg(test)]
     pub(super) fn focus_settle_dirty(&self) -> bool {

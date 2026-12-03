@@ -388,7 +388,7 @@ fn per_monitor_workspace_entries_respected() {
 }
 
 // -----------------------------------------------------------------------
-// Placement routing at birth (state::placement, ADR-0005)
+// Placement routing at birth (state::persistence, ADR-0005)
 // -----------------------------------------------------------------------
 
 #[test]

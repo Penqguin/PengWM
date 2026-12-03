@@ -147,11 +147,10 @@ fn moved_window_is_reasserted_on_next_layout() {
     // own animation settling: the OS-side rect must genuinely disagree
     // before the moved note observes it, or the note (like the
     // read-before-write check) correctly skips.
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
+    let now = std::time::Instant::now() + Duration::from_secs(5);
     handle.displace(100, 500.0, 500.0);
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(
         handle.writes() > writes_after_tile,
         "displaced window must be re-asserted"
@@ -208,14 +207,13 @@ fn apply_layout_untracks_window_gone_from_os() {
     // Invalidate the skip-if-unchanged entry so the next layout actually
     // attempts the write and observes the failure (mirrors the displaced
     // path; avoids depending on workspace capacity).
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
+    let mut now = std::time::Instant::now() + Duration::from_secs(5);
     // The old on_window_moved lever here rode its rect re-read returning
     // None (the fake closed the window) to invalidate the skip entry; the
     // carried-rect event can never fire for a closed window, so the test
     // states the intent directly — the note invalidates on unreadable.
-    sm.layout_cache.note_displaced(100, None);
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.layout_writer.note_displaced(100, None, now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(
         sm.store.contains(100),
         "first miss must start the gone grace, not untrack"
@@ -225,9 +223,8 @@ fn apply_layout_untracks_window_gone_from_os() {
         "grace window must keep its tree position"
     );
     // Still missing past the grace: genuinely gone, untrack.
-    sm.layout_cache
-        .age_gone_for_test(100, Duration::from_secs(30));
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(1);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(!sm.store.contains(100), "gone window must be untracked");
     assert!(
         sm.workspaces.iter().all(|ws| ws.find_window(100).is_none()),
@@ -252,7 +249,7 @@ fn transient_blackout_heals_without_retiling_as_new() {
     // mirror the post-wake cleared `applied_rects`.
     sm.os.close_window(100);
     handle.set_fault(100, Fault::Gone);
-    sm.layout_cache.drop_applied_for_test(100);
+    sm.layout_writer.invalidate(100);
     sm.apply_layout(sm.active_workspace_idx());
     assert!(
         sm.store.contains(100),
@@ -292,13 +289,14 @@ fn pinned_window_backs_off_writes_then_retries_after_backoff() {
     // the write must actually be attempted to observe the pin. (Pinned
     // failures never update the OS rect, so one displacement covers every
     // layout below.)
+    let mut now = std::time::Instant::now();
     handle.displace(100, 500.0, 500.0);
-    sm.layout_cache.drop_applied_for_test(100);
+    sm.layout_writer.invalidate(100);
 
     // Strikes 1–3: each layout attempts the write.
     for strike in 1..=3 {
         let calls = handle.writes();
-        sm.apply_layout(sm.active_workspace_idx());
+        sm.apply_layout_at(sm.active_workspace_idx(), now);
         assert_eq!(
             handle.writes(),
             calls + 1,
@@ -309,8 +307,8 @@ fn pinned_window_backs_off_writes_then_retries_after_backoff() {
     }
     // Backoff engaged: layouts skip the write entirely.
     let backed_off = handle.writes();
-    sm.apply_layout(sm.active_workspace_idx());
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(
         handle.writes(),
         backed_off,
@@ -322,9 +320,8 @@ fn pinned_window_backs_off_writes_then_retries_after_backoff() {
         "backed-off window keeps its tree position"
     );
     // Backoff expires: the next layout retries the write.
-    sm.layout_cache
-        .age_pin_for_test(100, Duration::from_secs(30));
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(30);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(
         handle.writes(),
         backed_off + 1,
@@ -333,11 +330,10 @@ fn pinned_window_backs_off_writes_then_retries_after_backoff() {
     // Heals (app drains its event loop): the write lands, the pin clears,
     // and the following layout skips via the applied entry.
     handle.clear_fault(100);
-    sm.layout_cache
-        .age_pin_for_test(100, Duration::from_secs(30));
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(30);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     let healed = handle.writes();
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(
         handle.writes(),
         healed,
@@ -354,7 +350,7 @@ fn returning_to_workspace_retries_a_previously_pinned_window() {
 
     handle.set_fault(100, Fault::Pinned);
     handle.displace(100, 500.0, 500.0);
-    sm.layout_cache.drop_applied_for_test(100);
+    sm.layout_writer.invalidate(100);
     for _ in 0..3 {
         sm.apply_layout(0);
     }
@@ -385,7 +381,7 @@ fn pinned_window_with_changed_target_starts_fresh() {
     sm.on_window_created(200, 42);
     handle.set_fault(100, Fault::Pinned);
     handle.displace(100, 500.0, 500.0);
-    sm.layout_cache.drop_applied_for_test(100);
+    sm.layout_writer.invalidate(100);
     for _ in 0..3 {
         sm.apply_layout(sm.active_workspace_idx());
     }
@@ -414,8 +410,8 @@ fn read_before_write_skips_placed_windows_without_cache() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
-    sm.layout_cache.drop_applied_for_test(100);
-    sm.layout_cache.drop_applied_for_test(200);
+    sm.layout_writer.invalidate(100);
+    sm.layout_writer.invalidate(200);
     let writes_before = handle.writes();
     sm.apply_layout(sm.active_workspace_idx());
     assert_eq!(

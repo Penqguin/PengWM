@@ -106,33 +106,27 @@ impl StateManager {
             return;
         }
 
-        // The one placement ask (`state::placement`): the seatbelt —
+        // The one placement ask (`state::persistence`): the seatbelt —
         // the most current fact about this window, and a rediscovery
         // answer only (ADR-0005: a birth never re-homes to a
         // remembered workspace). Then the config entry match (what the
         // app *is*). Then the active workspace — unassigned windows
         // open where the user is.
-        let remembered = self.where_should(window_id, pid);
+        let rediscovery = self.rediscovery_hint(window_id, pid);
         // The stale record's pending intent and opening order ride the
         // seatbelt answer only: an expired tombstone (confirmed destroy)
         // means this is a new window, which opens with a fresh order and
         // the placement policy's kind, not the dead window's.
-        let previous = remembered.and_then(|_| {
-            self.live_placement
-                .get(&window_id)
-                .filter(|rec| rec.pid == pid)
-                .map(|rec| (rec.pending, rec.order))
-        });
-        if let Some((_, order)) = previous {
-            self.store.restore_order(window_id, order);
+        if let Some(hint) = rediscovery {
+            self.store.restore_order(window_id, hint.order);
         }
         let routed = self.routed_workspace_for(identity);
-        let preferred = remembered
+        let preferred = rediscovery
+            .map(|hint| hint.workspace_idx)
             .or(routed)
             .unwrap_or_else(|| self.active_workspace_idx());
-        let kind = if remembered.is_some() {
-            previous
-                .and_then(|(pending, _)| pending)
+        let kind = if let Some(hint) = rediscovery {
+            hint.pending
                 .map(|p| p.kind)
                 .unwrap_or(PendingKind::Returning)
         } else if routed.is_some() {
@@ -156,12 +150,9 @@ impl StateManager {
             .note_identity(window_id, self.os.window_identity(window_id));
         // The shared admit funnel executes the routing tail now: a member
         // of a hidden workspace takes the hide placement inside
-        // `admit_window` (→ `place_admitted`). The initial
-        // hide pass ran inside `new()` while every tree was still empty —
-        // everything discovered after it (bootstrap poll, sweep, new
-        // windows) needs the same treatment, and gets it from the same
-        // seam.
-        self.admit_window(window_id, preferred, kind);
+        // `admit_window_with_identity` (→ `place_admitted`), reusing this
+        // pass's already-fetched `AppIdentity`.
+        self.admit_window_with_identity(window_id, preferred, kind, Some((pid, identity)));
         // One in-memory focus for both shapes: `add_window` focused the
         // window if admission tiled it, and this sets `focused_overlay`
         // if it is still waiting — including on a hidden workspace, so
@@ -407,6 +398,10 @@ impl StateManager {
     }
 
     pub fn on_window_moved(&mut self, window_id: WindowId, rect: Rect) {
+        self.on_window_moved_at(window_id, rect, Instant::now());
+    }
+
+    pub(super) fn on_window_moved_at(&mut self, window_id: WindowId, rect: Rect, now: Instant) {
         if self.store.is_parked(window_id) {
             // Hidden parks (bottom-edge rects) and fullscreen parks (macOS
             // owns the geometry) both stop the layout machinery here —
@@ -424,7 +419,6 @@ impl StateManager {
         {
             return;
         }
-        let now = Instant::now();
         // The event's rect IS the OS read — the notification callback read
         // the full rect on its own element moments ago, on this same
         // thread, and only fired the event because that read succeeded.
@@ -432,7 +426,8 @@ impl StateManager {
         // coalescing the old comment feared affects notification
         // frequency, never these coords) at two more AX round-trips per
         // move event — dozens per second during a drag.
-        self.layout_cache.note_displaced(window_id, Some(rect));
+        self.layout_writer
+            .note_displaced(window_id, Some(rect), now);
         self.drag.on_moved(
             window_id,
             rect.x,
@@ -465,6 +460,14 @@ impl StateManager {
     /// a tiled `Standard` sibling — a verdict a later re-read can't fix).
     /// The resync commit runs its own discovery pass from its own poll.
     pub(super) fn sync_untracked_windows(&mut self, pids: impl IntoIterator<Item = i32>) {
+        self.sync_untracked_windows_at(pids, Instant::now());
+    }
+
+    pub(super) fn sync_untracked_windows_at(
+        &mut self,
+        pids: impl IntoIterator<Item = i32>,
+        now: Instant,
+    ) {
         if !self.may_judge("discovery sweep") {
             return;
         }
@@ -475,22 +478,28 @@ impl StateManager {
         let listings = self.os.poll_windows_for_pids(&pids);
         // Untrack dead members first, so the discovery layouts below
         // compute targets against a tree that no longer holds them.
-        self.untrack_unlisted_windows(&listings);
-        // One batched identity ask for the whole pass: the adapter's memo
-        // resolves every miss against one running-apps scan, so the pass
-        // pays A pids' identities with one NSWorkspace sweep instead of
-        // two scans per pid.
-        let identities = self.os.app_identities(&pids);
+        self.untrack_unlisted_windows_at(&listings, now);
+        self.discover_listed_windows(&pids, listings, "sync_untracked");
+    }
+
+    /// Route every untracked window present in `listings`, batching
+    /// `App identity` once across `pids` so discovery passes (sweep and wake
+    /// resync) share one path.
+    pub(super) fn discover_listed_windows(
+        &mut self,
+        pids: &[i32],
+        listings: Vec<(i32, WindowListing)>,
+        source: &str,
+    ) {
+        let identities = self.os.app_identities(pids);
         for (pid, listing) in listings {
-            // One identity resolution per pid, not per window: the pass's
-            // NSWorkspace scans are paid once and every window of the app
-            // routes against the same answer.
             let identity = identities.get(&pid).cloned().unwrap_or_default();
-            let listed = StateManager::listing_evidence(&listing).unwrap_or(&[]);
+            let listed = listing.as_answered().unwrap_or(&[]);
             for window_id in listed.iter().copied() {
                 if !self.store.contains(window_id) {
                     log::info!(
-                        "sync_untracked: discovered untracked window {} pid {}",
+                        "{}: discovered untracked window {} pid {}",
+                        source,
                         window_id,
                         pid
                     );
@@ -498,6 +507,8 @@ impl StateManager {
                 }
             }
         }
+        #[cfg(test)]
+        self.assert_identity_invariant();
     }
 
     /// Untrack every tracked window its own pid's listing no longer
@@ -540,11 +551,19 @@ impl StateManager {
     /// retile, bar publish), so a closed window's siblings re-tile within
     /// one sweep cycle.
     pub(super) fn untrack_unlisted_windows(&mut self, listings: &[(i32, WindowListing)]) {
+        self.untrack_unlisted_windows_at(listings, Instant::now());
+    }
+
+    pub(super) fn untrack_unlisted_windows_at(
+        &mut self,
+        listings: &[(i32, WindowListing)],
+        now: Instant,
+    ) {
         if !self.may_judge("untrack_unlisted") {
             return;
         }
         for (pid, listing) in listings {
-            let Some(listed) = StateManager::listing_evidence(listing) else {
+            let Some(listed) = listing.as_answered() else {
                 // NoAnswer: the blackout signature, no judgment.
                 continue;
             };
@@ -618,7 +637,7 @@ impl StateManager {
                     // opened) — an unreadable element there is the
                     // blackout's signature, not a death. The sweep
                     // re-judges once the settle window passes.
-                    if self.in_wake_settle() {
+                    if self.in_wake_settle(now) {
                         log::debug!(
                             "untrack_unlisted: window {} pid {} unlisted and unreadable inside the wake settle window — blackout signature, not a death",
                             window_id,
@@ -648,7 +667,7 @@ impl StateManager {
             return;
         }
         let listing = self.os.poll_windows_for_pid(pid);
-        if StateManager::listing_evidence(&listing).is_none() {
+        if listing.as_answered().is_none() {
             // NoAnswer: no judgment (blackout signature).
             return;
         }
@@ -695,7 +714,7 @@ impl StateManager {
             // every per-window AX registration) is already gone — nothing
             // needs the cached elements from here on.
             self.os.forget_window(window_id);
-            self.layout_cache.forget(window_id);
+            self.layout_writer.forget(window_id);
             let _ = self
                 .event_tx
                 .try_send(DaemonEvent::WindowDestroyed(window_id));

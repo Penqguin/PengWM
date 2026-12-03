@@ -64,14 +64,13 @@ impl StateManager {
             }
             self.detach_member(source, id);
             self.store.set_popped_out(id, true);
-            self.layout_cache.forget(id);
-            self.deferred_hides.remove(&id);
+            self.layout_writer.forget(id);
+            self.space_gate.cancel_deferred_hide(id);
             // No home while popped out, including in restart/rediscovery data.
-            self.live_placement.remove(&id);
+            self.forget_placement(id);
             if self.drag.drag_window() == Some(id) || self.drag.overlap_target() == Some(id) {
                 self.drag.clear();
             }
-            self.session_dirty = true;
             self.apply_layout(source);
             self.os.raise_window(id);
         }
@@ -96,7 +95,6 @@ impl StateManager {
         } else {
             self.admit_window(wid, to, PendingKind::Explicit);
         }
-        self.session_dirty = true;
     }
 
     /// Remove any membership shape and report whether it was a popup.
@@ -120,9 +118,9 @@ impl StateManager {
     ) {
         self.workspaces[from].remove_pending(window.window_id);
         self.workspaces[to].add_pending(window);
-        self.deferred_hides.remove(&window.window_id);
+        self.space_gate.cancel_deferred_hide(window.window_id);
         if matches!(cause, PendingTransfer::Carry) {
-            self.layout_cache.invalidate(window.window_id);
+            self.layout_writer.invalidate(window.window_id);
         }
         self.note_where(window.window_id);
     }
@@ -152,13 +150,25 @@ impl StateManager {
                     PendingTransfer::TopologyRecovery,
                 );
             }
-            moved |= self.store.relocate_parked_overflow(idx, target);
+            if self.store.relocate_parked_overflow(idx, target) {
+                moved = true;
+                self.persistence.mark_dirty();
+            }
         }
-        self.session_dirty |= moved;
         moved.then_some(target)
     }
 
     pub(super) fn admit_window(&mut self, id: WindowId, target: usize, kind: PendingKind) {
+        self.admit_window_with_identity(id, target, kind, None);
+    }
+
+    pub(super) fn admit_window_with_identity(
+        &mut self,
+        id: WindowId,
+        target: usize,
+        kind: PendingKind,
+        known: Option<(i32, &super::AppIdentity)>,
+    ) {
         if target >= self.workspaces.len() || self.find_workspace_of_any(id).is_some() {
             return;
         }
@@ -168,13 +178,20 @@ impl StateManager {
             kind,
             order,
         });
-        self.fill_workspace_slots(target);
-        self.note_where(id);
-        self.session_dirty = true;
+        self.fill_workspace_slots_with_identity(target, known);
+        self.note_where_with_identity(id, known);
         self.place_admitted(id, target);
     }
 
     pub(super) fn fill_workspace_slots(&mut self, idx: usize) {
+        self.fill_workspace_slots_with_identity(idx, None);
+    }
+
+    fn fill_workspace_slots_with_identity(
+        &mut self,
+        idx: usize,
+        known: Option<(i32, &super::AppIdentity)>,
+    ) {
         if !self.workspace_may_act(idx) || !self.may_judge("overflow admission") {
             return;
         }
@@ -185,12 +202,9 @@ impl StateManager {
         }
         self.park_hidden_pending(idx);
         let admitted = self.workspaces[idx].fill_slots(self.displays.max_tiles());
-        if !admitted.is_empty() {
-            self.session_dirty = true;
-        }
         for id in admitted {
-            self.note_where(id);
-            self.layout_cache.invalidate(id);
+            self.note_where_with_identity(id, known);
+            self.layout_writer.invalidate(id);
         }
     }
 
@@ -213,7 +227,6 @@ impl StateManager {
             self.transfer_pending_member(from, to, window, PendingTransfer::Carry);
         }
         self.fill_workspace_slots(to);
-        self.session_dirty = true;
     }
 
     /// Carry a pending member to a resolved display workspace, preserving intent.
@@ -228,7 +241,6 @@ impl StateManager {
         };
         self.transfer_pending_member(idx, target, window, PendingTransfer::Carry);
         self.fill_workspace_slots(target);
-        self.session_dirty = true;
         for end in [idx, target] {
             if self.displays.is_visible(end, &self.workspaces) {
                 self.apply_layout(end);
@@ -254,7 +266,6 @@ impl StateManager {
                 continue;
             }
             self.park_current_member(id, ParkReason::Hide);
-            self.session_dirty = true;
         }
     }
 
@@ -296,7 +307,6 @@ impl StateManager {
         if self.store.is_cross_workspace_overlay(window_id) {
             return false;
         }
-        self.session_dirty = true;
         if self.store.is_fullscreen_parked(window_id) {
             // A hide landed while the window sat fullscreen-parked: upgrade
             // the parking reason and keep the remembered idx. The fullscreen
@@ -307,6 +317,7 @@ impl StateManager {
                 window_id
             );
             self.store.upgrade_park_to_hide(window_id);
+            self.persistence.mark_dirty();
             return false;
         }
         let Some(idx) = self.find_workspace_of_any(window_id) else {
@@ -365,7 +376,8 @@ impl StateManager {
             .filter(|&idx| idx < self.workspaces.len())
             .unwrap_or_else(|| {
                 let identity = self.app_identity(pid);
-                self.where_should(window_id, pid)
+                self.rediscovery_hint(window_id, pid)
+                    .map(|hint| hint.workspace_idx)
                     .or_else(|| self.routed_workspace_for(&identity))
                     .unwrap_or_else(|| self.active_workspace_idx())
             });
@@ -432,7 +444,6 @@ impl StateManager {
     }
 
     pub(super) fn remove_member(&mut self, window_id: WindowId, confirmed_destroy: bool) {
-        self.session_dirty = true;
         if let Some(idx) = self.find_workspace_of_any(window_id) {
             let is_visible = self.displays.is_visible(idx, &self.workspaces);
             self.detach_member(idx, window_id);
@@ -443,11 +454,10 @@ impl StateManager {
             }
         }
         if let Some(pid) = self.store.unregister(window_id) {
-            self.note_placement_closed(window_id, confirmed_destroy);
-            self.prune_stale_placements(pid);
+            self.note_placement_closed(window_id, pid, confirmed_destroy);
         }
-        self.layout_cache.forget(window_id);
-        self.deferred_hides.remove(&window_id);
+        self.layout_writer.forget(window_id);
+        self.space_gate.cancel_deferred_hide(window_id);
         // One funnel for OS-side eviction: destroyed notification, missed
         // notification sweep, gone-grace, and app termination all reach
         // here, so the cached element and its registrations never outlive
@@ -538,7 +548,7 @@ impl StateManager {
         if self.displays.is_visible(workspace_idx, &self.workspaces) {
             self.apply_layout(workspace_idx);
         } else {
-            self.hide_window_in_workspace(window_id, workspace_idx);
+            self.hide_windows_for_workspace(workspace_idx, &[window_id], std::time::Instant::now());
         }
     }
 

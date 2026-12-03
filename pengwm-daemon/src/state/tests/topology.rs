@@ -96,3 +96,98 @@ fn redisplay_with_unchanged_geometry_is_a_noop() {
     let ids2: Vec<u32> = sm.workspaces.iter().map(|ws| ws.monitor_id).collect();
     assert_eq!(ids, ids2);
 }
+
+#[test]
+fn heal_preserves_members_and_bounds_on_display_removal() {
+    let (mut sm, handle) = common::setup_with_handle(2);
+    sm.on_window_created(300, 42);
+    sm.on_window_created(400, 42);
+
+    handle.set_displays(vec![display(1, (0, 0), (1920, 1080))]);
+    sm.run_topology_sync();
+
+    assert!(!sm.displays.active().contains_key(&2));
+    assert!(sm.workspaces.iter().all(|ws| ws.monitor_id == 1));
+    assert!(sm
+        .workspaces
+        .iter()
+        .all(|ws| ws.monitor_size() == (1920, 1080)));
+    for wid in [300u64, 400] {
+        assert!(
+            handle.rect(wid).is_some()
+                || sm.workspaces.iter().any(|ws| ws.find_window(wid).is_some()),
+            "win {wid} must remain managed across display removal"
+        );
+        if let Some(r) = handle.rect(wid) {
+            assert!(
+                r.x + r.width <= 1920.0 && r.y + r.height <= 1080.0,
+                "win {wid} wrote outside survivor bounds: {r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn heal_stays_consistent_across_replug_burst_and_new_display_id() {
+    let (mut sm, handle) = common::setup_with_handle(2);
+    sm.on_window_created(300, 42);
+
+    handle.set_displays(vec![display(1, (0, 0), (1920, 1080))]);
+    sm.run_topology_sync();
+    assert_eq!(sm.displays.active().len(), 1);
+    sm.run_topology_sync();
+    assert_eq!(sm.displays.active().len(), 1);
+    assert!(sm.workspaces.iter().all(|ws| ws.monitor_id == 1));
+
+    // Re-plugged monitor arrives with a fresh CG display ID.
+    handle.set_displays(vec![
+        display(1, (0, 0), (1920, 1080)),
+        display(8, (-1180, 153), (1180, 820)),
+    ]);
+    sm.run_topology_sync();
+    assert_eq!(sm.displays.active().len(), 2);
+    assert!(sm.displays.active().contains_key(&8));
+}
+
+#[test]
+fn empty_display_snapshot_leaves_topology_untouched() {
+    let (mut sm, handle) = common::setup_with_handle(2);
+    sm.on_window_created(300, 42);
+    let names: Vec<String> = sm.workspaces.iter().map(|ws| ws.name.clone()).collect();
+
+    handle.set_displays(vec![]);
+    sm.run_topology_sync();
+
+    assert_eq!(
+        sm.workspaces
+            .iter()
+            .map(|ws| ws.name.clone())
+            .collect::<Vec<_>>(),
+        names,
+        "mid-unplug empty display list preserves current workspaces"
+    );
+}
+
+#[test]
+fn repeated_topology_sync_settles_into_noop() {
+    let (mut sm, handle) = common::setup_with_handle(2);
+    sm.on_window_created(300, 42);
+
+    handle.set_displays(vec![display(1, (0, 0), (1920, 1080))]);
+    sm.run_topology_sync();
+
+    let names: Vec<String> = sm.workspaces.iter().map(|ws| ws.name.clone()).collect();
+    let active = sm.displays.active().clone();
+    for _ in 0..3 {
+        sm.run_topology_sync();
+        assert_eq!(sm.displays.active(), &active, "settled");
+        assert_eq!(
+            sm.workspaces
+                .iter()
+                .map(|ws| ws.name.clone())
+                .collect::<Vec<_>>(),
+            names,
+            "settled"
+        );
+    }
+}

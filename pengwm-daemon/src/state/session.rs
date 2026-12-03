@@ -204,11 +204,7 @@ pub fn load_from(path: &Path) -> Option<Session> {
     }
 }
 
-/// Convenience wrappers using the default path.
-pub fn save_default(session: &Session) -> anyhow::Result<()> {
-    save_to(session, &session_file_path())
-}
-
+/// Convenience loader using the default path.
 pub fn load_default() -> Option<Session> {
     load_from(&session_file_path())
 }

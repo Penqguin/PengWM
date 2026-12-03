@@ -91,28 +91,6 @@ fn rejected_os_some_replaces_memory_without_falling_back() {
 }
 
 #[test]
-fn structural_reset_preserves_armed_work_and_settled_memory() {
-    let (mut sm, handle) = setup_with_handle(1);
-    sm.on_window_created(100, 42);
-    sm.on_window_created(200, 42);
-    handle.set_focused_window(42, Some(200));
-    sm.on_window_focused_event(200);
-    settle(&mut sm);
-
-    sm.on_window_focused_event(100);
-    assert!(sm.wm_reset().is_some());
-    assert!(sm.focus_settle_dirty(), "reset retains the pending drain");
-    // Reset re-admits members; choose a contrasting immediate seat without
-    // changing the settle obligation or its remembered OS observation.
-    sm.on_window_focused(100);
-    handle.set_focused_window(42, None);
-    settle(&mut sm);
-
-    assert_eq!(sm.workspaces[0].focused_window_id(), Some(200));
-    assert!(!sm.focus_settle_dirty());
-}
-
-#[test]
 fn native_space_limbo_keeps_immediate_and_settled_focus_bookkeeping() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);

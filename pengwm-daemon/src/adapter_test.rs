@@ -89,6 +89,8 @@ pub struct TestAdapter {
     /// `window_classes` cache, modeling "the app reported differently
     /// the moment routing asked".
     pub fresh_window_classes: RefCell<HashMap<WindowId, WindowClass>>,
+    /// Number of `app_identities` calls served (verifies batched identity asks).
+    pub app_identities_calls: Cell<usize>,
     /// Native-Space gate snapshot: `display id → on first user desktop`.
     /// `Some(empty)` (the default) = detector answered, all displays
     /// allowed; `None` = detector unavailable (fail-open path).
@@ -127,6 +129,7 @@ impl Default for TestAdapter {
             observer_age: RefCell::new(HashMap::new()),
             refreshes: Cell::new(0),
             fresh_window_classes: RefCell::new(HashMap::new()),
+            app_identities_calls: Cell::new(0),
             first_desktop: RefCell::new(Some(HashMap::new())),
         }
     }
@@ -929,6 +932,8 @@ impl OsAdapter for TestAdapter {
     }
 
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
+        self.app_identities_calls
+            .set(self.app_identities_calls.get() + 1);
         // No memo: every ask reads the current injections, so tests that
         // inject after an ask still see the fresh answer.
         pids.iter()
@@ -958,6 +963,10 @@ impl OsAdapter for TestAdapter {
 }
 
 impl TestHandle {
+    pub fn app_identities_calls(&self) -> usize {
+        self.0.app_identities_calls.get()
+    }
+
     /// Toggle the frontmost app mid-life (the focus-settle tests).
     pub fn set_frontmost(&self, pid: Option<i32>) {
         self.0.frontmost.set(pid);

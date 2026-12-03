@@ -372,7 +372,6 @@ pub struct PillCard {
     pub number: usize,
     pub name: String,
     pub focused: bool,
-    pub center: (f64, f64),
 }
 
 impl PillCard {

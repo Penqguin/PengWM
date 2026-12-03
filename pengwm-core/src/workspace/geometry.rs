@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::layout::Rect;
 use crate::tree::WindowId;
@@ -45,6 +45,30 @@ impl Workspace {
         }
 
         output
+    }
+
+    /// Tiled, non-magnified windows sitting along the workspace's top row.
+    /// Top-band clamping checks only apply to these windows; magnified tiles,
+    /// popups, and pending overlays are excluded.
+    pub fn top_edge_tiles(&self, rects: &HashMap<WindowId, Rect>) -> HashSet<WindowId> {
+        let tiled_windows = self.all_windows();
+        let Some(top_y) = tiled_windows
+            .iter()
+            .filter(|wid| self.magnified != Some(**wid))
+            .filter_map(|wid| rects.get(wid).map(|rect| rect.y))
+            .min_by(f64::total_cmp)
+        else {
+            return HashSet::new();
+        };
+        tiled_windows
+            .into_iter()
+            .filter(|wid| self.magnified != Some(*wid))
+            .filter(|wid| {
+                rects
+                    .get(wid)
+                    .is_some_and(|rect| (rect.y - top_y).abs() <= 1.0)
+            })
+            .collect()
     }
 
     /// Whether `window_id` is a workspace-bound popup member. Popups are

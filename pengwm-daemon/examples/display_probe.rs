@@ -1,8 +1,8 @@
 //! Display-geometry probe (diagnostic tool, read-only). Prints, for every
 //! live display: the daemon's own `active_displays()` view (inset-clamped
-//! AX space), the raw CG bounds, the AppKit `NSScreen` frames, the
-//! per-display top insets the WM folds into tiling, and any learned top
-//! bands. Run from the repo root: `cargo run -p pengwm-daemon --example display_probe`
+//! AX space), the raw CG bounds, the AppKit `NSScreen` frames, and the
+//! per-display top insets the WM folds into tiling. Run from the repo root:
+//! `cargo run -p pengwm-daemon --example display_probe`
 
 use core_graphics::display::CGDisplay;
 
@@ -41,11 +41,6 @@ fn main() {
     println!("---- AppKit visibleFrame top insets (the menu-bar math) ----");
     for (id, inset) in pengwm_daemon::macos::ns_workspace::screen_top_insets() {
         println!("top inset id={}: {}px", id, inset);
-    }
-
-    println!("---- learned top bands (renormalization memory) ----");
-    for (id, band) in pengwm_daemon::macos::cg_display::learned_top_bands() {
-        println!("learned band id={}: {}px", id, band);
     }
 
     println!("---- primary ----");

@@ -1,6 +1,7 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::common::*;
+use crate::state::blackout::WakeState;
 
 #[test]
 fn system_woke_resyncs_and_retiles() {
@@ -10,9 +11,10 @@ fn system_woke_resyncs_and_retiles() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
+    let now = Instant::now();
     let writes_after_tile = handle.writes();
     // Identical layout skips before wake.
-    sm.apply_layout(sm.active_workspace_idx());
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert_eq!(handle.writes(), writes_after_tile);
     // Window that appeared mid-sleep: OS knows it, store does not.
     handle.inject_window(42, 300);
@@ -20,9 +22,9 @@ fn system_woke_resyncs_and_retiles() {
     // the read-before-write check can't skip it and a rewrite is forced.
     // (Without this, placed windows correctly skip and no write happens.)
     handle.displace(200, 200.0, 200.0);
-    sm.on_system_woke();
+    sm.on_system_woke_at(now);
     // The resync is deferred until AX answers; the tick drives it.
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(
         sm.workspaces.iter().any(|ws| ws.find_window(300).is_some()),
         "wake must tile windows missed during sleep"
@@ -43,6 +45,7 @@ fn transient_resize_failure_stays_tracked_and_retries() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
+    let mut now = Instant::now();
     handle.set_fault(
         100,
         Fault::Transient("kAXErrorFailure (live resize)".into()),
@@ -54,10 +57,9 @@ fn transient_resize_failure_stays_tracked_and_retries() {
     handle.displace(100, 500.0, 500.0);
 
     // Force a rewrite attempt (mirrors the displaced path).
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(
         sm.store.contains(100),
         "transient failure must not untrack the window"
@@ -67,27 +69,25 @@ fn transient_resize_failure_stays_tracked_and_retries() {
         "transient failure must not drop the window from the tree"
     );
     assert!(
-        sm.layout_cache.throttle_armed(100),
+        sm.layout_writer.throttle_armed(100),
         "first failure should arm the log throttle"
     );
 
     // Immediate retry (the next layout while still contested): still tracked,
     // throttle entry unchanged (repeat logs at debug, no spam).
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(1);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(sm.store.contains(100));
-    assert!(sm.layout_cache.throttle_armed(100));
+    assert!(sm.layout_writer.throttle_armed(100));
 
     // Contention clears: the write lands and the throttle resets.
     handle.clear_fault(100);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(1);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(
-        !sm.layout_cache.throttle_armed(100),
+        !sm.layout_writer.throttle_armed(100),
         "success must clear the throttle so the next episode logs fresh"
     );
     assert!(sm.workspaces.iter().any(|ws| ws.find_window(100).is_some()));
@@ -100,6 +100,7 @@ fn drift_failure_stays_tracked_and_retries_without_poisoning_cache() {
     // and only a full quit + reopen (fresh WindowId) heals it.
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
+    let mut now = Instant::now();
     handle.set_fault(100, Fault::Drift);
     // Displace the OS-side rect so the read-before-write check can't skip:
     // the write must actually be attempted to observe the drift. (Drift
@@ -108,28 +109,26 @@ fn drift_failure_stays_tracked_and_retries_without_poisoning_cache() {
     handle.displace(100, 500.0, 500.0);
 
     // Force a rewrite attempt (mirrors the displaced path).
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(5);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(sm.store.contains(100), "drift must not untrack the window");
     assert!(
         sm.workspaces.iter().any(|ws| ws.find_window(100).is_some()),
         "drift must not drop the window from the tree"
     );
     assert!(
-        sm.layout_cache.throttle_armed(100),
+        sm.layout_writer.throttle_armed(100),
         "drift should arm the log throttle as transient"
     );
 
     // Drift clears (Firefox becomes resizable): next layout lands.
     handle.clear_fault(100);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.on_window_moved(100, handle.rect(100).unwrap());
-    sm.apply_layout(sm.active_workspace_idx());
+    now += Duration::from_secs(1);
+    sm.on_window_moved_at(100, handle.rect(100).unwrap(), now);
+    sm.apply_layout_at(sm.active_workspace_idx(), now);
     assert!(
-        !sm.layout_cache.throttle_armed(100),
+        !sm.layout_writer.throttle_armed(100),
         "success must clear the throttle"
     );
     assert!(sm.workspaces.iter().any(|ws| ws.find_window(100).is_some()));
@@ -143,9 +142,10 @@ fn wake_skips_windows_already_at_target() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
+    let now = Instant::now();
     let writes_after_tile = handle.writes();
-    sm.on_system_woke();
-    sm.on_tick();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
     assert!(
         !sm.wake_resync_pending(),
         "AX answered, so the resync committed"
@@ -173,12 +173,10 @@ fn misplaced_sweep_retiles_tracked_window_without_new_id() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     let writes_after_tile = handle.writes();
-    // Externally displace the OS rect far from target, past grace.
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
+    // Externally displace the OS rect far from target, past grace and sweep interval.
+    let now = Instant::now() + Duration::from_secs(5);
     handle.displace(100, 200.0, 200.0);
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(
         handle.writes() > writes_after_tile,
         "misplaced sweep must force a rewrite"
@@ -197,18 +195,18 @@ fn pin_backoff_survives_the_misplaced_sweep() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
+    let tiled = handle.rect(100).expect("initial tile rect");
     handle.set_fault(100, Fault::Pinned);
     handle.displace(100, 500.0, 500.0);
-    // Age the skip entry past DISPLACE_GRACE, as 2s of wall clock would.
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
 
+    // Advance past DISPLACE_GRACE and sweep every 2 seconds.
+    let mut now = Instant::now() + Duration::from_secs(5);
     let mut per_sweep = Vec::new();
     for _ in 0..6 {
         let before = handle.writes();
-        sm.force_window_sweep_for_test();
-        sm.on_tick();
+        sm.on_tick_at(now);
         per_sweep.push(handle.writes() - before);
+        now += Duration::from_secs(2);
     }
     assert_eq!(
         per_sweep,
@@ -223,15 +221,13 @@ fn pin_backoff_survives_the_misplaced_sweep() {
 
     // Time-bounded, never permanent: when the timer expires the sweep
     // retries exactly once, then goes quiet again for another backoff.
-    sm.layout_cache
-        .age_pin_for_test(100, Duration::from_secs(30));
+    now += Duration::from_secs(16);
     let before = handle.writes();
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert_eq!(handle.writes() - before, 1, "expired backoff retries once");
+    now += Duration::from_secs(2);
     let before = handle.writes();
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert_eq!(
         handle.writes() - before,
         0,
@@ -240,15 +236,17 @@ fn pin_backoff_survives_the_misplaced_sweep() {
 
     // The app finally accepts writes: the pin heals and the window lands.
     handle.clear_fault(100);
-    sm.layout_cache
-        .age_pin_for_test(100, Duration::from_secs(30));
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
-    assert!(
-        !sm.layout_cache
-            .pin_backoff_active(100, std::time::Instant::now()),
-        "a landed write clears the pin"
-    );
+    now += Duration::from_secs(16);
+    sm.on_tick_at(now);
+    assert_eq!(handle.rect(100), Some(tiled), "healed write lands");
+
+    // Observable proof that the landed write cleared the pin: displacing
+    // past DISPLACE_GRACE re-asserts immediately instead of being capped/backed off.
+    handle.displace(100, 400.0, 0.0);
+    now += Duration::from_secs(5);
+    let before = handle.writes();
+    sm.on_tick_at(now);
+    assert_eq!(handle.writes() - before, 1, "a landed write clears the pin");
 }
 
 #[test]
@@ -262,9 +260,10 @@ fn wake_resync_waits_for_ax_instead_of_writing_through_stale_elements() {
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     let writes_after_tile = handle.writes();
+    let mut now = Instant::now();
 
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
+    sm.on_system_woke_at(now);
     assert!(
         sm.wake_resync_pending(),
         "wake arms the resync, it does not run it"
@@ -273,8 +272,8 @@ fn wake_resync_waits_for_ax_instead_of_writing_through_stale_elements() {
     // Several ticks through the blackout: no writes, and crucially no
     // gone-grace timers started on windows that are very much alive.
     for _ in 0..4 {
-        sm.age_wake_probe_for_test();
-        sm.on_tick();
+        sm.on_tick_at(now);
+        now += WakeState::PROBE_INTERVAL;
     }
     assert!(sm.wake_resync_pending(), "still waiting on AX");
     assert_eq!(
@@ -290,8 +289,7 @@ fn wake_resync_waits_for_ax_instead_of_writing_through_stale_elements() {
     handle.set_ax_blackout(false);
     handle.inject_window(42, 300);
     handle.displace(200, 300.0, 300.0);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
 
     assert!(!sm.wake_resync_pending(), "resync commits once AX answers");
     assert!(
@@ -310,16 +308,16 @@ fn sweep_untrack_is_suppressed_while_wake_resync_pending() {
     // live app lists nothing, so the listing diff has no usable evidence
     // — acting on it would untrack the whole desktop. The pending untrack
     // resumes the moment AX answers: the committed resync untracks
-    // windows that closed during sleep in the same pass it re-tiles.
+    // windows that closed during sleep once the settle window passes.
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     handle.unlist_window(42, 100);
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
 
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(
         sm.wake_resync_pending(),
         "blackout keeps the resync waiting"
@@ -336,16 +334,15 @@ fn sweep_untrack_is_suppressed_while_wake_resync_pending() {
     // untracks it once the settle window passes.
     handle.set_fault(100, Fault::Gone);
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending(), "resync commits once AX answers");
     assert!(
         sm.store.contains(100),
         "the commit pass judges nothing inside its own settle window"
     );
-    sm.age_wake_committed_for_test();
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    now += WakeState::WAKE_GONE_GRACE + Duration::from_millis(1);
+    sm.on_tick_at(now);
     assert!(
         !sm.store.contains(100),
         "the sweep untracks the window that closed during sleep, post-settle"
@@ -365,14 +362,14 @@ fn wake_resync_commits_at_the_deadline_even_if_ax_never_answers() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
 
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(sm.wake_resync_pending(), "not yet at the deadline");
 
-    sm.age_wake_deadline_for_test();
-    sm.on_tick();
+    now += WakeState::DEADLINE;
+    sm.on_tick_at(now);
     assert!(
         !sm.wake_resync_pending(),
         "deadline commits the resync and disarms it"
@@ -385,13 +382,13 @@ fn double_wake_notification_arms_once() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
-    sm.on_system_woke();
+    let now = Instant::now();
+    sm.on_system_woke_at(now);
+    sm.on_system_woke_at(now + Duration::from_millis(10));
     assert!(sm.wake_resync_pending());
     // One commit clears it; the duplicate did not queue a second resync.
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending());
 }
 
@@ -417,9 +414,9 @@ fn wake_settle_sweep_cannot_untrack_a_hidden_workspace_member() {
     // Sleep → wake. The app now omits the window (off-Space) and its
     // stale element ref reads as absent — the misjudgment shape.
     handle.unlist_window(42, 100);
-    sm.on_system_woke();
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
     assert!(
         !sm.wake_resync_pending(),
         "precondition: the resync committed (pid 42 still lists window 200)"
@@ -427,9 +424,8 @@ fn wake_settle_sweep_cannot_untrack_a_hidden_workspace_member() {
 
     // The settle window passes; the sweep re-judges. The old behavior
     // untracked the live window here.
-    sm.age_wake_committed_for_test();
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    now += WakeState::WAKE_GONE_GRACE + Duration::from_millis(1);
+    sm.on_tick_at(now);
     assert!(
         sm.store.contains(100),
         "a hidden-workspace member must not be untracked by the listing diff"
@@ -504,11 +500,11 @@ fn hidden_reconcile_sits_out_the_blackout() {
         "precondition: the window is Hide-parked"
     );
 
+    let mut now = Instant::now();
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
+    sm.on_system_woke_at(now);
     sm.store.force_reconcile_for_test();
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_tick_at(now);
     assert!(
         sm.wake_resync_pending(),
         "precondition: still in the blackout"
@@ -525,8 +521,8 @@ fn hidden_reconcile_sits_out_the_blackout() {
     // AX answers; the resync commits. The sweep now runs again — 200 is
     // genuinely still hidden, so it survives post-commit re-derivation.
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending());
     assert!(sm.store.is_hidden(200), "still hidden, so still parked");
     assert!(sm.workspaces[0].find_window(200).is_none());
@@ -534,9 +530,8 @@ fn hidden_reconcile_sits_out_the_blackout() {
     // The user un-minimizes: the reveal happens through the sweep or the
     // event path the moment judgment is free.
     handle.clear_hidden_window(200);
-    sm.store.force_reconcile_for_test();
-    sm.age_wake_committed_for_test();
-    sm.on_tick();
+    now += WakeState::WAKE_GONE_GRACE + Duration::from_millis(1);
+    sm.on_tick_at(now);
     assert!(
         !sm.store.is_hidden(200),
         "post-blackout the sweep re-tiles the un-minimized window"
@@ -559,12 +554,12 @@ fn misplaced_sweep_sits_out_the_blackout() {
     sm.on_window_created(200, 42);
     let writes_after_tile = handle.writes();
 
+    let mut now = Instant::now();
     handle.displace(100, 400.0, 0.0);
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
-    sm.force_window_sweep_for_test();
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_system_woke_at(now);
+    now += Duration::from_secs(2);
+    sm.on_tick_at(now);
     assert!(
         sm.wake_resync_pending(),
         "precondition: still in the blackout"
@@ -577,8 +572,8 @@ fn misplaced_sweep_sits_out_the_blackout() {
 
     // AX answers: the resync commits and re-asserts everything.
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending());
     assert!(
         handle.writes() > writes_after_tile,
@@ -598,12 +593,12 @@ fn discovery_sweep_sits_out_the_blackout() {
     // unreadable class read (a real popup frozen as a tiled sibling).
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
+    let mut now = Instant::now();
     handle.set_ax_blackout(true);
     handle.inject_window(42, 300);
-    sm.on_system_woke();
-    sm.force_window_sweep_for_test();
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_system_woke_at(now);
+    now += Duration::from_secs(2);
+    sm.on_tick_at(now);
     assert!(
         sm.wake_resync_pending(),
         "precondition: still in the blackout"
@@ -614,8 +609,8 @@ fn discovery_sweep_sits_out_the_blackout() {
     );
 
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending());
     assert!(
         sm.workspaces.iter().any(|ws| ws.find_window(300).is_some()),
@@ -635,15 +630,15 @@ fn focus_settle_sits_out_the_blackout() {
     sm.on_window_created(200, 42);
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(200));
-    sm.on_window_focused_event(200);
+    let mut now = Instant::now();
+    sm.on_window_focused_event_at(200, now);
 
     // Past the settle quiet window, then sleep + wake: the drain is due
     // but its evidence is blacked out.
-    std::thread::sleep(Duration::from_millis(300));
+    now += Duration::from_millis(300);
     handle.set_ax_blackout(true);
-    sm.on_system_woke();
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
     assert!(
         sm.wake_resync_pending(),
         "precondition: still in the blackout"
@@ -656,8 +651,8 @@ fn focus_settle_sits_out_the_blackout() {
     // AX answers: the resync commits, and the now-unlocked drain in the
     // same tick commits the OS truth.
     handle.set_ax_blackout(false);
-    sm.age_wake_probe_for_test();
-    sm.on_tick();
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
     assert!(!sm.wake_resync_pending());
     assert!(
         !sm.focus_settle_dirty(),

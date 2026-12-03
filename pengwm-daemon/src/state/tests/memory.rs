@@ -1,18 +1,16 @@
-use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 use super::super::StateManager;
-use super::common::{make_adapter, setup_with_handle, test_prefix};
+use super::common::{make_adapter, setup_with_handle, test_dispatcher};
 use crate::adapter_test::{TestAdapter, TestHandle};
 use crate::bar_server::BarSender;
-use crate::config::keybinds::KeybindConfig;
+use crate::config::Settings;
 
 /// Harness like `common::setup_with_handle`, with pids excluded from
 /// management (the menubar role).
 fn setup_with_excluded(display_count: u32, excluded: Vec<i32>) -> (StateManager, TestHandle) {
     let (tx, _) = mpsc::channel(64);
-    let keybinds = Arc::new(Mutex::new(KeybindConfig::default()));
-    let prefix = test_prefix();
+    let dispatcher = test_dispatcher();
     let adapter: TestAdapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);
     let boxed: Box<dyn crate::adapter::OsAdapter> = Box::new(handle.shared());
@@ -20,8 +18,8 @@ fn setup_with_excluded(display_count: u32, excluded: Vec<i32>) -> (StateManager,
     (
         StateManager::new(
             tx,
-            keybinds,
-            prefix,
+            Settings::default(),
+            dispatcher,
             boxed,
             BarSender::from_channel(bar_tx),
             excluded,

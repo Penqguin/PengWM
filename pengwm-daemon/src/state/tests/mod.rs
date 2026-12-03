@@ -13,7 +13,6 @@ mod overflow;
 mod persistence;
 mod popout;
 mod popup;
-mod reset;
 mod space_gate;
 mod topology;
 mod untracked;

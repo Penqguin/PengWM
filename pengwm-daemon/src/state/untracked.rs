@@ -108,7 +108,7 @@ impl StateManager {
                 }
                 // Global raise (wake / reveal_all): an overlay sitting on
                 // a Space-gated display must not be re-stacked either.
-                None if self.space_limbo.is_empty() => false,
+                None if !self.space_gate.has_gated_displays() => false,
                 None => {
                     let Some(rect) = self.os.window_rect(wid) else {
                         continue;

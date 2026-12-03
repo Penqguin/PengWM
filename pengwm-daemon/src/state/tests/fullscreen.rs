@@ -320,10 +320,8 @@ fn failed_write_probes_fullscreen_and_parks() {
     // the 2s misplaced sweep, exactly as the drifted window is re-checked in
     // production: age past the displacement grace, displace, sweep.
     handle.displace(100, 50.0, 50.0);
-    sm.layout_cache
-        .age_applied_for_test(100, std::time::Duration::from_secs(5));
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    sm.on_tick_at(now);
 
     assert!(
         sm.workspaces.iter().all(|ws| ws.find_window(100).is_none()),

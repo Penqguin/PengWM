@@ -65,3 +65,42 @@ fn magnify_and_popup_share_overlay_geometry() {
     let rects = ws.layout(0.0, 0.0);
     assert_eq!(rects[&100], rects[&300], "one centered-overlay computation");
 }
+
+#[test]
+fn top_edge_tiles_reports_only_non_magnified_top_row_tiles() {
+    use std::collections::HashSet;
+
+    let mut ws = make_workspace();
+    let empty_rects = ws.layout(10.0, 10.0);
+    assert!(ws.top_edge_tiles(&empty_rects).is_empty());
+
+    ws.add_window(100, None);
+    let rects = ws.layout(10.0, 10.0);
+    assert_eq!(ws.top_edge_tiles(&rects), HashSet::from([100]));
+
+    // Side-by-side (Vertical split): both tiles share the top edge.
+    ws.add_window(200, None);
+    let rects = ws.layout(10.0, 10.0);
+    assert_eq!(ws.top_edge_tiles(&rects), HashSet::from([100, 200]));
+
+    // Stack 200 vertically below 100 (Horizontal split): only 100 touches top edge.
+    let mut stacked = make_workspace();
+    stacked.add_window(100, None);
+    stacked.apply_split_direction(crate::tree::SplitDirection::Horizontal);
+    stacked.add_window(200, None);
+    let stacked_rects = stacked.layout(10.0, 10.0);
+    assert!(stacked_rects[&100].y < stacked_rects[&200].y);
+    assert_eq!(stacked.top_edge_tiles(&stacked_rects), HashSet::from([100]));
+
+    // Magnifying 100 excludes it from top_edge_tiles; popup and pending overlays stay excluded.
+    ws.focus_window(100);
+    ws.toggle_magnify();
+    assert!(ws.add_popup(300));
+    ws.add_pending(crate::workspace::PendingWindow {
+        window_id: 400,
+        kind: crate::workspace::PendingKind::Traveling,
+        order: 4,
+    });
+    let rects = ws.layout(10.0, 10.0);
+    assert_eq!(ws.top_edge_tiles(&rects), HashSet::from([200]));
+}

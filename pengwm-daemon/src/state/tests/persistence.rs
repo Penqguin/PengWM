@@ -118,29 +118,39 @@ fn tick_drains_a_dirty_session_and_rearms() {
     // Crash survival: a placement change dirties the projection; the
     // tick drains it at most once per interval, then the next change
     // re-arms it. The harness path keeps the user's real file clean.
-    let (mut sm, _handle) = setup_with_handle(1);
-    let path = sm.session_path.clone();
+    let (mut sm, handle) = setup_with_handle(1);
+    let path = sm.session_path().to_path_buf();
     let _ = std::fs::remove_file(&path);
 
+    handle.inject_bundle_id(42, "com.test".into());
+    handle.inject_title(100, "T100".into());
     sm.on_window_created(100, 42);
-    assert!(sm.session_dirty_for_test(), "a placement change dirties");
+
+    let t0 = std::time::Instant::now();
+    sm.on_tick_at(t0);
     assert!(!path.exists(), "nothing written before the interval");
 
-    sm.age_session_save_for_test();
-    sm.on_tick();
-    assert!(path.exists(), "the tick drained the dirty session");
-    assert!(!sm.session_dirty_for_test(), "the drain marks it clean");
+    let t1 = t0 + super::super::persistence::SESSION_SAVE_INTERVAL + Duration::from_millis(1);
+    sm.on_tick_at(t1);
+    let first = session::load_from(&path).expect("the tick drained the dirty session");
+    assert_eq!(first.placements.len(), 1);
+    assert_eq!(first.placements[0].workspace, sm.workspaces[0].name);
 
-    // The next change re-arms, and drains again on a later tick.
+    // The next change is throttled until a full interval later, then persists.
     sm.move_focused_to_workspace(1);
-    assert!(sm.session_dirty_for_test(), "the move re-dirties");
-    sm.age_session_save_for_test();
-    sm.on_tick();
-    assert!(
-        !sm.session_dirty_for_test(),
-        "the second drain re-arms cleanly"
-    );
-    let _ = std::fs::remove_file(&path);
+    sm.on_tick_at(t1 + Duration::from_secs(1));
+    let throttled = session::load_from(&path).unwrap();
+    assert_eq!(throttled.placements[0].workspace, sm.workspaces[0].name);
+
+    let t2 = t1 + super::super::persistence::SESSION_SAVE_INTERVAL + Duration::from_millis(1);
+    sm.on_tick_at(t2);
+    let second = session::load_from(&path).expect("the second drain persisted the move");
+    assert_eq!(second.placements[0].workspace, sm.workspaces[1].name);
+
+    // Clean state does not rewrite on subsequent ticks.
+    std::fs::remove_file(&path).unwrap();
+    sm.on_tick_at(t2 + super::super::persistence::SESSION_SAVE_INTERVAL + Duration::from_secs(1));
+    assert!(!path.exists(), "clean session must not rewrite on tick");
 }
 
 #[test]
@@ -155,19 +165,15 @@ fn quench_the_wake_repro_end_to_end() {
     sm.move_focused_to_workspace(1);
     handle.unlist_window(42, 100);
 
-    sm.on_system_woke();
-    sm.age_wake_probe_for_test();
-    sm.on_tick(); // resync commits; the discovery loop keeps 100 tracked
-    sm.age_wake_committed_for_test();
-    sm.force_window_sweep_for_test();
-    sm.on_tick(); // the sweep must not judge the hidden member
+    let mut now = std::time::Instant::now();
+    sm.on_system_woke_at(now);
+    sm.drive_wake_resync(now); // resync commits; the discovery loop keeps 100 tracked
+    now += crate::state::blackout::WakeState::WAKE_GONE_GRACE + Duration::from_millis(1);
+    sm.on_tick_at(now); // post-settle sweep must not judge the hidden member; also drains periodic save
 
     assert!(sm.workspaces[1].find_window(100).is_some());
 
-    // The periodic save drains and the file carries the hidden home.
-    sm.age_session_save_for_test();
-    sm.on_tick();
-    let path = sm.session_path.clone();
+    let path = sm.session_path().to_path_buf();
     let loaded = session::load_from(&path).expect("the drained session loads");
     assert!(
         loaded
@@ -180,15 +186,6 @@ fn quench_the_wake_repro_end_to_end() {
 }
 
 #[test]
-fn age_helper_mirrors_the_interval() {
-    // Documents the helper's contract: one call moves the save clock
-    // past the drain interval.
-    let (mut sm, _handle) = setup_with_handle(1);
-    sm.age_session_save_for_test();
-    assert!(Duration::from_secs(11) >= super::super::placement::SESSION_SAVE_INTERVAL);
-}
-
-#[test]
 fn seatbelt_caps_stale_records_per_pid() {
     // A never-quitting app that churns WindowIds (browsers, Electron) is
     // the one unbounded growth the seatbelt map had: entries die with the
@@ -198,17 +195,34 @@ fn seatbelt_caps_stale_records_per_pid() {
     let (mut sm, handle) = setup_with_handle(1);
     handle.inject_bundle_id(42, "com.test".into());
     for wid in 300..312u64 {
+        handle.inject_window(42, wid);
         handle.inject_title(wid, format!("W{wid}"));
         sm.on_window_created(wid, 42);
-        sm.on_window_destroyed(wid);
+        sm.move_focused_to_workspace(1);
+        sm.on_window_unlisted(wid);
     }
+
+    let path = sm.session_path().to_path_buf();
+    sm.save_session(&path).expect("session saves");
+    let loaded = session::load_from(&path).expect("session loads");
     assert!(
-        sm.live_placement.len() <= 8,
-        "the seatbelt caps per-pid records (got {})",
-        sm.live_placement.len()
+        loaded.placements.len() <= 8,
+        "the seatbelt caps per-pid tombstone records (got {})",
+        loaded.placements.len()
     );
+    let _ = std::fs::remove_file(&path);
+
+    handle.inject_window(42, 300);
+    sm.on_window_created(300, 42);
     assert!(
-        sm.live_placement.contains_key(&311),
-        "the most recent placement always survives the cap"
+        sm.workspaces[0].owns(300),
+        "evicted oldest record should route fresh to the active workspace"
+    );
+
+    handle.inject_window(42, 311);
+    sm.on_window_created(311, 42);
+    assert!(
+        sm.workspaces[1].owns(311),
+        "the most recent placement must survive the cap and return to workspace 1"
     );
 }

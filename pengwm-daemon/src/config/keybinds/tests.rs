@@ -347,6 +347,16 @@ fn split_keybind_str_basic() {
 }
 
 #[test]
+fn settings_default_serializes_without_keybind_collision() {
+    let val = toml::Value::try_from(crate::config::Settings::default()).unwrap();
+    let config = try_from_toml_value(&val).unwrap();
+    assert!(
+        config.bindings.is_empty(),
+        "default Settings fields must never decode as keybinds"
+    );
+}
+
+#[test]
 fn split_keybind_str_no_modifier() {
     let (mods, key) = split_keybind_str("space");
     assert_eq!(mods, "");

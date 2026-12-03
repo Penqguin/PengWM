@@ -6,24 +6,27 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use pengwm_daemon::adapter::OsAdapter;
+use pengwm_daemon::adapter_macos::MacOsAdapter;
 use pengwm_daemon::config::keybinds::KeybindConfig;
+use pengwm_daemon::config::Settings;
 use pengwm_daemon::event_loop::EventLoop;
+use pengwm_daemon::key_dispatch::{KeyDispatcher, PrefixConfig};
 use pengwm_daemon::macos::ax_element;
 use pengwm_daemon::macos::ax_observer::{ObserverContext, ObserverRegistry};
 use pengwm_daemon::macos::cg_display;
-use pengwm_daemon::prefix::{PrefixConfig, PrefixKey};
 
-fn test_prefix() -> Arc<Mutex<PrefixKey>> {
-    Arc::new(Mutex::new(PrefixKey::new(PrefixConfig::default())))
+fn test_dispatcher() -> Arc<Mutex<KeyDispatcher>> {
+    Arc::new(Mutex::new(KeyDispatcher::new(
+        KeybindConfig::default(),
+        PrefixConfig::default(),
+    )))
 }
 
 #[test]
 #[ignore = "requires Accessibility permissions and a GUI environment"]
 fn macos_ffi_integration() {
-    let (_event_loop, _tx) = EventLoop::new(
-        Arc::new(Mutex::new(KeybindConfig::default())),
-        test_prefix(),
-    );
+    let (_event_loop, _tx) = EventLoop::new(Settings::default(), test_dispatcher());
 
     // 1. Query active displays
     let displays = cg_display::active_displays();
@@ -44,13 +47,15 @@ fn macos_ffi_integration() {
     let windows = unsafe { ax_element::windows_for_pid(front_pid) }.unwrap_or_default();
     // Don't assert on this - the app might not have windows
 
-    // 5. If there are windows, try get_window_rect and set_window_rect
-    if let Some((element, _window_id)) = windows.first() {
+    // 5. If there are windows, try get_window_rect and OsAdapter::set_window_rect
+    if let Some((element, window_id)) = windows.first() {
         let element = element.ptr();
         let original_rect = unsafe { ax_element::get_window_rect(element) };
         assert!(original_rect.is_some(), "should be able to get window rect");
 
         if let Some(rect) = original_rect {
+            let adapter = MacOsAdapter::with_callback(Box::new(|_| {}));
+            let _ = adapter.poll_windows_for_pid(front_pid);
             // Move the window by 10px right and down, then back
             let moved = pengwm_core::layout::Rect::new(
                 rect.x + 10.0,
@@ -58,7 +63,7 @@ fn macos_ffi_integration() {
                 rect.width,
                 rect.height,
             );
-            let result = unsafe { ax_element::set_window_rect(element, moved) };
+            let result = adapter.set_window_rect(*window_id, moved, false);
             assert!(
                 result.is_ok(),
                 "set_window_rect should succeed, got {:?}",
@@ -69,7 +74,7 @@ fn macos_ffi_integration() {
             assert!(readback.is_some(), "should read back window rect");
 
             // Move back to original position
-            let _ = unsafe { ax_element::set_window_rect(element, rect) };
+            let _ = adapter.set_window_rect(*window_id, rect, false);
         }
 
         // Focus the window
@@ -107,10 +112,7 @@ fn observer_registry_create_and_detach() {
 #[test]
 #[ignore = "requires Accessibility permissions and a GUI environment"]
 fn on_window_created_tracks_pid_and_applies_layout() {
-    let (mut event_loop, _tx) = EventLoop::new(
-        Arc::new(Mutex::new(KeybindConfig::default())),
-        test_prefix(),
-    );
+    let (mut event_loop, _tx) = EventLoop::new(Settings::default(), test_dispatcher());
 
     // Drain initial window-discovery events so the state manager's
     // window_pids map is populated for all running apps.

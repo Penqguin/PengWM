@@ -146,6 +146,17 @@ pub enum WindowListing {
     NoAnswer,
 }
 
+impl WindowListing {
+    /// Admissible window ids when AX answered (`Answered`), or `None` on
+    /// `NoAnswer` (the blackout signature).
+    pub fn as_answered(&self) -> Option<&[WindowId]> {
+        match self {
+            WindowListing::Answered(listed) => Some(listed),
+            WindowListing::NoAnswer => None,
+        }
+    }
+}
+
 pub trait OsAdapter: ObserverRegistry {
     fn running_app_pids(&self) -> Vec<i32>;
     fn frontmost_pid(&self) -> Option<i32>;
@@ -188,7 +199,7 @@ pub trait OsAdapter: ObserverRegistry {
     fn window_kind(&self, window_id: WindowId) -> Option<WindowClass>;
     /// The window's title (`AXTitle`), or `None` when unreadable / not
     /// cached. Part of the identity evidence placement memory matches on
-    /// (pid + bundle + title — see `state::placement`).
+    /// (pid + bundle + title — see `state::persistence`).
     fn window_title(&self, window_id: WindowId) -> Option<String>;
     /// Return evidence only when a nonempty, unique AXIdentifier is readable.
     /// Unsupported/ambiguous windows use fresh routing after daemon restart.

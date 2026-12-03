@@ -130,10 +130,8 @@ fn displaced_popup_is_not_snapped_back() {
     let centered = handle.rect(300).expect("popup placed");
 
     handle.displace(300, 300.0, 0.0);
-    sm.layout_cache
-        .age_applied_for_test(300, Duration::from_secs(5));
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    let now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.on_tick_at(now);
     assert_ne!(
         handle.rect(300),
         Some(centered),

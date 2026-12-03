@@ -1,8 +1,8 @@
 use crate::adapter::OsAdapter;
 use crate::adapter_macos::MacOsAdapter;
 use crate::bar_server::{spawn_bar_server, BarSender};
-use crate::config::keybinds::KeybindConfig;
-use crate::prefix::PrefixKey;
+use crate::config::Settings;
+use crate::key_dispatch::KeyDispatcher;
 use crate::state::StateManager;
 use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode};
 use std::sync::{Arc, Mutex};
@@ -60,8 +60,8 @@ pub struct EventLoop {
 
 impl EventLoop {
     pub fn new(
-        keybinds: Arc<Mutex<KeybindConfig>>,
-        prefix: Arc<Mutex<PrefixKey>>,
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let (tx, rx) = mpsc::channel(256);
         let event_tx = tx.clone();
@@ -71,49 +71,50 @@ impl EventLoop {
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
                 let _ = event_tx.try_send(event);
             })));
-        Self::assemble(keybinds, prefix, os, rx, tx.clone(), bar_sender)
+        Self::assemble(settings, dispatcher, os, rx, tx.clone(), bar_sender)
     }
 
     /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
-    /// can be exercised without macOS FFI. The bar/menubar spawn is still
-    /// gated on `Settings::load()` so tests can control it via the config file.
+    /// can be exercised without macOS FFI using the caller-provided `settings`.
     pub fn new_with_adapter(
-        keybinds: Arc<Mutex<KeybindConfig>>,
-        prefix: Arc<Mutex<PrefixKey>>,
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
         os: Box<dyn OsAdapter>,
         rx: mpsc::Receiver<DaemonEvent>,
         tx: mpsc::Sender<DaemonEvent>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let bar_sender: BarSender = spawn_bar_server();
-        Self::assemble(keybinds, prefix, os, rx, tx, bar_sender)
+        Self::assemble(settings, dispatcher, os, rx, tx, bar_sender)
     }
 
     /// The construction both entry points share. `bar_sender` arrives
     /// from the caller so the daemon-side adapter and the state agree on
     /// ONE server instance.
     fn assemble(
-        keybinds: Arc<Mutex<KeybindConfig>>,
-        prefix: Arc<Mutex<PrefixKey>>,
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
         os: Box<dyn OsAdapter>,
         rx: mpsc::Receiver<DaemonEvent>,
         tx: mpsc::Sender<DaemonEvent>,
         bar_sender: BarSender,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
-        // The same one decode, same recovery policy (never quietly
-        // default) — this read only drives the menubar gate; the keybinds
-        // Arc arrives already built from main's own resolve.
-        let (read_settings, _) = crate::config::loader::resolve();
-        let settings = read_settings;
         let menubar_pid = if settings.menubar.enabled && !cfg!(test) {
             spawn_menubar_process()
         } else {
             log::info!("menubar.enabled=false — not spawning pengwm-menubar");
             None
         };
-        // The shared prefix state: the event tap mutates it per keystroke and
-        // `StateManager::reload_config` refreshes it, so both hold this Arc.
+        // The shared key dispatcher: the event tap queries/advances it per
+        // keystroke and `StateManager::reload_config` updates it atomically.
         let excluded_pids = menubar_pid.into_iter().collect::<Vec<_>>();
-        let state = StateManager::new(tx.clone(), keybinds, prefix, os, bar_sender, excluded_pids);
+        let state = StateManager::new(
+            tx.clone(),
+            settings,
+            dispatcher,
+            os,
+            bar_sender,
+            excluded_pids,
+        );
         (Self { rx, state }, tx)
     }
 

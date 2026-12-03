@@ -6,6 +6,8 @@ use crate::adapter::DisplayInfo;
 use crate::adapter_test::{TestAdapter, TestHandle};
 use crate::bar_server::BarSender;
 use crate::config::keybinds::KeybindConfig;
+use crate::config::Settings;
+use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
 
 pub(super) use crate::adapter_test::Fault;
 
@@ -45,9 +47,10 @@ pub(super) fn make_adapter(display_count: u32) -> TestAdapter {
     adapter
 }
 
-pub(super) fn test_prefix() -> Arc<Mutex<crate::prefix::PrefixKey>> {
-    Arc::new(Mutex::new(crate::prefix::PrefixKey::new(
-        crate::prefix::PrefixConfig::default(),
+pub(super) fn test_dispatcher() -> Arc<Mutex<KeyDispatcher>> {
+    Arc::new(Mutex::new(KeyDispatcher::new(
+        KeybindConfig::default(),
+        PrefixConfig::default(),
     )))
 }
 
@@ -57,8 +60,7 @@ pub(super) fn setup(display_count: u32) -> StateManager {
 
 pub(in crate::state) fn setup_with_handle(display_count: u32) -> (StateManager, TestHandle) {
     let (tx, _) = mpsc::channel(64);
-    let keybinds = Arc::new(Mutex::new(KeybindConfig::default()));
-    let prefix = test_prefix();
+    let dispatcher = test_dispatcher();
     let adapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);
     let boxed: Box<dyn crate::adapter::OsAdapter> = Box::new(handle.shared());
@@ -66,8 +68,8 @@ pub(in crate::state) fn setup_with_handle(display_count: u32) -> (StateManager, 
     (
         StateManager::new(
             tx,
-            keybinds,
-            prefix,
+            Settings::default(),
+            dispatcher,
             boxed,
             BarSender::from_channel(bar_tx),
             vec![],
@@ -83,8 +85,7 @@ pub(in crate::state) fn setup_with_display_layout(
     displays: Vec<DisplayInfo>,
 ) -> (StateManager, TestHandle) {
     let (tx, _) = mpsc::channel(64);
-    let keybinds = Arc::new(Mutex::new(KeybindConfig::default()));
-    let prefix = test_prefix();
+    let dispatcher = test_dispatcher();
     let mut adapter = TestAdapter::new();
     adapter.displays = displays;
     adapter.frontmost = std::cell::Cell::new(Some(42));
@@ -95,8 +96,8 @@ pub(in crate::state) fn setup_with_display_layout(
     (
         StateManager::new(
             tx,
-            keybinds,
-            prefix,
+            Settings::default(),
+            dispatcher,
             boxed,
             BarSender::from_channel(bar_tx),
             vec![],

@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 
 use super::drag::DragTickAction;
@@ -20,8 +19,10 @@ const OBSERVER_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// helpers stay `pub(super)` for the test harness.
 impl StateManager {
     pub fn on_tick(&mut self) {
-        let now = Instant::now();
+        self.on_tick_at(Instant::now());
+    }
 
+    pub(super) fn on_tick_at(&mut self, now: Instant) {
         // Native-Space gate first: every consumer below must see this
         // tick's limbo set. The poll is throttled inside; the
         // ActiveSpaceDidChange notification forces the prompt path.
@@ -60,14 +61,14 @@ impl StateManager {
         // The poll classifies instead of dropping now: popups reach
         // `on_window_created` and land in their workspace's popup set.
         const WINDOW_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
-        if now.duration_since(self.last_window_sweep) >= WINDOW_SWEEP_INTERVAL {
+        if now.saturating_duration_since(self.last_window_sweep) >= WINDOW_SWEEP_INTERVAL {
             self.last_window_sweep = now;
             // Topology heals first: a missed/out-of-order display event used
             // to leave stale geometry that the misplaced sweep below would
             // then re-assert every 2s (writes into no-man's land, forever).
             // The poll is one cheap CG query; a no-op answer costs nothing.
-            self.run_topology_sync();
-            self.reconcile_new_windows();
+            self.run_topology_sync_at(now);
+            self.reconcile_new_windows_at(now);
             // Tracked-but-misplaced: login-time Firefox often drifts or fails
             // its first write (not-yet-resizable) and gets stuck — manual
             // re-tile is skipped via `applied_rects`, and the new-window
@@ -96,12 +97,12 @@ impl StateManager {
                 if self.workspace_may_act(workspace_idx) {
                     let ws = &mut self.workspaces[workspace_idx];
                     if ws.swap_windows_by_id(drag, target) {
-                        self.apply_layout(workspace_idx);
+                        self.apply_layout_at(workspace_idx, now);
                     }
                 }
             }
             DragTickAction::SnapBack { workspace_idx } => {
-                self.apply_layout(workspace_idx);
+                self.apply_layout_at(workspace_idx, now);
             }
             DragTickAction::None => {}
         }
@@ -246,46 +247,24 @@ impl StateManager {
     /// arrived (Firefox tear-offs / incognito often don't fire it, or
     /// fire while transiently non-manageable so the observer drops it).
     /// Delegates to the shared discovery loop; see `sync_untracked_windows`.
-    fn reconcile_new_windows(&mut self) {
+    fn reconcile_new_windows_at(&mut self, now: Instant) {
         let pids: Vec<i32> = self.os.running_app_pids();
-        self.sync_untracked_windows(pids);
+        self.sync_untracked_windows_at(pids, now);
     }
 
     /// Re-assert tracked windows whose OS rect disagrees with the tiled
-    /// target (login-time Firefox drift / failed first write). Without this,
-    /// a drifted write poisons `applied_rects` (or, post-fix, a transient
-    /// failure leaves the window tracked-but-untiled) and neither manual
-    /// re-tile (skip-if-unchanged) nor `reconcile_new_windows`
-    /// (`!contains` only) ever retries it — only a full app quit + reopen
-    /// (fresh WindowId) heals it.
+    /// target (login-time Firefox drift / failed first write).
     ///
-    /// One sweep funnel: visible workspaces only (invisible ones aren't
-    /// asserted until shown). Displacement judgment lives in
-    /// `LayoutWriteCache::sweep_displaced`; this only feeds reads and
-    /// re-applies what came back invalidated. The read set comes from
-    /// `sweep_plan` — only at-target windows past the write grace get
-    /// their actual read (the drift detector); unsettled windows are
-    /// already scheduled for a write, so their workspace goes to
-    /// re-apply without a read. Popups are skipped (free-drag
-    /// after placement — nothing re-centers them) via the exclusion
-    /// predicate, and so is anything the user is dragging or the OS
-    /// reports hidden.
-    ///
-    /// Suppressed while a wake resync is pending: the sweep's read is an
-    /// element read, so through the blackout `applied_rects` (pre-sleep
-    /// values) mismatches every target and the sweep would channel-write
-    /// into the blackout — write after failed write against elements the
-    /// resync is about to replace wholesale. The commit pass clears the
-    /// cache and re-tiles every visible workspace itself.
+    /// Suppressed while a wake resync is pending; visible workspaces only;
+    /// displacement detection, backoff skipping, and read minimization live in
+    /// `LayoutWriter::sweep_misplaced`.
     fn reconcile_misplaced_windows(&mut self, now: Instant) {
         if !self.may_judge("misplaced sweep") {
             return;
         }
         let drag_window = self.drag.drag_window();
-        // Snapshot visible indices and the popup membership first — both are
-        // read inside the sweep closure while `layout_cache` is borrowed.
         let visible: Vec<usize> = self.displays.active().values().copied().collect();
-        let popups: std::collections::HashSet<WindowId> = self
+        let popups: HashSet<WindowId> = self
             .workspaces
             .iter()
             .flat_map(|ws| ws.popup_ids())
@@ -295,8 +274,6 @@ impl StateManager {
             if idx >= self.workspaces.len() {
                 continue;
             }
-            // Misplaced-judgment is an OS action: a display showing a
-            // non-first desktop is left exactly as the user has it.
             if !self.workspace_may_act(idx) {
                 continue;
             }
@@ -304,23 +281,15 @@ impl StateManager {
             let is_skipped = |wid: WindowId| {
                 Some(wid) == drag_window || self.store.is_hidden(wid) || popups.contains(&wid)
             };
-            // The read set is the plan's: at-target windows only, grace
-            // fresh ones included. Everything else either owns its
-            // geometry or is already scheduled for a write.
-            let (needs_read, unsettled) = self.layout_cache.sweep_plan(&targets, now, is_skipped);
-            let actuals: HashMap<WindowId, Option<Rect>> = needs_read
-                .iter()
-                .map(|&wid| (wid, self.os.window_rect(wid)))
-                .collect();
-            let invalidated = self
-                .layout_cache
-                .sweep_displaced(&targets, &actuals, now, is_skipped);
-            if !invalidated.is_empty() || unsettled {
+            if self
+                .layout_writer
+                .sweep_misplaced(&targets, &*self.os, now, is_skipped)
+            {
                 affected.push(idx);
             }
         }
         for idx in affected {
-            self.apply_layout(idx);
+            self.apply_layout_at(idx, now);
         }
     }
 

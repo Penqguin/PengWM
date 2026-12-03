@@ -24,7 +24,10 @@ fn explicit_transfer_promotes_source_and_preserves_destination_opening_order() {
     let moved = sm.workspaces[1].pending_window(100).unwrap();
     assert_eq!(moved.kind, PendingKind::Explicit);
     assert_eq!(moved.order, order);
-    assert_eq!(sm.where_should(100, 42), Some(1));
+    assert_eq!(
+        sm.rediscovery_hint(100, 42).map(|h| h.workspace_idx),
+        Some(1)
+    );
     assert_eq!(
         handle.rect(200),
         sm.workspaces[0]
@@ -49,7 +52,10 @@ fn hidden_pending_roundtrip_preserves_captured_intent_and_order() {
 
     assert!(!sm.workspaces[0].owns(200));
     assert_eq!(sm.store.parked_entry(200).unwrap().pending, Some(original));
-    assert_eq!(sm.where_should(200, 42), Some(0));
+    assert_eq!(
+        sm.rediscovery_hint(200, 42).map(|h| h.workspace_idx),
+        Some(0)
+    );
     sm.assert_identity_invariant();
 
     assert!(sm.return_hidden_member(200));
@@ -91,7 +97,10 @@ fn detached_overflow_rehomes_while_gated_and_places_only_after_return() {
     assert_eq!(sm.workspaces[0].pending_window(400), Some(traveling));
     assert_eq!(sm.store.parked_idx(500), Some(0));
     assert!(sm.workspaces[1].find_window(300).is_some());
-    assert_eq!(sm.where_should(400, 42), Some(0));
+    assert_eq!(
+        sm.rediscovery_hint(400, 42).map(|h| h.workspace_idx),
+        Some(0)
+    );
     assert_eq!(
         handle.writes(),
         writes,
@@ -114,14 +123,12 @@ fn layout_triggered_removal_promotes_pending_and_retires_the_gone_element() {
     }
     sm.os.close_window(100);
     handle.set_fault(100, Fault::Gone);
-    sm.layout_cache
-        .age_applied_for_test(100, Duration::from_secs(5));
-    sm.layout_cache.note_displaced(100, None);
-    sm.apply_layout(0);
-    sm.layout_cache
-        .age_gone_for_test(100, Duration::from_secs(1));
+    let mut now = std::time::Instant::now() + Duration::from_secs(5);
+    sm.layout_writer.note_displaced(100, None, now);
+    sm.apply_layout_at(0, now);
+    now += Duration::from_secs(1);
 
-    sm.apply_layout(0);
+    sm.apply_layout_at(0, now);
 
     assert!(!sm.store.contains(100));
     assert!(handle.forgotten().contains(&100));
@@ -135,7 +142,7 @@ fn layout_triggered_removal_promotes_pending_and_retires_the_gone_element() {
             .copied()
     );
     assert_eq!(
-        sm.where_should(100, 42),
+        sm.rediscovery_hint(100, 42).map(|h| h.workspace_idx),
         Some(0),
         "indirect removal retains rediscovery trust"
     );

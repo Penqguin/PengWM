@@ -219,6 +219,14 @@ pub struct Settings {
     pub prefix_timeout_ms: u64,
 }
 
+/// Top-level `Settings` keys whose TOML values are strings.
+///
+/// The top-level keybind scraper skips non-string TOML values automatically,
+/// so only string settings can collide with `key = "action"` rows. Keep in
+/// sync with `Settings` (verified by
+/// `config::keybinds::tests::settings_default_serializes_without_keybind_collision`).
+pub(crate) const TOP_LEVEL_STRING_SETTING_KEYS: &[&str] = &["prefix"];
+
 /// One named workspace and the apps (by bundle id or app name) whose windows
 /// should be routed into it. `apps` is matched case-insensitively against each
 /// app's bundle id, falling back to its display name.

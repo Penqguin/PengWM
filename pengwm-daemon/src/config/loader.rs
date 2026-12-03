@@ -231,6 +231,46 @@ alt-j = "focus-down"
     }
 
     #[test]
+    fn top_level_prefix_setting_loads_cleanly_alongside_keybinds() {
+        let path = temp_config(
+            "prefix-and-keybind.toml",
+            r#"
+prefix = "ctrl-b"
+prefix_timeout_ms = 1500
+gap_outer = 5
+alt-h = "focus-left"
+"#,
+        );
+        let (settings, keybinds) = load_from(&path).expect("top-level prefix must not fail scrape");
+        assert_eq!(settings.prefix, "ctrl-b");
+        assert_eq!(settings.prefix_timeout_ms, 1500);
+        assert_eq!(keybinds.bindings.len(), 1);
+        assert_eq!(
+            keybinds.bindings[0].action,
+            Command::Focus {
+                direction: Direction::Left
+            }
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn top_level_prefix_setting_without_custom_keybinds_keeps_defaults() {
+        let path = temp_config("prefix-only.toml", "prefix = \"ctrl-b\"\n");
+        let (settings, keybinds) =
+            load_from(&path).expect("prefix-only config must not fail keybind scrape");
+        assert_eq!(settings.prefix, "ctrl-b");
+        assert!(
+            keybinds
+                .bindings
+                .iter()
+                .any(|b| matches!(b.action, Command::Workspace { id: 1 })),
+            "prefix-only file must carry the built-in default keybind set"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn missing_file_is_defaults_and_keybind_defaults() {
         let path =
             std::env::temp_dir().join(format!("pengwm-loader-missing-{}.toml", std::process::id()));

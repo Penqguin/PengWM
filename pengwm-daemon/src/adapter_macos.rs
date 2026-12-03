@@ -14,6 +14,7 @@ use crate::macos::cf_ref::CFRef;
 use crate::macos::cg_display;
 use crate::macos::cg_window_level::{self, window_cg_frame};
 use crate::macos::ns_workspace;
+use crate::macos::window_writer::{self, WindowWriteBackend};
 use accessibility_sys::*;
 use pengwm_core::layout::{HidePlacement, Rect, WriteOutcome};
 use pengwm_core::tree::WindowId;
@@ -44,6 +45,8 @@ pub struct MacOsAdapter {
     /// (`forget_pid` — notification or dead-pid sweep), so an app
     /// relaunch never writes through a dead app's element.
     app_elements: RefCell<HashMap<i32, CFRef<AXUIElementRef>>>,
+    /// Per-adapter display geometry and confirmed top-band state (no globals).
+    display_geometry: RefCell<cg_display::DisplayGeometryTracker>,
 }
 
 /// The identity memo: one resolved `AppIdentity` per pid, timestamped.
@@ -62,6 +65,7 @@ impl MacOsAdapter {
                 entries: HashMap::new(),
             }),
             app_elements: RefCell::new(HashMap::new()),
+            display_geometry: RefCell::new(cg_display::DisplayGeometryTracker::new()),
         }
     }
 
@@ -222,13 +226,13 @@ impl MacOsAdapter {
         // Hiding animates under enhanced UI just like tiling does; see
         // `set_window_rect`.
         let _enhanced_ui = self.enhanced_ui_guard(pid);
-        match unsafe { ax_element::set_window_position(element.ptr(), x, y) } {
+        match unsafe { ax_element::set_window_position_raw(element.ptr(), x, y) } {
             Ok(()) => Ok(()),
-            Err(e) if is_stale_element_message(&e.to_string()) => {
+            Err(e) if window_writer::is_stale_element_message(&e.to_string()) => {
                 log::warn!("stale element for window {}, re-discovering", window_id);
                 match self.refresh_after_stale(window_id, pid) {
                     Some(new_elem) => unsafe {
-                        ax_element::set_window_position(new_elem.ptr(), x, y)
+                        ax_element::set_window_position_raw(new_elem.ptr(), x, y)
                     },
                     None => Err(e),
                 }
@@ -266,171 +270,81 @@ impl MacOsAdapter {
         }
         None
     }
-
-    /// Write `rect` through an already-resolved element, refreshing a
-    /// stale element once. Split out of `set_window_rect` so the caller can
-    /// wrap the whole attempt — including the refresh retry — in one
-    /// `EnhancedUiGuard` and one timing measurement.
-    fn write_resolved(
-        &self,
-        window_id: WindowId,
-        element: AXUIElementRef,
-        pid: i32,
-        rect: Rect,
-    ) -> WriteOutcome {
-        match unsafe { ax_element::set_window_rect(element, rect) } {
-            outcome @ (WriteOutcome::Ok
-            | WriteOutcome::Pinned { .. }
-            | WriteOutcome::Drift { .. }) => {
-                if !outcome.is_ok() {
-                    log_write_diagnostics(window_id, pid, element, rect, &outcome);
-                }
-                outcome
-            }
-            WriteOutcome::Gone => WriteOutcome::Gone,
-            WriteOutcome::Transient(msg) => {
-                if !is_stale_element_message(&msg) {
-                    return WriteOutcome::Transient(msg);
-                }
-                log::warn!("stale element for window {}, re-discovering", window_id);
-                match self.refresh_after_stale(window_id, pid) {
-                    Some(new_elem) => unsafe { ax_element::set_window_rect(new_elem.ptr(), rect) },
-                    None => {
-                        // Refresh missed too. Before giving up, say what we know:
-                        // during a post-wake AX blackout this fires for windows
-                        // that are perfectly alive, and the distinction only shows
-                        // up in whether the app answers anything at all.
-                        if log::log_enabled!(log::Level::Debug) {
-                            // A non-zero listing with our window absent is a real
-                            // close; zero across the board is the AX blackout, and
-                            // the window is probably alive. The owned refs release
-                            // as the vec drops — no hand-rolled release loop.
-                            let listed = unsafe { ax_element::windows_for_pid(pid) };
-                            let ids: Vec<WindowId> = listed
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|(_, wid)| *wid)
-                                .collect();
-                            log::debug!(
-                                "write_diag win={} outcome=Gone target={:?}\n  refresh_element found no match\n  app: {:?} pid {}\n  app still lists {} window(s): {:?}",
-                                window_id,
-                                rect,
-                                ns_workspace::localized_name_for_pid(pid),
-                                pid,
-                                ids.len(),
-                                ids,
-                            );
-                        }
-                        // Window is gone — evict from cache so we don't keep retrying.
-                        self.evict_element(window_id);
-                        WriteOutcome::Gone
-                    }
-                }
-            }
-        }
-    }
-    /// The WindowServer's own verdict: where the window with this CG
-    /// id physically is. The AX layer can phantom-succeed — observed on
-    /// Firefox Dev after repeated display hotplugs: writes "succeed",
-    /// the AX readback echoes the target, and the real window never
-    /// leaves its parked rect while the layout cache records it
-    /// applied. `CGWindowListing` bounds are the ground truth the UX
-    /// sees; every write verifies against them.
-    fn cg_ground_outcome(
-        &self,
-        window_id: WindowId,
-        pid: i32,
-        target: Rect,
-        outcome: WriteOutcome,
-    ) -> WriteOutcome {
-        let Some(cg) = window_cg_frame(window_id) else {
-            return outcome;
-        };
-        let position_ok = (cg.x - target.x).abs() < 4.0 && (cg.y - target.y).abs() < 4.0;
-        let height_ok = (cg.height - target.height).abs() < 4.0;
-        let width_ok = (cg.width - target.width).abs() < 40.0;
-        match &outcome {
-            WriteOutcome::Ok => {
-                if position_ok && height_ok && width_ok {
-                    outcome
-                } else {
-                    log::warn!(
-                        "cg_ground: window {} AX-claimed {:?} but really sits {:?} — phantom readback",
-                        window_id,
-                        target,
-                        cg
-                    );
-                    self.retry_fresh_then_report(window_id, pid, target, cg)
-                }
-            }
-            WriteOutcome::Pinned { actual, .. } | WriteOutcome::Drift { actual, .. } => {
-                // Treat "moved to target-within-tolerance but the WIDTH
-                // is off" (the Firefox minimum-width wedge) as landed:
-                // pins on width alone would retry forever; the
-                // resplit-around-real-min-width work is next in line.
-                if position_ok && height_ok && width_ok {
-                    WriteOutcome::Ok
-                } else {
-                    // The AX actual contradicts the window server — the
-                    // element is phantom: refresh + one retry, then an
-                    // honest pin that says where the window IS.
-                    self.retry_fresh_then_report(window_id, pid, target, *actual)
-                }
-            }
-            _ => outcome,
-        }
-    }
-
-    /// One refresh + rewrite at the CG-verified seam. The cached
-    /// element may belong to a phantom window (aliased/stale AX linkage
-    /// after a hotplug); re-resolving from scratch picks up the real
-    /// window surfaces. Returns the retry's outcome; the CG
-    /// verification still applies to it too.
-    fn retry_fresh_then_report(
-        &self,
-        window_id: WindowId,
-        pid: i32,
-        target: Rect,
-        fallback_actual: Rect,
-    ) -> WriteOutcome {
-        log::warn!(
-            "cg_ground: re-resolving element for window {} after phantom verdict",
-            window_id
-        );
-        match self.refresh_after_stale(window_id, pid) {
-            Some(new_elem) => {
-                let retry = unsafe { ax_element::set_window_rect(new_elem.ptr(), target) };
-                match retry {
-                    WriteOutcome::Ok => match window_cg_frame(window_id) {
-                        Some(cg)
-                            if (cg.x - target.x).abs() < 4.0 && (cg.y - target.y).abs() < 4.0 =>
-                        {
-                            WriteOutcome::Ok
-                        }
-                        Some(cg) => WriteOutcome::Pinned { target, actual: cg },
-                        None => WriteOutcome::Pinned {
-                            target,
-                            actual: fallback_actual,
-                        },
-                    },
-                    other => other,
-                }
-            }
-            None => WriteOutcome::Pinned {
-                target,
-                actual: fallback_actual,
-            },
-        }
-    }
 }
 
-/// True when a transient AX message means the cached element is stale
-/// (window re-created under the same id, pid recycled). This is
-/// cache-coherence classification local to the adapter — not write-policy:
-/// AX failures surface as C ints whose only channel is the message string,
-/// so one helper names the check instead of scattering it.
-fn is_stale_element_message(msg: &str) -> bool {
-    msg.contains("kAXErrorInvalidUIElement")
+struct MacOsWriteBackend<'a> {
+    adapter: &'a MacOsAdapter,
+    window_id: WindowId,
+    pid: i32,
+    element: CFRef<AXUIElementRef>,
+}
+
+impl WindowWriteBackend for MacOsWriteBackend<'_> {
+    fn set_position(&mut self, x: f64, y: f64) -> Result<(), String> {
+        unsafe { ax_element::set_window_position_raw(self.element.ptr(), x, y) }
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_size(&mut self, width: f64, height: f64) -> Result<(), String> {
+        unsafe { ax_element::set_window_size_raw(self.element.ptr(), width, height) }
+            .map_err(|e| e.to_string())
+    }
+
+    fn ax_rect(&self) -> Option<Rect> {
+        unsafe { ax_element::get_window_rect(self.element.ptr()) }
+    }
+
+    fn is_geometry_settable(&self) -> (bool, bool) {
+        unsafe {
+            (
+                ax_element::is_attribute_settable(self.element.ptr(), kAXPositionAttribute),
+                ax_element::is_attribute_settable(self.element.ptr(), kAXSizeAttribute),
+            )
+        }
+    }
+
+    fn cg_frame(&self) -> Option<Rect> {
+        window_cg_frame(self.window_id)
+    }
+
+    fn refresh_element(&mut self) -> bool {
+        let Some(new_elem) = self.adapter.refresh_after_stale(self.window_id, self.pid) else {
+            return false;
+        };
+        self.element = new_elem;
+        true
+    }
+
+    fn log_write_diagnostics(&self, target: Rect, outcome: &WriteOutcome) {
+        log_write_diagnostics(
+            self.window_id,
+            self.pid,
+            self.element.ptr(),
+            target,
+            outcome,
+        );
+    }
+
+    fn log_refresh_miss(&self, target: Rect) {
+        if log::log_enabled!(log::Level::Debug) {
+            let listed = unsafe { ax_element::windows_for_pid(self.pid) };
+            let ids: Vec<WindowId> = listed
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, wid)| *wid)
+                .collect();
+            log::debug!(
+                "write_diag win={} outcome=Gone target={:?}\n  refresh_element found no match\n  app: {:?} pid {}\n  app still lists {} window(s): {:?}",
+                self.window_id,
+                target,
+                ns_workspace::localized_name_for_pid(self.pid),
+                self.pid,
+                ids.len(),
+                ids,
+            );
+        }
+        self.adapter.evict_element(self.window_id);
+    }
 }
 
 /// One line describing the element a failed write actually landed on.
@@ -590,7 +504,8 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn active_displays(&self) -> Vec<DisplayInfo> {
-        cg_display::active_displays()
+        let snapshots = cg_display::raw_display_snapshots();
+        self.display_geometry.borrow_mut().resolve(&snapshots)
     }
 
     fn primary_display_id(&self) -> u32 {
@@ -640,32 +555,32 @@ impl OsAdapter for MacOsAdapter {
         // Restored on drop, since assistive tech (VoiceOver) relies on it.
         let started = std::time::Instant::now();
         let enhanced_ui = self.enhanced_ui_guard(pid);
-        let outcome = self.write_resolved(window_id, element.ptr(), pid, rect);
-        // Ground the outcome in window-server truth BEFORE anything
-        // downstream (band learning, applied_rects) trusts it: the AX
-        // layer phantom-succeeds on some apps after hotplugs.
-        let outcome = self.cg_ground_outcome(window_id, pid, rect, outcome);
+        let mut backend = MacOsWriteBackend {
+            adapter: self,
+            window_id,
+            pid,
+            element,
+        };
+        let outcome = window_writer::write_window_rect(&mut backend, rect);
         let enhanced_was_on = enhanced_ui.was_enabled();
         drop(enhanced_ui);
         // A failed top-row tile write may contribute WindowServer-grounded
         // evidence for an extra enforced inset. Popup and overlay writes
         // never enter this path.
         if top_edge_tile {
-            let display_ids = cg_display::raw_active_display_ids();
+            let snapshots = cg_display::raw_display_snapshots();
+            let mut tracker = self.display_geometry.borrow_mut();
             if matches!(
                 &outcome,
                 WriteOutcome::Pinned { .. } | WriteOutcome::Drift { .. }
             ) {
-                // Take a fresh WindowServer readback. AX's reported rect can
-                // be stale or aliased, and only CG-grounded, top-row tile
-                // evidence may change display-wide geometry.
                 if let Some(actual) = window_cg_frame(window_id) {
-                    cg_display::learn_top_band_from_write(&display_ids, &rect, &actual);
+                    tracker.record_top_row_clamp(&snapshots, rect, actual);
                 } else {
-                    cg_display::clear_top_band_evidence_for_target(&display_ids, &rect);
+                    tracker.clear_pending_at(&snapshots, rect);
                 }
             } else {
-                cg_display::clear_top_band_evidence_for_target(&display_ids, &rect);
+                tracker.clear_pending_at(&snapshots, rect);
             }
         }
         log::debug!(

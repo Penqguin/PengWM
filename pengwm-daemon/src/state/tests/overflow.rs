@@ -172,7 +172,7 @@ fn restart_roundtrip_keeps_more_than_eight_windows_and_overflow_order() {
         sm.on_window_created(id, 42);
     }
     sm.on_window_hidden(103);
-    let path = sm.session_path.clone();
+    let path = sm.session_path().to_path_buf();
     sm.save_session(&path).unwrap();
     let session = crate::state::session::load_from(&path).unwrap();
     assert_eq!(session.live_windows.len(), 12);

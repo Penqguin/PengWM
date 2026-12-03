@@ -9,7 +9,7 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 
-use pengwm_core::layout::{rects_close, Rect, WriteOutcome, LAYOUT_EPSILON};
+use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 
 use super::cf_intern::intern;
@@ -181,169 +181,6 @@ pub unsafe fn set_window_size_raw(
         );
     }
     Ok(())
-}
-
-/// # Safety
-/// `element` must be a valid, retained `AXUIElementRef`.
-pub unsafe fn set_window_rect(element: AXUIElementRef, rect: Rect) -> WriteOutcome {
-    // Firefox and other non-native apps often ignore the first AX write or
-    // shift position when size changes (frame-vs-content ordering). Do
-    // position/size/position per attempt with a readback, up to 3 attempts.
-    // A persistent drift must NOT report Ok: callers record `applied_rects`
-    // on success and skip forever, which strands login-time Firefox windows
-    // (session-restore / not-yet-resizable) at the wrong rect until the app
-    // is fully quit + reopened. Report Drift instead so the write retries
-    // on the next layout / 2s sweep.
-    //
-    // EPS is the shared `LAYOUT_EPSILON`: a window inside it is "at target"
-    // everywhere else, so demanding tighter here only buys a perpetual
-    // 3-attempt storm for windows with a few-px frame offset. Genuinely
-    // misplaced windows (tens/hundreds of px) still report Drift and retry.
-    //
-    // STABLE_EPS detects a pinned window: readbacks within 2px across
-    // attempts mean zero real progress (sub-pixel jitter at most), so a
-    // third attempt cannot converge and reports Pinned early. The caller
-    // backs off writes for pinned windows instead of storming them;
-    // shifting windows (progress between attempts) keep the full 3 attempts
-    // and the shifting Drift report.
-    const ATTEMPTS: u32 = 3;
-    const EPS: f64 = LAYOUT_EPSILON;
-    const STABLE_EPS: f64 = 2.0;
-    let mut last_actual: Option<Rect> = None;
-    // One wedge-unlock nudge per call: a silent dropped write (see below)
-    // gets exactly one same-display nudge + retry, not a stream.
-    let mut nudged = false;
-    // What the readback showed when the nudge fired. If the *next* attempt
-    // still reads this rect, the drop was not an unlockable wedge (e.g. a
-    // menu-bar band renormalization) and further attempts converge exactly
-    // as badly as the first — report Pinned, NOT Drift: Drift feeds the
-    // throttled-log path alone, and a renormalizing window must feed the
-    // pin-strike machinery (backoff, then the cap) instead of re-writing
-    // on every sweep forever.
-    let mut wedge_actual: Option<Rect> = None;
-    for attempt in 0..ATTEMPTS {
-        if let Err(e) = set_window_position_raw(element, rect.x, rect.y) {
-            return WriteOutcome::Transient(e.to_string());
-        }
-        if let Err(e) = set_window_size_raw(element, rect.width, rect.height) {
-            return WriteOutcome::Transient(e.to_string());
-        }
-        // Size can shift position — re-assert it.
-        if let Err(e) = set_window_position_raw(element, rect.x, rect.y) {
-            return WriteOutcome::Transient(e.to_string());
-        }
-        match get_window_rect(element) {
-            Some(actual) if rects_close(actual, rect, EPS) => return WriteOutcome::Ok,
-            Some(actual) => {
-                // The first miss is the cheapest moment to ask whether this
-                // window accepts geometry writes at all. Native fullscreen,
-                // a zoomed window, or a genuinely fixed-size one reports
-                // non-settable and will never converge — two more attempts
-                // buy nothing but eight more round trips and eight more
-                // reflows. Report it futile and let the pin backoff own the
-                // retry cadence. Checked after attempt 1, not before, so
-                // healthy windows never pay for the query.
-                if attempt == 0 {
-                    let pos_settable = is_attribute_settable(element, kAXPositionAttribute);
-                    let size_settable = is_attribute_settable(element, kAXSizeAttribute);
-                    if !pos_settable || !size_settable {
-                        log::debug!(
-                            "set_window_rect: window refuses geometry writes (position settable={}, size settable={}) target {:?} actual {:?} — not retrying",
-                            pos_settable,
-                            size_settable,
-                            rect,
-                            actual
-                        );
-                        return WriteOutcome::Pinned {
-                            target: rect,
-                            actual,
-                        };
-                    }
-                }
-                // A previous nudge did not unlock the window: the readback
-                // is exactly where it was before any of our writes. This
-                // is a stable renormalization (menu bar band, app-side
-                // resistance), not a shifting drift — pin it so the caller
-                // strikes/backoffs/caps instead of sweeping every tick.
-                if let Some(w) = wedge_actual {
-                    if rects_close(actual, w, STABLE_EPS) {
-                        log::debug!(
-                            "set_window_rect pinned attempt {}/{} target {:?} actual {:?} (unchanged even after wedge nudge)",
-                            attempt + 1,
-                            ATTEMPTS,
-                            rect,
-                            actual
-                        );
-                        return WriteOutcome::Pinned {
-                            target: rect,
-                            actual,
-                        };
-                    }
-                }
-                if let Some(prev) = last_actual {
-                    if rects_close(prev, actual, STABLE_EPS) {
-                        if !nudged {
-                            // macOS wedge, observed with AirPlay Sidecar
-                            // displays: WindowServer silently drops
-                            // cross-display position/size sets (err=0, the
-                            // readback is unchanged) — byte-for-byte
-                            // identical to a "busy app, zero progress"
-                            // pin. Empirically a window stays wedged until
-                            // one *same-display* geometry write goes
-                            // through, after which cross-display writes
-                            // land again. Nudge 2px from where the window
-                            // actually is (guaranteed to be same-display —
-                            // no display math needed), then take one more
-                            // attempt at the real target.
-                            nudged = true;
-                            wedge_actual = Some(actual);
-                            last_actual = None;
-                            let nudge = Rect {
-                                x: actual.x + 2.0,
-                                y: actual.y + 2.0,
-                                ..actual
-                            };
-                            let _ = set_window_position_raw(element, nudge.x, nudge.y);
-                            log::debug!(
-                                "set_window_rect: unchanged readback detected, wedge nudge attempt -> {:?} (target {:?}, actual {:?})",
-                                nudge,
-                                rect,
-                                actual
-                            );
-                            continue;
-                        }
-                        log::debug!(
-                            "set_window_rect pinned attempt {}/{} target {:?} actual {:?} (unchanged even after nudge, bailing)",
-                            attempt + 1,
-                            ATTEMPTS,
-                            rect,
-                            actual
-                        );
-                        return WriteOutcome::Pinned {
-                            target: rect,
-                            actual,
-                        };
-                    }
-                }
-                log::debug!(
-                    "set_window_rect drift attempt {}/{} target {:?} actual {:?}",
-                    attempt + 1,
-                    ATTEMPTS,
-                    rect,
-                    actual
-                );
-                last_actual = Some(actual);
-            }
-            None => return WriteOutcome::Ok,
-        }
-    }
-    match last_actual {
-        Some(actual) => WriteOutcome::Drift {
-            target: rect,
-            actual,
-        },
-        None => WriteOutcome::Ok,
-    }
 }
 
 /// # Safety
@@ -581,30 +418,6 @@ struct CGSize {
     height: f64,
 }
 
-/// Set only the window position (no resize) — fast BottomEdge hide for
-/// apps like Firefox where `AXSize 1×1` triggers slow reflow. Used as
-/// fallback when `set_window_rect` fails on size.
-/// # Safety
-/// `element` must be a valid, retained `AXUIElementRef`.
-pub unsafe fn set_window_position(element: AXUIElementRef, x: f64, y: f64) -> anyhow::Result<()> {
-    let pos_name = intern(kAXPositionAttribute);
-    let mut point = CGPoint { x, y };
-    let Some(pos_value) = CFRef::from_create(AXValueCreate(
-        kAXValueTypeCGPoint,
-        &mut point as *mut _ as *mut c_void,
-    )) else {
-        anyhow::bail!("AXValueCreate failed for position");
-    };
-    let err = AXUIElementSetAttributeValue(element, pos_name, pos_value.ptr() as CFTypeRef);
-    if err != kAXErrorSuccess {
-        anyhow::bail!(
-            "AXUIElementSetAttributeValue position error: {}",
-            error_string(err)
-        );
-    }
-    Ok(())
-}
-
 /// App-level attribute assistive tech sets to ask an app for its full
 /// accessibility tree. Not in `accessibility_sys`'s constant set.
 const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
@@ -740,10 +553,4 @@ pub unsafe fn bool_attribute(element: AXUIElementRef, attribute: &'static str) -
         return false;
     };
     CFEqual(value.ptr(), kCFBooleanTrue as CFTypeRef) != 0
-}
-
-#[cfg(test)]
-mod tests {
-    // rects_close is canonical in pengwm-core::layout — tested there.
-    // AX writer behavior is exercised through TestAdapter outcomes.
 }

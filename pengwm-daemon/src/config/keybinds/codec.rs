@@ -3,8 +3,8 @@ use super::store::{
 };
 
 /// The string codec: key names, modifier lists, and action strings.
-/// `PrefixKey` parses its chord through here so the two surfaces share one
-/// spelling of every key. Testable without the default table.
+/// `PrefixConfig` / `KeyDispatcher` parses its chord through here so both
+/// surfaces share one spelling of every key. Testable without the default table.
 pub fn key_name_to_keycode(name: &str) -> Option<u16> {
     match name {
         "a" => Some(0x00),

@@ -1,28 +1,43 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
 
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
+use pengwm_core::layout::Rect;
 use tokio::sync::mpsc;
 
 use crate::adapter::DisplayInfo;
 use crate::event_loop::DaemonEvent;
 use crate::macos::ns_workspace;
 
-/// Per-display extra inset confirmed by top-row tiled-window writes.
-static LEARNED_TOP_BANDS: OnceLock<Mutex<std::collections::HashMap<u32, i32>>> = OnceLock::new();
 const MIN_BAND_CORRECTION: f64 = 8.0;
 const MAX_BAND_CORRECTION: f64 = 200.0;
 const CONSISTENT_BAND_EPSILON: i32 = 4;
 const REQUIRED_BAND_OBSERVATIONS: u8 = 2;
+
+/// Raw physical display geometry + AppKit visibleFrame top inset read from macOS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawDisplaySnapshot {
+    pub id: u32,
+    pub raw_origin: (i32, i32),
+    pub raw_size: (u32, u32),
+    pub appkit_inset: f64,
+}
+
+impl RawDisplaySnapshot {
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        let ox = self.raw_origin.0 as f64;
+        let oy = self.raw_origin.1 as f64;
+        let w = self.raw_size.0 as f64;
+        let h = self.raw_size.1 as f64;
+        x >= ox && x <= ox + w && y >= oy && y <= oy + h
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PendingBandEvidence {
     candidate: i32,
     observations: u8,
 }
-
-static PENDING_BAND_EVIDENCE: OnceLock<Mutex<std::collections::HashMap<u32, PendingBandEvidence>>> =
-    OnceLock::new();
 
 #[derive(Clone, Copy)]
 struct PhysicalDisplayGeometry {
@@ -31,9 +46,6 @@ struct PhysicalDisplayGeometry {
     appkit_inset: f64,
 }
 
-static LAST_PHYSICAL_GEOMETRY: OnceLock<
-    Mutex<std::collections::HashMap<u32, PhysicalDisplayGeometry>>,
-> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq)]
 struct DisplayGeometryInputs {
     raw_origin: (i32, i32),
@@ -42,71 +54,113 @@ struct DisplayGeometryInputs {
     learned_band: i32,
 }
 
-static LAST_DISPLAY_GEOMETRY: OnceLock<
-    Mutex<std::collections::HashMap<u32, DisplayGeometryInputs>>,
-> = OnceLock::new();
+/// Pure per-adapter state tracker for physical display geometry changes and
+/// confirmed top-band learning (Spec 0002). Owns no globals and reads no FFI;
+/// callers hand it stateless [`RawDisplaySnapshot`] slices.
+#[derive(Default)]
+pub struct DisplayGeometryTracker {
+    learned_top_bands: HashMap<u32, i32>,
+    pending_evidence: HashMap<u32, PendingBandEvidence>,
+    last_physical: HashMap<u32, PhysicalDisplayGeometry>,
+    last_inputs: HashMap<u32, DisplayGeometryInputs>,
+}
 
-/// Learn an extra display inset only from a top-row tiled window and
-/// repeated, WindowServer-verified downward clamps. `target` already
-/// includes the current AppKit/learned inset and outer gap, so add only
-/// the measured correction to the current inset.
-pub fn learn_top_band_from_write(
-    display_ids: &[u32],
-    target: &pengwm_core::layout::Rect,
-    actual: &pengwm_core::layout::Rect,
-) {
-    let insets = ns_workspace::screen_top_insets();
-    let correction = actual.y - target.y;
-    if !(MIN_BAND_CORRECTION..=MAX_BAND_CORRECTION).contains(&correction) {
-        clear_band_evidence_at(display_ids, target);
-        return;
-    }
-    let target_center = (
-        target.x + target.width / 2.0,
-        target.y + target.height / 2.0,
-    );
-    let Some(id) = display_ids.iter().copied().find(|&id| {
-        let frame = CGDisplay::new(id).bounds();
-        target_center.0 >= frame.origin.x
-            && target_center.0 <= frame.origin.x + frame.size.width
-            && target_center.1 >= frame.origin.y
-            && target_center.1 <= frame.origin.y + frame.size.height
-    }) else {
-        return;
-    };
-    let frame = CGDisplay::new(id).bounds();
-    let actual_center = (
-        actual.x + actual.width / 2.0,
-        actual.y + actual.height / 2.0,
-    );
-    if actual_center.0 < frame.origin.x
-        || actual_center.0 > frame.origin.x + frame.size.width
-        || actual_center.1 < frame.origin.y
-        || actual_center.1 > frame.origin.y + frame.size.height
-    {
-        clear_band_evidence_at(display_ids, target);
-        return;
+impl DisplayGeometryTracker {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let base_inset = insets
-        .iter()
-        .find(|(display_id, _)| *display_id == id)
-        .map(|(_, inset)| *inset)
-        .unwrap_or(0.0);
-    let learned = learned_top_bands().get(&id).copied().unwrap_or(0) as f64;
-    let candidate = base_inset.max(learned) + correction;
-    if !(0.0..=MAX_BAND_CORRECTION).contains(&candidate) {
-        clear_band_evidence_at(display_ids, target);
-        return;
+    /// Resolve effective [`DisplayInfo`] bounds from `snapshots`, resetting any
+    /// display whose physical origin/size/inset changed and pruning stale
+    /// state for disconnected displays.
+    pub fn resolve(&mut self, snapshots: &[RawDisplaySnapshot]) -> Vec<DisplayInfo> {
+        self.refresh_physical_geometry(snapshots);
+
+        snapshots
+            .iter()
+            .map(|snap| {
+                let mut origin = snap.raw_origin;
+                let mut size = snap.raw_size;
+                let band = self.learned_top_bands.get(&snap.id).copied().unwrap_or(0);
+                let inset = snap.appkit_inset.max(band as f64);
+                if inset > 0.0 {
+                    origin.1 += inset as i32;
+                    size.1 = size.1.saturating_sub(inset as u32);
+                }
+
+                let inputs = DisplayGeometryInputs {
+                    raw_origin: snap.raw_origin,
+                    raw_size: snap.raw_size,
+                    appkit_inset: snap.appkit_inset,
+                    learned_band: band,
+                };
+                if let Some(previous) = self.last_inputs.insert(snap.id, inputs) {
+                    if previous != inputs {
+                        log::info!(
+                            "display {} geometry inputs changed: raw={:?}+{:?}, visibleFrame top inset={:.1}px, learned top band={}px; tile area={:?}+{:?}",
+                            snap.id,
+                            snap.raw_origin,
+                            snap.raw_size,
+                            snap.appkit_inset,
+                            band,
+                            origin,
+                            size
+                        );
+                    }
+                }
+
+                DisplayInfo {
+                    id: snap.id,
+                    origin,
+                    size,
+                }
+            })
+            .collect()
     }
 
-    let candidate = candidate.round() as i32;
-    let evidence = PENDING_BAND_EVIDENCE.get_or_init(|| Mutex::new(Default::default()));
-    let observations = if let Ok(mut evidence) = evidence.lock() {
-        let entry = evidence.entry(id).or_insert(PendingBandEvidence {
-            candidate,
-            observations: 0,
-        });
+    /// Record WindowServer-verified top-row clamp evidence; promotes a learned
+    /// top band after repeated consistent observations.
+    pub fn record_top_row_clamp(
+        &mut self,
+        snapshots: &[RawDisplaySnapshot],
+        target: Rect,
+        actual: Rect,
+    ) {
+        let correction = actual.y - target.y;
+        if !(MIN_BAND_CORRECTION..=MAX_BAND_CORRECTION).contains(&correction) {
+            self.clear_pending_at(snapshots, target);
+            return;
+        }
+        let target_cx = target.x + target.width / 2.0;
+        let target_cy = target.y + target.height / 2.0;
+        let Some(snap) = snapshots
+            .iter()
+            .find(|s| s.contains_point(target_cx, target_cy))
+        else {
+            return;
+        };
+        let actual_cx = actual.x + actual.width / 2.0;
+        let actual_cy = actual.y + actual.height / 2.0;
+        if !snap.contains_point(actual_cx, actual_cy) {
+            self.pending_evidence.remove(&snap.id);
+            return;
+        }
+
+        let learned = self.learned_top_bands.get(&snap.id).copied().unwrap_or(0) as f64;
+        let candidate = snap.appkit_inset.max(learned) + correction;
+        if !(0.0..=MAX_BAND_CORRECTION).contains(&candidate) {
+            self.pending_evidence.remove(&snap.id);
+            return;
+        }
+
+        let candidate = candidate.round() as i32;
+        let entry = self
+            .pending_evidence
+            .entry(snap.id)
+            .or_insert(PendingBandEvidence {
+                candidate,
+                observations: 0,
+            });
         if (entry.candidate - candidate).abs() <= CONSISTENT_BAND_EPSILON {
             entry.observations = entry.observations.saturating_add(1);
             entry.candidate = (entry.candidate + candidate) / 2;
@@ -116,260 +170,118 @@ pub fn learn_top_band_from_write(
                 observations: 1,
             };
         }
-        entry.observations
-    } else {
-        return;
-    };
-    if observations < REQUIRED_BAND_OBSERVATIONS {
-        log::debug!(
-            "top-band candidate for display {}: {}px total after observation {}/{}",
-            id,
-            candidate,
-            observations,
-            REQUIRED_BAND_OBSERVATIONS
+
+        if entry.observations < REQUIRED_BAND_OBSERVATIONS {
+            log::debug!(
+                "top-band candidate for display {}: {}px total after observation {}/{}",
+                snap.id,
+                entry.candidate,
+                entry.observations,
+                REQUIRED_BAND_OBSERVATIONS
+            );
+            return;
+        }
+
+        let band = self
+            .pending_evidence
+            .remove(&snap.id)
+            .map(|e| e.candidate)
+            .unwrap_or(candidate);
+        self.learned_top_bands.insert(snap.id, band);
+        log::info!(
+            "learned top band for display {}: {}px from {} consistent top-row tile readbacks (target y {}, actual y {}, correction {:.1}px)",
+            snap.id,
+            band,
+            REQUIRED_BAND_OBSERVATIONS,
+            target.y,
+            actual.y,
+            correction
         );
-        return;
     }
 
-    let band = if let Ok(mut evidence) = evidence.lock() {
-        evidence
-            .remove(&id)
-            .map(|entry| entry.candidate)
-            .unwrap_or(candidate)
-    } else {
-        candidate
-    };
-    let map = LEARNED_TOP_BANDS.get_or_init(|| Mutex::new(Default::default()));
-    if let Ok(mut map) = map.lock() {
-        map.insert(id, band);
-    }
-    log::info!(
-        "learned top band for display {}: {}px from {} consistent top-row tile readbacks (target y {}, actual y {}, correction {:.1}px)",
-        id,
-        band,
-        REQUIRED_BAND_OBSERVATIONS,
-        target.y,
-        actual.y,
-        correction
-    );
-}
-
-/// An attempt without a fresh measured clamp breaks the evidence sequence,
-/// so pending samples cannot combine across unrelated write outcomes.
-pub fn clear_top_band_evidence_for_target(display_ids: &[u32], target: &pengwm_core::layout::Rect) {
-    clear_band_evidence_at(display_ids, target);
-}
-
-fn clear_band_evidence_at(display_ids: &[u32], rect: &pengwm_core::layout::Rect) {
-    let cx = rect.x + rect.width / 2.0;
-    let cy = rect.y + rect.height / 2.0;
-    let display = display_ids.iter().find(|&&id| {
-        let frame = CGDisplay::new(id).bounds();
-        cx >= frame.origin.x
-            && cx <= frame.origin.x + frame.size.width
-            && cy >= frame.origin.y
-            && cy <= frame.origin.y + frame.size.height
-    });
-    if let (Some(&id), Some(evidence)) = (display, PENDING_BAND_EVIDENCE.get()) {
-        if let Ok(mut evidence) = evidence.lock() {
-            evidence.remove(&id);
+    /// Break any incomplete pending band evidence sequence on the display
+    /// containing `target` so unrelated outcomes never combine.
+    pub fn clear_pending_at(&mut self, snapshots: &[RawDisplaySnapshot], target: Rect) {
+        let cx = target.x + target.width / 2.0;
+        let cy = target.y + target.height / 2.0;
+        if let Some(snap) = snapshots.iter().find(|s| s.contains_point(cx, cy)) {
+            self.pending_evidence.remove(&snap.id);
         }
     }
-}
 
-/// The display set of `.active_displays()` is not re-enumerated inside
-/// the lock; the executor hands it in.
-///
-/// Prune learned values and incomplete evidence for displays no longer live.
-pub fn prune_learned_top_bands(keep: &[u32]) {
-    let map = LEARNED_TOP_BANDS.get_or_init(|| Mutex::new(Default::default()));
-    if let Ok(mut map) = map.lock() {
-        let before = map.len();
-        map.retain(|id, _| keep.contains(id));
-        if map.len() != before {
-            log::debug!(
-                "pruned {} stale learned top band(s); keep {:?}",
-                before - map.len(),
-                keep
+    fn refresh_physical_geometry(&mut self, snapshots: &[RawDisplaySnapshot]) {
+        let live_ids: HashSet<u32> = snapshots.iter().map(|s| s.id).collect();
+        let mut reset = Vec::new();
+        for snap in snapshots {
+            let current = PhysicalDisplayGeometry {
+                raw_origin: snap.raw_origin,
+                raw_size: snap.raw_size,
+                appkit_inset: snap.appkit_inset,
+            };
+            if let Some(previous) = self.last_physical.get(&snap.id) {
+                if previous.raw_origin != current.raw_origin
+                    || previous.raw_size != current.raw_size
+                    || (previous.appkit_inset - current.appkit_inset).abs() > 0.5
+                {
+                    reset.push(snap.id);
+                }
+            }
+            self.last_physical.insert(snap.id, current);
+        }
+        self.last_physical.retain(|id, _| live_ids.contains(id));
+
+        if !reset.is_empty() {
+            for id in &reset {
+                self.learned_top_bands.remove(id);
+                self.pending_evidence.remove(id);
+            }
+            log::info!(
+                "cleared learned top-band evidence after physical geometry changed on displays {:?}",
+                reset
             );
         }
-    }
-    if let Some(evidence) = PENDING_BAND_EVIDENCE.get() {
-        if let Ok(mut evidence) = evidence.lock() {
-            evidence.retain(|id, _| keep.contains(id));
+
+        let before = self.learned_top_bands.len();
+        self.learned_top_bands.retain(|id, _| live_ids.contains(id));
+        if self.learned_top_bands.len() != before {
+            log::debug!(
+                "pruned {} stale learned top band(s); keep {:?}",
+                before - self.learned_top_bands.len(),
+                live_ids
+            );
         }
+        self.pending_evidence.retain(|id, _| live_ids.contains(id));
+        self.last_inputs.retain(|id, _| live_ids.contains(id));
     }
 }
 
-fn refresh_physical_geometry(ids: &[u32], insets: &[(u32, f64)]) {
-    let current: std::collections::HashMap<u32, PhysicalDisplayGeometry> = ids
-        .iter()
-        .map(|&id| {
-            let frame = CGDisplay::new(id).bounds();
-            let inset = insets
-                .iter()
-                .find(|(display_id, _)| *display_id == id)
-                .map(|(_, inset)| *inset)
-                .unwrap_or(0.0);
-            (
-                id,
-                PhysicalDisplayGeometry {
-                    raw_origin: (frame.origin.x as i32, frame.origin.y as i32),
-                    raw_size: (frame.size.width as u32, frame.size.height as u32),
-                    appkit_inset: inset,
-                },
-            )
-        })
-        .collect();
-    let state = LAST_PHYSICAL_GEOMETRY.get_or_init(|| Mutex::new(Default::default()));
-    let mut reset = Vec::new();
-    if let Ok(mut state) = state.lock() {
-        for (&id, geometry) in &current {
-            let changed = state.get(&id).is_some_and(|previous| {
-                previous.raw_origin != geometry.raw_origin
-                    || previous.raw_size != geometry.raw_size
-                    || (previous.appkit_inset - geometry.appkit_inset).abs() > 0.5
-            });
-            if changed {
-                reset.push(id);
-            }
-        }
-        state.retain(|id, _| current.contains_key(id));
-        state.extend(current);
-    }
-    if !reset.is_empty() {
-        if let Some(bands) = LEARNED_TOP_BANDS.get() {
-            if let Ok(mut bands) = bands.lock() {
-                for id in &reset {
-                    bands.remove(id);
-                }
-            }
-        }
-        if let Some(evidence) = PENDING_BAND_EVIDENCE.get() {
-            if let Ok(mut evidence) = evidence.lock() {
-                for id in &reset {
-                    evidence.remove(id);
-                }
-            }
-        }
-        log::info!(
-            "cleared learned top-band evidence after physical geometry changed on displays {:?}",
-            reset
-        );
-    }
-    let keep: Vec<u32> = ids.to_vec();
-    if let Some(bands) = LEARNED_TOP_BANDS.get() {
-        if let Ok(mut bands) = bands.lock() {
-            bands.retain(|id, _| keep.contains(id));
-        }
-    }
-    if let Some(evidence) = PENDING_BAND_EVIDENCE.get() {
-        if let Ok(mut evidence) = evidence.lock() {
-            evidence.retain(|id, _| keep.contains(id));
-        }
-    }
-}
-
-pub fn learned_top_bands() -> std::collections::HashMap<u32, i32> {
-    LEARNED_TOP_BANDS
-        .get_or_init(|| Mutex::new(Default::default()))
-        .lock()
-        .map(|m| m.clone())
-        .unwrap_or_default()
-}
-
-/// Raw CG display ids, for callers that probe bounds themselves (the
-/// band-learning path — inset-clamped `DisplayInfo` bounds would defeat
-/// the `actual.y - frame.top` read).
-pub fn raw_active_display_ids() -> Vec<u32> {
-    CGDisplay::active_displays().unwrap_or_default()
-}
-
-/// The main display's raw CG height — the y-up/y-down pivot in the
-/// AX→AppKit coordinate conversion. Raw, not inset-clamped: the pivot
-/// must be the primary's actual bounds, whatever the WM tiles inside
-/// them. Verified live against `NSScreen.frame` (1180×820 display at CG
-/// y=153 next to a 1169-tall primary: frame origin.y = 1169 − 153 − 820
-/// = 196, exactly AppKit's answer).
-pub fn raw_main_height() -> f64 {
-    let main = unsafe { core_graphics::display::CGMainDisplayID() };
-    CGDisplay::new(main).bounds().size.height
-}
-
-#[doc(hidden)]
-pub fn clear_learned_top_bands_for_tests() {
-    if let Some(m) = LEARNED_TOP_BANDS.get() {
-        if let Ok(mut m) = m.lock() {
-            m.clear();
-        }
-    }
-    if let Some(evidence) = PENDING_BAND_EVIDENCE.get() {
-        if let Ok(mut evidence) = evidence.lock() {
-            evidence.clear();
-        }
-    }
-}
-
-pub fn active_displays() -> Vec<DisplayInfo> {
+/// Stateless FFI snapshot of active CoreGraphics displays and AppKit top insets.
+pub fn raw_display_snapshots() -> Vec<RawDisplaySnapshot> {
     let ids = match CGDisplay::active_displays() {
         Ok(ids) => ids,
         Err(_) => return Vec::new(),
     };
-
-    // Per-display menu-bar insets: every screen can carry its own menu bar,
-    // and ignoring a secondary's bar makes tile targets renormalize (the
-    // pin/jitter loop on Sidecar displays). Insets read each screen's own
-    // `visibleFrame`; the main display is just the one CG calls primary.
-    let base = ns_workspace::screen_top_insets();
-    refresh_physical_geometry(&ids, &base);
-    let learned = learned_top_bands();
-
-    ids.iter()
-        .map(|&id| {
-            let display = CGDisplay::new(id);
-            let bounds = display.bounds();
-            let raw_origin = (bounds.origin.x as i32, bounds.origin.y as i32);
-            let raw_size = (bounds.size.width as u32, bounds.size.height as u32);
-            let mut origin = raw_origin;
-            let mut size = raw_size;
-
-            // Account for the macOS menu bar on *any* display that has one —
-            // the inset is read from that screen's own `visibleFrame` — and
-            // for anything the OS enforces *beyond* what AppKit tells us
-            // (auto-hidden bars, learned from renormalizations).
-            let appkit = base
+    let insets = ns_workspace::screen_top_insets();
+    ids.into_iter()
+        .map(|id| {
+            let bounds = CGDisplay::new(id).bounds();
+            let appkit_inset = insets
                 .iter()
-                .find(|(k, _)| *k == id)
-                .map(|(_, v)| *v)
+                .find(|(display_id, _)| *display_id == id)
+                .map(|(_, inset)| *inset)
                 .unwrap_or(0.0);
-            let band = learned.get(&id).copied().unwrap_or(0) as f64;
-            let inset = appkit.max(band);
-            if inset > 0.0 {
-                origin.1 += inset as i32;
-                size.1 = size.1.saturating_sub(inset as u32);
+            RawDisplaySnapshot {
+                id,
+                raw_origin: (bounds.origin.x as i32, bounds.origin.y as i32),
+                raw_size: (bounds.size.width as u32, bounds.size.height as u32),
+                appkit_inset,
             }
-
-            let snapshot = DisplayGeometryInputs {
-                raw_origin,
-                raw_size,
-                appkit_inset: appkit,
-                learned_band: band as i32,
-            };
-            let last = LAST_DISPLAY_GEOMETRY.get_or_init(|| Mutex::new(Default::default()));
-            if let Ok(mut last) = last.lock() {
-                if let Some(previous) = last.insert(id, snapshot) {
-                    if previous != snapshot {
-                        log::info!(
-                            "display {} geometry inputs changed: raw={:?}+{:?}, visibleFrame top inset={:.1}px, learned top band={}px; tile area={:?}+{:?}",
-                            id, raw_origin, raw_size, appkit, band, origin, size
-                        );
-                    }
-                }
-            }
-
-            DisplayInfo { id, origin, size }
         })
         .collect()
+}
+
+pub fn active_displays() -> Vec<DisplayInfo> {
+    DisplayGeometryTracker::new().resolve(&raw_display_snapshots())
 }
 
 pub fn primary_display_id() -> u32 {
@@ -392,12 +304,6 @@ const kCGDisplayRemoveFlag: CGDisplayChangeFlags = 1 << 1;
 const kCGDisplaySetModeFlag: CGDisplayChangeFlags = 1 << 3;
 
 pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
-    // Program-lifetime ownership, made explicit: the refcon must outlive
-    // every display event, i.e. the daemon's whole run. The Box is handed
-    // to the callback and intentionally never reclaimed — there is no
-    // second registration and no teardown path that outlives the process.
-    // (A previous `unregister_hotplug_callback` teardown existed with zero
-    // callers; removed rather than keeping dead teardown code.)
     let ctx = Box::into_raw(Box::new(event_tx)) as *mut c_void;
 
     unsafe {
@@ -406,16 +312,6 @@ pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
 }
 
 /// Force AppKit's cached screen list to re-derive from the window server.
-/// The daemon runs its own CFRunLoop, not `NSApp`'s event loop, so the
-/// system never routes `NSApplicationDidChangeScreenParametersNotification`
-/// through this process the way it does for normal apps — AppKit's
-/// in-process screen cache froze at boot. Consequences observed live:
-/// insets read 0 for a re-plugged display, and pill placement refused
-/// to honor a frame on it (default placement on the primary instead).
-/// The notification posts synchronously through NSNotificationCenter,
-/// so its handlers run — AppKit's screen cache included — before this
-/// returns. Same pattern `main.rs` already uses for the
-/// didFinishLaunching poke.
 pub fn refresh_appkit_screen_list() {
     use objc2_foundation::{NSNotificationCenter, NSString};
     let center = NSNotificationCenter::defaultCenter();
@@ -459,25 +355,32 @@ unsafe extern "C" fn hotplug_callback(
         reconfigured = true;
     }
     if reconfigured {
-        // The topology reconfiguration is exactly when AppKit's cached
-        // screen list must refresh (see the fn doc); do it on this
-        // thread, which is the main one the callback fires on.
         refresh_appkit_screen_list();
         log::debug!("AppKit screen list refreshed after display reconfiguration");
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn snap(
+        id: u32,
+        origin: (i32, i32),
+        size: (u32, u32),
+        appkit_inset: f64,
+    ) -> RawDisplaySnapshot {
+        RawDisplaySnapshot {
+            id,
+            raw_origin: origin,
+            raw_size: size,
+            appkit_inset,
+        }
+    }
+
     #[test]
     fn display_info_struct_size() {
-        assert_eq!(std::mem::size_of::<DisplayInfo>(), 20); // u32 + (i32,i32) + (u32,u32)
+        assert_eq!(std::mem::size_of::<DisplayInfo>(), 20);
     }
 
     #[test]
@@ -500,95 +403,111 @@ mod tests {
     }
 
     #[test]
-    fn learned_top_band_lifecycle() {
-        // One serial test, deliberately: all three stages share the
-        // module-global band map, and parallel test threads clearing it
-        // under each other would flake.
-        clear_learned_top_bands_for_tests();
-        let id = primary_display_id();
-        let frame = CGDisplay::new(id).bounds();
+    fn consistent_top_row_clamps_teach_learned_band_in_resolve() {
+        let mut tracker = DisplayGeometryTracker::new();
+        let snaps = [snap(1, (0, 0), (1920, 1080), 25.0)];
+        assert_eq!(tracker.resolve(&snaps)[0].origin, (0, 25));
 
-        // --- requires repeated evidence from a real renormalization --
-        // The learned value includes the existing AppKit inset plus the
-        // extra displacement. One observation remains pending.
-        let target = pengwm_core::layout::Rect {
-            x: frame.origin.x + 10.0,
-            y: frame.origin.y,
-            width: 800.0,
-            height: 600.0,
-        };
-        let renormalized = pengwm_core::layout::Rect {
-            x: frame.origin.x + 10.0,
-            y: frame.origin.y + 30.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        learn_top_band_from_write(&[id], &target, &renormalized);
-        assert!(!learned_top_bands().contains_key(&id));
-        learn_top_band_from_write(&[id], &target, &renormalized);
-        let base_inset = ns_workspace::screen_top_insets()
-            .into_iter()
-            .find(|(display_id, _)| *display_id == id)
-            .map(|(_, inset)| inset)
-            .unwrap_or(0.0);
-        let learned = (base_inset + 30.0).round() as i32;
-        assert_eq!(learned_top_bands().get(&id), Some(&learned));
-        // Out-of-range corrections clear pending evidence and teach nothing.
-        let park_clamp = pengwm_core::layout::Rect {
-            x: frame.origin.x + 10.0,
-            y: frame.origin.y + 500.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        learn_top_band_from_write(&[id], &target, &park_clamp);
+        let target = Rect::new(10.0, 25.0, 800.0, 600.0);
+        let renormalized = Rect::new(10.0, 55.0, 800.0, 600.0);
+
+        // One observation stays pending; second consistent observation promotes 25 + 30 = 55px.
+        tracker.record_top_row_clamp(&snaps, target, renormalized);
+        assert_eq!(tracker.resolve(&snaps)[0].origin, (0, 25));
+
+        tracker.record_top_row_clamp(&snaps, target, renormalized);
+        let resolved = tracker.resolve(&snaps);
+        assert_eq!(resolved[0].origin, (0, 55));
+        assert_eq!(resolved[0].size, (1920, 1025));
+    }
+
+    #[test]
+    fn inconsistent_observations_reset_pending_count() {
+        let mut tracker = DisplayGeometryTracker::new();
+        let snaps = [snap(1, (0, 0), (1920, 1080), 0.0)];
+        let target = Rect::new(10.0, 0.0, 800.0, 600.0);
+
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 25.0, 800.0, 600.0));
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 45.0, 800.0, 600.0));
+        assert_eq!(tracker.resolve(&snaps)[0].origin, (0, 0));
+
+        // Second matching 45px observation completes the sequence.
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 45.0, 800.0, 600.0));
+        assert_eq!(tracker.resolve(&snaps)[0].origin, (0, 45));
+    }
+
+    #[test]
+    fn hide_clamps_and_width_only_pins_clear_pending_and_teach_nothing() {
+        let mut tracker = DisplayGeometryTracker::new();
+        let snaps = [snap(1, (0, 0), (1920, 1080), 25.0)];
+        let target = Rect::new(10.0, 25.0, 800.0, 600.0);
+
+        // Prime 1 pending observation, then interrupt with a 500px hide clamp.
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 55.0, 800.0, 600.0));
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 525.0, 800.0, 600.0));
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 55.0, 800.0, 600.0));
         assert_eq!(
-            learned_top_bands().get(&id),
-            Some(&learned),
-            "hundreds-of-px rejections are hide clamps, not top bands — band unchanged"
+            tracker.resolve(&snaps)[0].origin,
+            (0, 25),
+            "500px hide clamp must break pending sequence"
         );
 
-        // --- no band from a write whose top edge never moved -------
-        // The observed misattribution: a write pins on *width*
-        // (WindowServer keeps the window's existing width) while its
-        // top edge lands exactly where the target put it — sampled
-        // delta was target y == actual y == 238, frame top == 153. The
-        // old code read actual.y - frame.top as a fresh 85px band even
-        // though nothing renormalized, and bands only ratchet upward —
-        // the sticky "vertically shrink" the report showed.
-        let pinned_target = pengwm_core::layout::Rect {
-            x: frame.origin.x + 10.0,
-            y: frame.origin.y + 85.0,
-            width: 582.5,
-            height: 730.0,
-        };
-        // The pinned readback: x snapped half a pixel, width unchanged
-        // at 599, y exactly the target.
-        let pinned = pengwm_core::layout::Rect {
-            x: frame.origin.x + 9.5,
-            y: frame.origin.y + 85.0,
-            width: 599.0,
-            height: 730.0,
-        };
-        learn_top_band_from_write(&[id], &pinned_target, &pinned);
-        assert_eq!(
-            learned_top_bands().get(&id),
-            Some(&learned),
-            "a width pin that left y alone must not teach anything"
-        );
+        // Width-only pin leaves y untouched: teaches nothing and resets pending.
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 25.0, 820.0, 600.0));
+        tracker.record_top_row_clamp(&snaps, target, Rect::new(10.0, 55.0, 800.0, 600.0));
+        assert_eq!(tracker.resolve(&snaps)[0].origin, (0, 25));
+    }
 
-        // --- topology prune --------------------------------------
-        // A display that left the live CG set loses its band, so a
-        // re-plug re-teaches from live renorms instead of inheriting
-        // its previous session's value.
-        prune_learned_top_bands(&[]);
-        assert!(learned_top_bands().is_empty());
-        learn_top_band_from_write(&[id], &target, &renormalized);
-        assert!(learned_top_bands().is_empty());
-        learn_top_band_from_write(&[id], &target, &renormalized);
-        assert_eq!(learned_top_bands().get(&id), Some(&learned));
-        prune_learned_top_bands(&[id]);
-        assert_eq!(learned_top_bands().get(&id), Some(&learned));
-        clear_learned_top_bands_for_tests();
-        assert!(learned_top_bands().is_empty(), "cleared for neighbors");
+    #[test]
+    fn multi_display_learns_per_display_and_rejects_cross_display_clamps() {
+        let mut tracker = DisplayGeometryTracker::new();
+        let snaps = [
+            snap(1, (0, 0), (1920, 1080), 25.0),
+            snap(2, (1920, 100), (1200, 800), 0.0),
+        ];
+
+        // Target on display 2, actual center landed on display 1 -> ignored.
+        let t2 = Rect::new(2000.0, 100.0, 800.0, 600.0);
+        tracker.record_top_row_clamp(&snaps, t2, Rect::new(100.0, 130.0, 800.0, 600.0));
+        tracker.record_top_row_clamp(&snaps, t2, Rect::new(2000.0, 130.0, 800.0, 600.0));
+        assert_eq!(tracker.resolve(&snaps)[1].origin, (1920, 100));
+
+        // Second consistent observation on display 2 learns only on display 2.
+        tracker.record_top_row_clamp(&snaps, t2, Rect::new(2000.0, 130.0, 800.0, 600.0));
+        let resolved = tracker.resolve(&snaps);
+        assert_eq!(resolved[0].origin, (0, 25));
+        assert_eq!(resolved[1].origin, (1920, 130));
+    }
+
+    #[test]
+    fn physical_geometry_change_and_disconnect_prune_only_affected_display() {
+        let mut tracker = DisplayGeometryTracker::new();
+        let initial = [
+            snap(1, (0, 0), (1920, 1080), 25.0),
+            snap(2, (1920, 0), (1200, 800), 0.0),
+        ];
+        let t1 = Rect::new(10.0, 25.0, 800.0, 600.0);
+        let t2 = Rect::new(1930.0, 0.0, 800.0, 600.0);
+        for _ in 0..2 {
+            tracker.record_top_row_clamp(&initial, t1, Rect::new(10.0, 55.0, 800.0, 600.0));
+            tracker.record_top_row_clamp(&initial, t2, Rect::new(1930.0, 30.0, 800.0, 600.0));
+        }
+        let before = tracker.resolve(&initial);
+        assert_eq!(before[0].origin, (0, 55));
+        assert_eq!(before[1].origin, (1920, 30));
+
+        // Display 2 changes size: clears display 2 band, keeps display 1 band.
+        let resized = [
+            snap(1, (0, 0), (1920, 1080), 25.0),
+            snap(2, (1920, 0), (1600, 900), 0.0),
+        ];
+        let after_resize = tracker.resolve(&resized);
+        assert_eq!(after_resize[0].origin, (0, 55));
+        assert_eq!(after_resize[1].origin, (1920, 0));
+
+        // Disconnect display 1, then replug: its learned band was pruned.
+        tracker.resolve(&[snap(2, (1920, 0), (1600, 900), 0.0)]);
+        let replugged = tracker.resolve(&resized);
+        assert_eq!(replugged[0].origin, (0, 25));
     }
 }

@@ -231,12 +231,11 @@ impl StateManager {
                 }
                 log::info!("Quit requested — shutting down daemon and menubar");
                 // Persist session (topology + active + placements + gaps)
-                // atomically before exit. The I/O seam is the path
-                // (`session_path` — real file in prod, harness tempdir in
-                // tests), so this funnel runs unconditionally and tests
-                // exercise the real round trip.
-                let path = self.session_path.clone();
-                if let Err(e) = self.save_session(&path) {
+                // atomically before exit. The persistence module owns the
+                // target path (real file in prod, harness tempdir in tests),
+                // so this funnel runs unconditionally and tests exercise the
+                // real round trip.
+                if let Err(e) = self.save_default_session() {
                     log::warn!("Failed to save session on quit: {}", e);
                 }
                 self.bar_sender.send(BarMessage::Exit);

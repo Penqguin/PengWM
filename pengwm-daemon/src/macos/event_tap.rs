@@ -9,13 +9,11 @@ use core_foundation::runloop::{
     kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef,
     CFRunLoopRemoveSource, CFRunLoopSourceRef,
 };
-use pengwm_core::command::Command;
 use tokio::sync::mpsc;
 
-use crate::config::keybinds::{find_keybind, KeybindConfig, ModifierFlags, MODIFIER_NONE};
 use crate::event_loop::DaemonEvent;
+use crate::key_dispatch::{KeyDecision, KeyDispatcher};
 use crate::macos::cf_ref::CFRef;
-use crate::prefix::{PrefixKey, PrefixOutcome};
 
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
@@ -38,16 +36,6 @@ const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
 const kCGKeyboardEventKeycode: u32 = 9;
 #[allow(non_upper_case_globals)]
 const kCGKeyboardEventAutorepeat: u32 = 8;
-
-/// System shortcuts that must never be intercepted, even if user binds them.
-const SYSTEM_SAFE_SHORTCUTS: &[(u16, ModifierFlags)] = &[
-    (0x30, MODIFIER_CMD),                  // Cmd+Tab — app switcher
-    (0x30, MODIFIER_CMD | MODIFIER_SHIFT), // Cmd+Shift+Tab — reverse app switcher
-    (0x32, MODIFIER_CMD),                  // Cmd+` — same-app window cycling (backtick)
-    (0x32, MODIFIER_CMD | MODIFIER_SHIFT), // Cmd+Shift+` — reverse window cycling
-    (0x31, MODIFIER_CMD),                  // Cmd+Space — Spotlight
-    (0x31, MODIFIER_CMD | MODIFIER_ALT),   // Cmd+Alt+Space — Finder Spotlight
-];
 
 /// Keeps the callback context alive until the source is detached. The raw
 /// pointers keep this guard on the thread that owns the run loop.
@@ -72,13 +60,11 @@ impl Drop for EventTap {
 
 pub fn start(
     event_tx: mpsc::Sender<DaemonEvent>,
-    keybinds: Arc<Mutex<KeybindConfig>>,
-    prefix: Arc<Mutex<PrefixKey>>,
+    dispatcher: Arc<Mutex<KeyDispatcher>>,
 ) -> Option<EventTap> {
     let ctx = Box::into_raw(Box::new(Context {
         event_tx,
-        keybinds: Arc::clone(&keybinds),
-        prefix: Arc::clone(&prefix),
+        dispatcher: Arc::clone(&dispatcher),
         tap: std::ptr::null_mut(),
     }));
 
@@ -139,8 +125,7 @@ pub fn start(
 
 struct Context {
     event_tx: mpsc::Sender<DaemonEvent>,
-    keybinds: Arc<Mutex<KeybindConfig>>,
-    prefix: Arc<Mutex<PrefixKey>>,
+    dispatcher: Arc<Mutex<KeyDispatcher>>,
     tap: CFMachPortRef,
 }
 
@@ -160,94 +145,45 @@ unsafe extern "C" fn event_tap_callback(
 
     let keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
     let flags = CGEventGetFlags(event);
+    let is_repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
 
-    let filtered_flags = flags & (MODIFIER_CMD | MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT);
-
-    // Tap audit: one line per FILTERED keydown. When the tap is alive,
-    // every chord with modifiers lands here; zero lines for chords the
-    // physical keys pressed means the tap or the OS never delivered.
     log::debug!(
-        "[tap] keydown keycode={:#04x} flags={:#x} filtered={:#x}",
+        "[tap] keydown keycode={:#04x} flags={:#x} repeat={}",
         keycode,
         flags,
-        filtered_flags
+        is_repeat
     );
 
-    // The prefix owns unmodified keys while armed: a bare follow-up inherits
-    // the prefix modifiers (`prefix, h` behaves like `alt-h`). Everything
-    // else unmodified passes through untouched as before. One lock covers
-    // both the armed check and the keydown handling — a per-keystroke
-    // double lock was pure overhead on the input path.
-    let mut prefix = match ctx.prefix.lock() {
-        Ok(guard) => guard,
-        Err(_) => return event, // fail-open: never block input on lock failure
+    let decision = {
+        let mut dispatcher = match ctx.dispatcher.lock() {
+            Ok(guard) => guard,
+            Err(_) => return event, // fail-open: never block input on lock failure
+        };
+        dispatcher.on_keydown(keycode, flags, is_repeat, Instant::now())
     };
-    let prefix_armed = prefix.is_armed(Instant::now());
-    if filtered_flags == MODIFIER_NONE && !prefix_armed {
-        return event;
-    }
 
-    // Never intercept system-critical shortcuts.
-    if SYSTEM_SAFE_SHORTCUTS.contains(&(keycode, filtered_flags)) {
-        return event;
-    }
-
-    let keybinds = match ctx.keybinds.lock() {
-        Ok(guard) => guard,
-        Err(_) => return event, // fail-open: never block input on lock failure
-    };
-    match prefix.on_keydown(keycode, filtered_flags, Instant::now(), &|kc, md| {
-        find_keybind(kc, md, &keybinds)
-    }) {
-        PrefixOutcome::Armed => {
-            return std::ptr::null_mut();
-        }
-        PrefixOutcome::Fire(command) => {
+    match decision {
+        KeyDecision::Pass => event,
+        KeyDecision::Swallow => std::ptr::null_mut(),
+        KeyDecision::Dispatch(command) => {
             log::debug!(
-                "Prefix follow-up matched: keycode={}, command={:?}",
+                "Keybind matched: keycode={}, command={:?}",
                 keycode,
                 command
             );
-            let repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-            if consume_command(&ctx.event_tx, command, repeat) {
-                return std::ptr::null_mut();
+            // Fail open if the daemon can't receive the command.
+            if ctx
+                .event_tx
+                .try_send(DaemonEvent::Command(command, None))
+                .is_ok()
+            {
+                std::ptr::null_mut()
+            } else {
+                event
             }
-            return event;
         }
-        PrefixOutcome::Passthrough => {}
     }
-    if let Some(command) = find_keybind(keycode, filtered_flags, &keybinds) {
-        log::debug!(
-            "Keybind matched: keycode={}, command={:?}",
-            keycode,
-            command
-        );
-        let repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-        if consume_command(&ctx.event_tx, command, repeat) {
-            return std::ptr::null_mut(); // swallow: app never sees this keydown
-        }
-        return event;
-    }
-
-    event
 }
-
-fn consume_command(event_tx: &mpsc::Sender<DaemonEvent>, command: Command, repeat: bool) -> bool {
-    // A held pop-out chord must not bounce between membership states, or
-    // type its repeated keystrokes into the focused app.
-    if repeat && command == Command::TogglePopout {
-        return true;
-    }
-    // Otherwise fail open if the daemon can't receive the command.
-    event_tx
-        .try_send(DaemonEvent::Command(command, None))
-        .is_ok()
-}
-
-const MODIFIER_CMD: ModifierFlags = 0x0010_0000;
-const MODIFIER_ALT: ModifierFlags = 0x0008_0000;
-const MODIFIER_CTRL: ModifierFlags = 0x0004_0000;
-const MODIFIER_SHIFT: ModifierFlags = 0x0002_0000;
 
 #[allow(non_snake_case)]
 fn CGEventMaskBit(event_type: u32) -> CGEventMask {
@@ -277,6 +213,8 @@ type CGEventFlags = u64;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::keybinds::KeybindConfig;
+    use crate::key_dispatch::PrefixConfig;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -290,9 +228,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let tap = start(
             tx,
-            Arc::new(Mutex::new(KeybindConfig::new())),
-            Arc::new(Mutex::new(PrefixKey::new(
-                crate::prefix::PrefixConfig::default(),
+            Arc::new(Mutex::new(KeyDispatcher::new(
+                KeybindConfig::new(),
+                PrefixConfig::default(),
             ))),
         )
         .expect("create native event tap");
@@ -315,20 +253,5 @@ mod tests {
             0
         );
         assert!(rx.is_closed(), "the tap context's sender was dropped");
-    }
-
-    #[test]
-    fn consume_popout_repeats_without_dispatching_them() {
-        let (tx, mut rx) = mpsc::channel(4);
-        assert!(consume_command(&tx, Command::TogglePopout, false));
-        assert!(consume_command(&tx, Command::TogglePopout, true));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(DaemonEvent::Command(Command::TogglePopout, None))
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
     }
 }

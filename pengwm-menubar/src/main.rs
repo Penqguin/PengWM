@@ -115,7 +115,6 @@ mod hud_tests {
             number: id as usize,
             name: format!("Workspace {id}"),
             focused: id == 1,
-            center: (0.0, 0.0),
         }
     }
 
@@ -166,7 +165,6 @@ mod reconnect_tests {
                 number: 1,
                 name: "one".into(),
                 focused: true,
-                center: (0.0, 0.0),
             }],
             expires: now + std::time::Duration::from_millis(500),
         };

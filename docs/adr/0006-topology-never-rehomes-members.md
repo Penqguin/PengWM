@@ -74,3 +74,11 @@ preserved.
 Refs: ADR-0003 (identity/membership split), ADR-0005 (placement seatbelt),
 ab83108 (introduced the reset), cf02db1 (workspace ask precedence),
 55fe390 (inset/band geometry), b0f55fd (AppKit cache refresh).
+
+## Amendment (2026-12-02)
+
+Unused `state/reset.rs` (`wm_reset`), `StateManager::last_wm_reset`, and
+`FocusState::reset_focus_protection` had zero production callers (their only
+state-layer direct call bypassed `OsAdapter` into global display statics) and
+have been retired. Incremental topology healing remains the sole topology
+reaction; structural config reloads update live settings directly.

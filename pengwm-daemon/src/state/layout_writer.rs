@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use pengwm_core::layout::{
@@ -7,109 +7,53 @@ use pengwm_core::layout::{
 };
 use pengwm_core::tree::WindowId;
 
-/// What the caller must do after recording a failed write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AfterWrite {
-    /// Nothing further: still tracked, retrying, or backed off.
-    Keep,
-    /// The write refused or failed, and the window is still tracked: one
-    /// cheap AX read decides whether macOS owned its geometry — anything
-    /// reporting native fullscreen parks immediately instead of writing
-    /// into a storm. The writer answers *which* outcomes belong to this
-    /// arm (the caller never matches on `WriteOutcome` shapes); the
-    /// parking gate itself stays with `StateManager`.
-    ProbeFullscreen,
-    /// The window stayed gone past the wake-scoped gone grace: untrack it
-    /// via the normal destroyed path.
-    Untrack,
+use crate::adapter::OsAdapter;
+
+/// Actions the caller must take after [`LayoutWriter::apply`] completes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct LayoutEffects {
+    /// Writes that were refused or drifted on a still-alive element; the
+    /// caller probes whether the window entered native fullscreen.
+    pub probe_fullscreen: Vec<WindowId>,
+    /// Windows that stayed `Gone` past the caller-supplied `gone_grace`.
+    pub untrack: Vec<WindowId>,
 }
 
-/// Owns the layout-write funnel and the maps it reasons about: skip-if-unchanged
-/// (the Firefox reflow storm), the post-write grace/epsilon that keeps our own
-/// animation settling from tripping snap-back, the gone grace for transient AX
-/// blackouts, the pin backoff for futile writes, and the hidden-rect seeding
-/// that keeps switch-back from comparing equal to a stale tiled entry.
+/// Owns the layout-write and misplaced-sweep funnels across the `OsAdapter`
+/// seam: skip-if-unchanged (the Firefox reflow storm), read-before-write
+/// claim, post-write grace/epsilon so animation settling does not trip
+/// snap-back, gone grace (with caller-supplied wake patience), pin backoff for
+/// futile writes, and hidden-rect seeding so switch-back never compares equal
+/// to a stale tiled entry.
 ///
-/// Two funnels, one owner: `plan_writes` decides a layout pass, `sweep_displaced`
-/// decides the misplaced tick. Callers feed one cheap read per window and
-/// execute what comes back — no caller threads `window_rect` through
-/// `should_write` / `is_displaced` by hand anymore. `StateManager` retains the
-/// workspace tree, routing, and the `OsAdapter` — this module owns every
-/// write-policy map, so destroy, terminate, and wake collapse to one `forget` /
-/// `clear_on_wake` each. The interface is the test surface: policy tests target
-/// these methods directly, with no `StateManager` harness.
-pub(super) struct LayoutWriteCache {
+/// Every time-sensitive operation takes an explicit `now: Instant`, so tests
+/// drive the exact same interface as production using `TestAdapter` without
+/// wall-clock sleep or clock-mutation backdoors.
+pub(super) struct LayoutWriter {
     /// Last rect successfully pushed to the OS per window (tiles and hides),
-    /// with the write time. `should_write` skips windows already at their
-    /// target so redundant layouts don't hammer the AX API — Firefox reflows
-    /// on every write and visibly crawls under the repeat storm, while native
-    /// apps shrug it off. Only updated on success so failed writes retry.
-    /// Entries are invalidated by `note_displaced` / `is_displaced` when the
-    /// window is genuinely displaced (user drag, app move) so the next layout
-    /// re-asserts — without this, drag snap-back would compare equal and
-    /// wrongly skip.
+    /// with the write time. Skips redundant writes and anchors `DISPLACE_GRACE`.
     applied_rects: HashMap<WindowId, (Rect, Instant)>,
-    /// Last time a transient failure was log-emitted per window. Live
-    /// resizes make the OS reject size writes on every layout until the drag
-    /// settles — without this, each retry logs again and the log fills with
-    /// spam. Successful writes clear the entry so the next failure episode
-    /// logs fresh.
+    /// Last time a transient failure was log-emitted per window. Cleared on
+    /// success so a new failure episode logs fresh.
     layout_fail_logged: HashMap<WindowId, Instant>,
-    /// First time a tracked window reported `Gone`. A single miss is not
-    /// death: post-wake / transient AX hiccups empty the writer's listing
-    /// for live windows — the same WindowId reappears seconds later.
-    /// Untrack only after the window stays missing past `GONE_GRACE`.
-    /// Cleared on success, destroy, terminate and wake.
+    /// First time a tracked window reported `Gone`. Untrack only after staying
+    /// missing past the caller's `gone_grace`. Cleared on live readback,
+    /// success, destroy, terminate, and wake.
     gone_since: HashMap<WindowId, Instant>,
-    /// Consecutive Pinned reports per window: the writer saw readbacks stop
-    /// moving, meaning further writes are futile (busy app event loop).
-    /// After `PIN_STRIKES` the layout skips writes for `PIN_BACKOFF` and
-    /// retries on a timer instead of storming. After `PIN_CAP` it stops
-    /// retrying outright — a write persistently refused at the same target
-    /// only flickers the window, so it goes quiet until the situation
-    /// changes. Cleared on success, target change, destroy, terminate and
-    /// wake — deliberately *not* on displace: see `invalidate`.
+    /// Consecutive `Pinned` reports per window and target. Cleared on success,
+    /// target change, hidden seed, destroy, terminate, topology clear, and wake
+    /// — deliberately *not* on `invalidate` (the misplaced sweep sees pinned
+    /// windows as displaced on every tick).
     pin_state: HashMap<WindowId, PinState>,
-    /// Whether a wake resync is pending. Scoped by `state::blackout`
-    /// (armed with the resync, disarmed on commit/deadline) so the
-    /// write-path gone grace can be patient during the post-wake AX
-    /// blackout and fast the rest of the time.
-    wake_pending: bool,
 }
 
-impl LayoutWriteCache {
-    /// The write-path gone grace in normal operation. Short by design:
-    /// the fast untrack of genuinely closed windows is owned by the
-    /// listed-set sweep (`sync_untracked_windows`), so this grace is only
-    /// a fallback for a close the sweep somehow missed. Long enough to
-    /// ride out one layout cycle; never the primary death detector.
-    const NORMAL_GONE_GRACE: Duration = Duration::from_millis(250);
-    /// The write-path gone grace while a wake resync is pending. A
-    /// blacked-out AX reports live windows gone (`kAXWindows` comes back
-    /// empty for live apps right after `NSWorkspaceDidWake`), so untracking
-    /// on a 250ms timer there destroys the desktop. Patient again, exactly
-    /// as long as the resync: armed and disarmed by `state::blackout`.
-    /// Also the listing-diff's post-commit settle window — the resync
-    /// commits on any answered listing while element reads can still be
-    /// blacked out, so unreadable elements are death only after this long.
-    pub(super) const WAKE_GONE_GRACE: Duration = Duration::from_secs(10);
-    /// Consecutive Pinned reports before writes back off. Three strikes is
-    /// ~3–6s of futility evidence: fast enough to matter, slow enough to
-    /// ride out transient contention without throttling a window that is
-    /// still making progress.
+impl LayoutWriter {
+    /// Consecutive `Pinned` reports before writes back off.
     const PIN_STRIKES: u32 = 3;
     /// How long a pinned window's writes are skipped before the next retry.
-    /// Bounds the heal delay for a late-becoming-resizable window while
-    /// cutting a chronic storm to a fraction of its write volume.
     const PIN_BACKOFF: Duration = Duration::from_secs(15);
-    /// Total Pinned strikes at the same target after which the writer stops
-    /// retrying entirely (until the target changes or a write heals). The
-    /// 15s backoff alone still re-runs the futile write every 15s — on an
-    /// unfixable geometry mismatch (e.g. a secondary display whose menu bar
-    /// the target ignores) that is a jump+snap-back flicker for the life of
-    /// the session. i3 principle, applied to geometry: never fight a losing
-    /// write forever — at the cap the window goes quiet and heals only when
-    /// its target changes (fresh situation) or a write lands.
+    /// Total `Pinned` strikes at the same target after which the writer stops
+    /// retrying until the target changes or a write lands.
     const PIN_CAP: u32 = 5;
 
     pub(super) fn new() -> Self {
@@ -118,60 +62,204 @@ impl LayoutWriteCache {
             layout_fail_logged: HashMap::new(),
             gone_since: HashMap::new(),
             pin_state: HashMap::new(),
-            wake_pending: false,
         }
     }
 
-    /// Scope the write-path gone grace to the wake blackout: armed when a
-    /// wake resync is armed, disarmed when it commits or gives up at the
-    /// deadline. `state::blackout` owns the resync lifecycle; this only
-    /// carries the bit the grace policy reads.
-    pub(super) fn note_wake_pending(&mut self, pending: bool) {
-        self.wake_pending = pending;
+    /// Execute one layout pass across `os`: skip unchanged or backed-off
+    /// windows, claim already-placed entries with one read-before-write when
+    /// uncached, write remaining targets, and classify outcomes into
+    /// [`LayoutEffects`].
+    pub(super) fn apply(
+        &mut self,
+        targets: &HashMap<WindowId, Rect>,
+        top_edge_tiles: &HashSet<WindowId>,
+        os: &dyn OsAdapter,
+        gone_grace: Duration,
+        now: Instant,
+    ) -> LayoutEffects {
+        let mut effects = LayoutEffects::default();
+        for (&window_id, &target) in targets {
+            let actual = if !self.applied_rects.contains_key(&window_id)
+                && !self.pin_would_backoff(window_id, target, now)
+            {
+                os.window_rect(window_id)
+            } else {
+                None
+            };
+            if !self.should_write(window_id, target, actual, now) {
+                continue;
+            }
+            let outcome =
+                os.set_window_rect(window_id, target, top_edge_tiles.contains(&window_id));
+            self.record_outcome(window_id, target, outcome, gone_grace, now, &mut effects);
+        }
+        effects
     }
 
-    /// The effective write-path gone grace: 10s while a wake resync is
-    /// pending (blacked-out AX reports live windows gone), 0.25s otherwise.
-    fn effective_gone_grace(&self) -> Duration {
-        if self.wake_pending {
-            Self::WAKE_GONE_GRACE
-        } else {
-            Self::NORMAL_GONE_GRACE
+    /// Check visible workspace tiles for external displacement past
+    /// `DISPLACE_GRACE` and detect unsettled or backoff-expired windows that
+    /// need a layout pass. Returns `true` when the caller should re-run
+    /// layout on this workspace.
+    pub(super) fn sweep_misplaced(
+        &mut self,
+        targets: &HashMap<WindowId, Rect>,
+        os: &dyn OsAdapter,
+        now: Instant,
+        is_skipped: impl Fn(WindowId) -> bool,
+    ) -> bool {
+        let mut needs_apply = false;
+        for (&window_id, &target) in targets {
+            if is_skipped(window_id) {
+                continue;
+            }
+            if let Some(pin) = self.pin_state.get(&window_id) {
+                if pin.target != target || !self.pin_backoff_active(window_id, now) {
+                    needs_apply = true;
+                }
+                continue;
+            }
+            match self.applied_rects.get(&window_id).copied() {
+                Some((applied, written_at)) if applied == target => {
+                    if now.saturating_duration_since(written_at) < DISPLACE_GRACE {
+                        continue;
+                    }
+                    let Some(actual) = os.window_rect(window_id) else {
+                        continue;
+                    };
+                    if rects_displaced_of_tile(target, actual) {
+                        log::info!(
+                            "layout_writer: window {} displaced target ({:.0},{:.0} {}x{}) actual ({:.0},{:.0} {}x{}), invalidating",
+                            window_id,
+                            target.x,
+                            target.y,
+                            target.width,
+                            target.height,
+                            actual.x,
+                            actual.y,
+                            actual.width,
+                            actual.height
+                        );
+                        self.invalidate(window_id);
+                        needs_apply = true;
+                    }
+                }
+                _ => needs_apply = true,
+            }
+        }
+        needs_apply
+    }
+
+    /// Forget the skip entry so the next layout re-asserts the target.
+    /// Leaves `pin_state` intact so pinned windows still reach `PIN_STRIKES`.
+    pub(super) fn invalidate(&mut self, window_id: WindowId) {
+        self.applied_rects.remove(&window_id);
+    }
+
+    /// Drop every entry for a window (destroy / terminate / pop-out paths).
+    pub(super) fn forget(&mut self, window_id: WindowId) {
+        self.applied_rects.remove(&window_id);
+        self.layout_fail_logged.remove(&window_id);
+        self.gone_since.remove(&window_id);
+        self.pin_state.remove(&window_id);
+    }
+
+    /// Drop the whole cache after wake so stale AX refs re-verify and gone
+    /// grace + pin counts restart cleanly.
+    pub(super) fn clear_on_wake(&mut self) {
+        self.applied_rects.clear();
+        self.layout_fail_logged.clear();
+        self.gone_since.clear();
+        self.pin_state.clear();
+    }
+
+    /// Drop applied/pin/fail-log state after a topology change while keeping
+    /// any pending gone-grace timers intact.
+    pub(super) fn clear_topology(&mut self) {
+        self.applied_rects.clear();
+        self.layout_fail_logged.clear();
+        self.pin_state.clear();
+    }
+
+    /// Invalidate when a move event genuinely disagrees with our applied rect
+    /// outside `DISPLACE_GRACE` (or when unreadable, to re-probe via write).
+    pub(super) fn note_displaced(
+        &mut self,
+        window_id: WindowId,
+        actual: Option<Rect>,
+        now: Instant,
+    ) {
+        let (target, written_at) = match self.applied_rects.get(&window_id) {
+            Some(v) => *v,
+            None => return,
+        };
+        let displaced = match actual {
+            Some(r) => rects_displaced(r, target),
+            None => true,
+        };
+        if displaced && now.saturating_duration_since(written_at) > DISPLACE_GRACE {
+            log::debug!(
+                "layout_writer: window {} displaced (actual {:?}), invalidating",
+                window_id,
+                actual
+            );
+            self.invalidate(window_id);
         }
     }
 
-    /// The one funnel for "should this window be written": skip-if-unchanged,
-    /// read-before-write, and pin backoff. `actual` is the caller's single
-    /// cheap AX read (reads don't reflow; writes do). Returns false when the
-    /// write is provably redundant, already claimed, or backed off.
-    pub(super) fn should_write(
+    /// Record where hidden windows were placed so switch-back does not compare
+    /// equal to a stale tiled entry, and clear old tile pin backoff.
+    pub(super) fn seed_hidden(
+        &mut self,
+        rect: Rect,
+        window_ids: impl IntoIterator<Item = WindowId>,
+        now: Instant,
+    ) {
+        for wid in window_ids {
+            self.applied_rects.insert(wid, (rect, now));
+            self.pin_state.remove(&wid);
+        }
+    }
+
+    /// True when a transient failure was log-emitted and no success has cleared it.
+    #[cfg(test)]
+    pub(super) fn throttle_armed(&self, window_id: WindowId) -> bool {
+        self.layout_fail_logged.contains_key(&window_id)
+    }
+
+    fn pin_would_backoff(&self, window_id: WindowId, target: Rect, now: Instant) -> bool {
+        self.pin_state
+            .get(&window_id)
+            .is_some_and(|pin| pin.target == target && self.pin_backoff_active(window_id, now))
+    }
+
+    fn pin_backoff_active(&self, window_id: WindowId, now: Instant) -> bool {
+        self.pin_state.get(&window_id).is_some_and(|pin| {
+            if pin.strikes >= Self::PIN_CAP {
+                return true;
+            }
+            pin.strikes >= Self::PIN_STRIKES
+                && now.saturating_duration_since(pin.last_attempt) < Self::PIN_BACKOFF
+        })
+    }
+
+    fn should_write(
         &mut self,
         window_id: WindowId,
         target: Rect,
         actual: Option<Rect>,
+        now: Instant,
     ) -> bool {
-        // Skip windows already at their target — redundant AX writes are
-        // what makes Firefox crawl (reflow per write).
         if self.applied_rects.get(&window_id).map(|(r, _)| r) == Some(&target) {
             return false;
         }
-        // Read-before-write: with no `applied_rects` entry (post-wake
-        // clear, fresh tile) a single cheap AX read that already matches
-        // the target claims the entry and skips the write. `None`
-        // (unreadable/stale element) falls through to the write, which is
-        // what refreshes the element.
         if !self.applied_rects.contains_key(&window_id) {
             if let Some(actual) = actual {
                 if rects_close(actual, target, LAYOUT_EPSILON) {
-                    self.record_success(window_id, target);
+                    self.record_success(window_id, target, now);
                     return false;
                 }
             }
         }
-        // Pinned backoff: a window whose writes provably do nothing skips
-        // the write and retries on a timer. A changed target is a fresh
-        // situation — drop the pin and write.
-        let now = Instant::now();
         if let Some(pin) = self.pin_state.get(&window_id).copied() {
             if pin.target != target {
                 self.pin_state.remove(&window_id);
@@ -187,108 +275,26 @@ impl LayoutWriteCache {
         true
     }
 
-    /// True while writes to this window are backed off: `PIN_STRIKES`
-    /// consecutive futile attempts at the same target, the last one inside
-    /// `PIN_BACKOFF` — or, permanently, once strikes reach `PIN_CAP`: an
-    /// unfixable target never heals by retrying, it flickers every cycle.
-    /// One definition, two readers — `should_write` gates on it, and the
-    /// misplaced sweep consults it so a pinned window stops re-triggering a
-    /// whole-workspace re-layout on every tick.
-    pub(super) fn pin_backoff_active(&self, window_id: WindowId, now: Instant) -> bool {
-        self.pin_state.get(&window_id).is_some_and(|pin| {
-            if pin.strikes >= Self::PIN_CAP {
-                // Capped: no timer, no retry. Only a target change or a
-                // landed write clears this (see `should_write` and
-                // `record_success`).
-                return true;
-            }
-            pin.strikes >= Self::PIN_STRIKES
-                && now.duration_since(pin.last_attempt) < Self::PIN_BACKOFF
-        })
-    }
-
-    /// The windows whose `plan_writes` verdict can depend on their actual
-    /// rect: exactly the windows with no applied entry. `actual`'s only
-    /// consumer is the read-before-write claim — an existing entry either
-    /// matches the target and skips without consulting the read, or
-    /// mismatches it and writes regardless of it. The caller reads only
-    /// these; on a no-op relayout (every entry fresh and matching) that
-    /// is zero AX reads. Drift detection is deliberately *not* served by
-    /// this read — it never was: external drift is the misplaced sweep's
-    /// evidence (`sweep_displaced` / `note_displaced`).
-    pub(super) fn windows_needing_actual(
-        &self,
-        targets: &HashMap<WindowId, Rect>,
-    ) -> Vec<WindowId> {
-        targets
-            .keys()
-            .copied()
-            .filter(|w| !self.applied_rects.contains_key(w))
-            .collect()
-    }
-
-    /// The one planning funnel for a layout pass: given tiled targets and
-    /// the caller's actual reads, return the writes to execute. Runs every
-    /// target through `should_write`, so skip-if-unchanged, read-before-write
-    /// claiming, and pin backoff all apply in one place. Windows absent from
-    /// `actuals` read as unreadable and fall through to the write, which is
-    /// what refreshes a stale element. The caller scopes the reads with
-    /// `windows_needing_actual` — only no-entry windows consume them.
-    pub(super) fn plan_writes(
-        &mut self,
-        targets: &HashMap<WindowId, Rect>,
-        actuals: &HashMap<WindowId, Option<Rect>>,
-    ) -> Vec<(WindowId, Rect)> {
-        targets
-            .iter()
-            .filter(|(window_id, target)| {
-                let actual = actuals.get(window_id).copied().flatten();
-                self.should_write(**window_id, **target, actual)
-            })
-            .map(|(&window_id, &target)| (window_id, target))
-            .collect()
-    }
-
-    /// Record a landed write: claims the skip entry and clears every
-    /// failure episode so the next one logs and retries fresh.
-    pub(super) fn record_success(&mut self, window_id: WindowId, target: Rect) {
-        self.applied_rects
-            .insert(window_id, (target, Instant::now()));
+    fn record_success(&mut self, window_id: WindowId, target: Rect, now: Instant) {
+        self.applied_rects.insert(window_id, (target, now));
         self.layout_fail_logged.remove(&window_id);
         self.gone_since.remove(&window_id);
         self.pin_state.remove(&window_id);
     }
 
-    /// Record a failed write and report what the caller must do. `Ok` is
-    /// accepted defensively (callers route it to `record_success`); every
-    /// other outcome updates exactly one episode: pin strikes, gone grace,
-    /// or the throttled transient log. Failed writes never claim the skip
-    /// entry, so the next layout retries.
-    pub(super) fn record_failure(
+    fn record_outcome(
         &mut self,
         window_id: WindowId,
         target: Rect,
         outcome: WriteOutcome,
-    ) -> AfterWrite {
+        gone_grace: Duration,
+        now: Instant,
+        effects: &mut LayoutEffects,
+    ) {
         match outcome {
-            WriteOutcome::Ok => {
-                self.record_success(window_id, target);
-                AfterWrite::Keep
-            }
-            // Pinned window: consecutive readbacks stopped moving, so
-            // further writes are futile (busy app event loop). Count
-            // strikes toward backoff instead of throttled-logging
-            // every failure — the storm is the problem, not the log.
-            // Debug per strike, warn once when backoff engages.
+            WriteOutcome::Ok => self.record_success(window_id, target, now),
             WriteOutcome::Pinned { actual, .. } => {
-                // A Pinned report carries a readback, so the element
-                // answered: it is alive, whatever else is wrong. Clear any
-                // gone grace, or a single stale miss from minutes ago
-                // combines with one fresh miss to untrack a live window
-                // instantly — `gone_since` records the *first* miss, and
-                // only a landed write used to clear it.
                 self.gone_since.remove(&window_id);
-                let now = Instant::now();
                 let strikes = match self.pin_state.get(&window_id) {
                     Some(pin) if pin.target == target => pin.strikes + 1,
                     _ => 1,
@@ -327,317 +333,54 @@ impl LayoutWriteCache {
                         actual
                     );
                 }
-                AfterWrite::ProbeFullscreen
+                effects.probe_fullscreen.push(window_id);
             }
-            // Gone: the writer already refreshed + re-discovered and still
-            // missed, so no second poll here — just the grace timer.
-            // Post-wake / transient AX blackouts empty the writer's listing
-            // for live windows, so only windows still gone past the wake-
-            // scoped grace report Untrack.
-            WriteOutcome::Gone => {
-                let now = Instant::now();
-                let grace = self.effective_gone_grace();
-                match self.gone_since.get(&window_id) {
-                    Some(first) if now.duration_since(*first) >= grace => {
-                        log::warn!(
-                            "layout_writer: window {} still gone after {:?}, untracking",
-                            window_id,
-                            grace,
-                        );
-                        AfterWrite::Untrack
-                    }
-                    Some(_) => {
-                        log::debug!(
-                            "layout_writer: window {} missing, within gone grace — keeping",
-                            window_id,
-                        );
-                        AfterWrite::Keep
-                    }
-                    None => {
-                        log::debug!(
-                            "layout_writer: window {} missing, starting gone grace — keeping",
-                            window_id,
-                        );
-                        self.gone_since.insert(window_id, now);
-                        AfterWrite::Keep
-                    }
+            WriteOutcome::Gone => match self.gone_since.get(&window_id) {
+                Some(first) if now.saturating_duration_since(*first) >= gone_grace => {
+                    log::warn!(
+                        "layout_writer: window {} still gone after {:?}, untracking",
+                        window_id,
+                        gone_grace,
+                    );
+                    effects.untrack.push(window_id);
                 }
-            }
-            // Drift + transient contention: the write never landed.
-            // Throttled log, retry on the next layout. Both are refusal
-            // modes of a still-alive element — in the wild a fullscreen
-            // failure reports `kAXErrorFailure` per attempt — so both arm
-            // the fullscreen decision for the caller.
+                Some(_) => {
+                    log::debug!(
+                        "layout_writer: window {} missing, within gone grace — keeping",
+                        window_id,
+                    );
+                }
+                None => {
+                    log::debug!(
+                        "layout_writer: window {} missing, starting gone grace — keeping",
+                        window_id,
+                    );
+                    self.gone_since.insert(window_id, now);
+                }
+            },
             WriteOutcome::Drift { target, actual } => {
-                // Same reasoning as Pinned: a drift report means the
-                // element answered a readback, so it is not gone.
                 self.gone_since.remove(&window_id);
-                self.log_transient(window_id, || {
+                self.log_transient(window_id, now, || {
                     format!(
                         "drift did not converge target {:?} actual {:?}",
                         target, actual
                     )
                 });
-                AfterWrite::ProbeFullscreen
+                effects.probe_fullscreen.push(window_id);
             }
             WriteOutcome::Transient(msg) => {
-                self.log_transient(window_id, || msg);
-                AfterWrite::ProbeFullscreen
+                self.log_transient(window_id, now, || msg);
+                effects.probe_fullscreen.push(window_id);
             }
         }
     }
 
-    /// Forget the skip entry so the next layout re-asserts the target
-    /// (drag snap-back, app moves, the misplaced sweep).
-    ///
-    /// Deliberately leaves `pin_state` alone. Every caller is observing
-    /// "this window is not where we put it" — which is the *expected*
-    /// state of a pinned window, not new information. Clearing the strike
-    /// count here reset it to 1 on every 2s sweep, so it could never reach
-    /// `PIN_STRIKES` and the backoff never engaged for the one case it
-    /// exists for: a busy app (Firefox after wake) refusing every write,
-    /// stormed with a full 3-attempt rewrite every 2 seconds forever.
-    /// The pin is dropped where it genuinely goes stale instead — a
-    /// changed target (`should_write`), a landed write (`record_success`),
-    /// destroy/terminate (`forget`), and wake (`clear_on_wake`).
-    pub(super) fn invalidate(&mut self, window_id: WindowId) {
-        self.applied_rects.remove(&window_id);
-    }
-
-    /// Drop every entry for a window (destroy / terminate paths).
-    pub(super) fn forget(&mut self, window_id: WindowId) {
-        self.applied_rects.remove(&window_id);
-        self.layout_fail_logged.remove(&window_id);
-        self.gone_since.remove(&window_id);
-        self.pin_state.remove(&window_id);
-    }
-
-    /// Drop the whole cache: stale AX refs + moved displays mean every
-    /// "already applied" entry is a lie after sleep. The gone-grace and pin
-    /// evidence restart so post-wake writes retry clean. Blackout protection
-    /// itself is no longer carried here: the pending resync gates layout
-    /// work until AX answers, and the wake-scoped grace bit
-    /// (`note_wake_pending`) holds the patient grace until commit.
-    pub(super) fn clear_on_wake(&mut self) {
-        self.applied_rects.clear();
-        self.layout_fail_logged.clear();
-        self.gone_since.clear();
-        self.pin_state.clear();
-    }
-
-    /// Drop every entry for a topology change: displays came and went, so
-    /// every "already applied" rect may name coordinates no live display
-    /// contains — the exact lie `clear_on_wake`'s reasoning covers for
-    /// sleep ("moved displays mean every applied entry is a lie"), but wired
-    /// to hotplug instead of wake. A topology change is not death evidence,
-    /// so pending gone-grace timers survive: only the applied/pin/fail-log
-    /// evidence is dropped.
-    pub(super) fn clear_topology(&mut self) {
-        self.applied_rects.clear();
-        self.layout_fail_logged.clear();
-        self.pin_state.clear();
-    }
-
-    /// If the window's actual rect genuinely disagrees with where we put it,
-    /// invalidate so the next layout re-asserts (snap-back, app moves).
-    /// Reads within the post-write grace window are our animation settling;
-    /// reads within epsilon are jitter, not a drag. Full-rect, like the
-    /// misplaced sweep: size drift counts too.
-    ///
-    /// `None` (unreadable) with a placed entry also invalidates: the window
-    /// may be gone, and only a write attempt (→ `Gone` → grace) can tell —
-    /// otherwise the skip entry strands it forever with no write ever
-    /// observing the disappearance. `None` with no entry is a no-op.
-    pub(super) fn note_displaced(&mut self, window_id: WindowId, actual: Option<Rect>) {
-        let (target, written_at) = match self.applied_rects.get(&window_id) {
-            Some(v) => *v,
-            None => return,
-        };
-        let displaced = match actual {
-            Some(r) => rects_displaced(r, target),
-            None => true,
-        };
-        if displaced && Instant::now().duration_since(written_at) > DISPLACE_GRACE {
-            log::debug!(
-                "layout_writer: window {} displaced (actual {:?}), invalidating",
-                window_id,
-                actual
-            );
-            self.invalidate(window_id);
-        }
-    }
-
-    /// Full-rect displacement check for the misplaced sweep: true when the
-    /// OS rect genuinely disagrees with the tiled target. Recent writes are
-    /// animation settling, not external drift. The caller invalidates and
-    /// re-applies on true. The check goes through the *tile*-shaped
-    /// tolerance (`rects_displaced_of_tile` — min-width wedge honored),
-    /// matching the writer's own verdict: the sweep and the writer must
-    /// never fight, and the observed Firefox wedge warred here twice.
-    pub(super) fn is_displaced(
-        &self,
-        window_id: WindowId,
-        target: Rect,
-        actual: Rect,
-        now: Instant,
-    ) -> bool {
-        if !rects_displaced_of_tile(target, actual) {
-            return false;
-        }
-        if let Some((_, written_at)) = self.applied_rects.get(&window_id) {
-            if now.duration_since(*written_at) < DISPLACE_GRACE {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// The misplaced sweep's read-set planner, the ask that keeps the
-    /// sweep from paying for reads whose verdict it cannot use. For one
-    /// workspace's targets, return `(windows to read, workspace needs a
-    /// re-apply regardless of any read)`:
-    ///
-    /// - **At target** (`applied == target`): the read is the drift
-    ///   detector — the only read that can change the plan. Within the
-    ///   write grace the verdict is provably "not displaced" (recent
-    ///   writes are settling animation), so even that read is skipped.
-    /// - **Off target or no entry** ("unsettled"): already scheduled for
-    ///   a write — `should_write` falls through without consulting an
-    ///   actual, and `apply_layout` reads no-entry windows itself — so
-    ///   the sweep read would be bought and discarded; the re-apply is
-    ///   the plan.
-    ///
-    /// Caller-owned skips (drag, hidden, popups) are excluded from both
-    /// answers: skipped windows own their geometry. A pinned window is
-    /// the pin's subject, not the sweep's: while the backoff is active
-    /// neither a read nor a re-apply (its re-apply would write nothing);
-    /// once the backoff expires the re-apply **is** the retry — that is
-    /// the timer the backoff cadence reaches through.
-    pub(super) fn sweep_plan(
-        &self,
-        targets: &HashMap<WindowId, Rect>,
-        now: Instant,
-        is_skipped: impl Fn(WindowId) -> bool,
-    ) -> (Vec<WindowId>, bool) {
-        let mut needs_read = Vec::new();
-        let mut unsettled = false;
-        for (&window_id, &target) in targets {
-            if is_skipped(window_id) {
-                continue;
-            }
-            if let Some(pin) = self.pin_state.get(&window_id) {
-                if pin.target == target {
-                    if !self.pin_backoff_active(window_id, now) {
-                        unsettled = true;
-                    }
-                } else {
-                    // Changed target: a fresh situation — `should_write`
-                    // drops the pin and writes; no read to buy.
-                    unsettled = true;
-                }
-                continue;
-            }
-            match self.applied_rects.get(&window_id) {
-                Some((applied, written_at)) if *applied == target => {
-                    if now.duration_since(*written_at) >= DISPLACE_GRACE {
-                        needs_read.push(window_id);
-                    }
-                }
-                _ => unsettled = true,
-            }
-        }
-        (needs_read, unsettled)
-    }
-
-    /// The one sweep funnel for the misplaced tick: given tiled targets and
-    /// one cheap AX read per window, invalidate genuinely displaced windows
-    /// so the next layout re-asserts. `is_skipped` covers caller-owned skips
-    /// (the active drag window, hidden windows) — pin backoff and
-    /// grace/epsilon live here, next to `note_displaced`'s guards, instead of
-    /// mirrored at a second call site. Unreadable windows are left alone:
-    /// only a write attempt (→ `Gone` → grace) can judge them. Returns the
-    /// invalidated windows so the caller can re-apply.
-    pub(super) fn sweep_displaced(
-        &mut self,
-        targets: &HashMap<WindowId, Rect>,
-        actuals: &HashMap<WindowId, Option<Rect>>,
-        now: Instant,
-        is_skipped: impl Fn(WindowId) -> bool,
-    ) -> Vec<WindowId> {
-        let mut invalidated = Vec::new();
-        for (&window_id, &target) in targets {
-            if is_skipped(window_id) {
-                continue;
-            }
-            // Pinned and backed off: the app is provably refusing this
-            // target, so it *will* read as displaced. Re-asserting here
-            // would invalidate, re-layout the whole workspace and storm
-            // the app on every tick — the backoff timer owns the retry
-            // cadence instead. Skipped before the read: reads are cheap
-            // but not free, and this one can only confirm what the pin
-            // already recorded.
-            if self.pin_backoff_active(window_id, now) {
-                continue;
-            }
-            let actual = match actuals.get(&window_id).copied().flatten() {
-                Some(r) => r,
-                None => continue,
-            };
-            if !self.is_displaced(window_id, target, actual, now) {
-                continue;
-            }
-            log::info!(
-                "layout_writer: window {} displaced target ({:.0},{:.0} {}x{}) actual ({:.0},{:.0} {}x{}), invalidating",
-                window_id,
-                target.x,
-                target.y,
-                target.width,
-                target.height,
-                actual.x,
-                actual.y,
-                actual.width,
-                actual.height
-            );
-            self.invalidate(window_id);
-            invalidated.push(window_id);
-        }
-        invalidated
-    }
-
-    /// Record where hidden windows were put: a hidden rect never equals a
-    /// future tile target, so this can't cause a wrongful skip — worst case
-    /// one extra write. Without it, a window hidden after being tiled would
-    /// compare equal to its stale tiled entry and never come back on
-    /// switch-back.
-    pub(super) fn seed_hidden(
-        &mut self,
-        rect: Rect,
-        window_ids: impl IntoIterator<Item = WindowId>,
-    ) {
-        let written_at = Instant::now();
-        for wid in window_ids {
-            self.applied_rects.insert(wid, (rect, written_at));
-            // Hiding is a new placement episode. A failed tile write may
-            // have armed backoff for that old target; carrying it across
-            // the hide would suppress the first write when the workspace
-            // is shown again at the same tile target.
-            self.pin_state.remove(&wid);
-        }
-    }
-
-    /// Throttled log for expected-transient failures: warn on the first
-    /// failure per window per throttle window, debug on repeats. Repeats
-    /// mean the next layout is still retrying the same contested write
-    /// (e.g. an in-progress live resize), not new information. `msg` is
-    /// built lazily — the Drift path's `format!` must not run on every
-    /// retry of a contested write when the log level filters it.
-    fn log_transient(&mut self, window_id: WindowId, msg: impl FnOnce() -> String) {
+    fn log_transient(&mut self, window_id: WindowId, now: Instant, msg: impl FnOnce() -> String) {
         const FAIL_LOG_THROTTLE: Duration = Duration::from_secs(5);
-        let now = Instant::now();
         let repeat = self
             .layout_fail_logged
             .get(&window_id)
-            .is_some_and(|last| now.duration_since(*last) < FAIL_LOG_THROTTLE);
+            .is_some_and(|last| now.saturating_duration_since(*last) < FAIL_LOG_THROTTLE);
         if repeat {
             if log::log_enabled!(log::Level::Debug) {
                 log::debug!(
@@ -655,55 +398,6 @@ impl LayoutWriteCache {
             self.layout_fail_logged.insert(window_id, now);
         }
     }
-
-    /// Drop the skip entry so the next layout takes the read-before-write
-    /// path (mirrors the post-wake cleared cache).
-    #[cfg(test)]
-    pub(super) fn drop_applied_for_test(&mut self, window_id: WindowId) {
-        self.applied_rects.remove(&window_id);
-    }
-
-    /// Age the skip entry past `DISPLACE_GRACE` so the next displacement
-    /// check reads it as external, not animation settling.
-    #[cfg(test)]
-    pub(super) fn age_applied_for_test(&mut self, window_id: WindowId, age: Duration) {
-        if let Some((rect, _)) = self.applied_rects.get(&window_id).copied() {
-            self.applied_rects
-                .insert(window_id, (rect, Instant::now() - age));
-        }
-    }
-
-    /// Age the gone-grace entry past `GONE_GRACE` so the next miss untracks
-    /// (mirrors a window staying closed).
-    #[cfg(test)]
-    pub(super) fn age_gone_for_test(&mut self, window_id: WindowId, age: Duration) {
-        if self.gone_since.contains_key(&window_id) {
-            self.gone_since.insert(window_id, Instant::now() - age);
-        }
-    }
-
-    /// Age the pin entry past `PIN_BACKOFF` so the next layout retries a
-    /// backed-off window (mirrors the backoff timer expiring).
-    #[cfg(test)]
-    pub(super) fn age_pin_for_test(&mut self, window_id: WindowId, age: Duration) {
-        if let Some(pin) = self.pin_state.get(&window_id).copied() {
-            self.pin_state.insert(
-                window_id,
-                PinState {
-                    last_attempt: Instant::now() - age,
-                    ..pin
-                },
-            );
-        }
-    }
-
-    /// True when a transient failure was log-emitted for the window and no
-    /// success has cleared it. Lets integration tests observe the throttle
-    /// through the interface instead of the map.
-    #[cfg(test)]
-    pub(super) fn throttle_armed(&self, window_id: WindowId) -> bool {
-        self.layout_fail_logged.contains_key(&window_id)
-    }
 }
 
 /// Consecutive Pinned reports for one window and target, most recently at
@@ -718,457 +412,353 @@ struct PinState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter_test::{Fault, TestAdapter, TestHandle};
+
+    const NORMAL_GRACE: Duration = Duration::from_millis(250);
+    const WAKE_GRACE: Duration = Duration::from_secs(10);
 
     fn target() -> Rect {
         Rect::new(0.0, 0.0, 960.0, 1040.0)
     }
 
-    fn cache_with_placed_window() -> (LayoutWriteCache, Rect) {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        cache.record_success(7, t);
-        (cache, t)
+    fn far() -> Rect {
+        Rect::new(500.0, 500.0, 960.0, 1040.0)
+    }
+
+    fn setup_adapter(wids: &[WindowId]) -> (TestHandle, Box<dyn OsAdapter>) {
+        let adapter = TestAdapter::new();
+        {
+            let mut wins = adapter.windows.borrow_mut();
+            let mut wpids = adapter.window_pids.borrow_mut();
+            for &wid in wids {
+                wins.entry(42).or_default().push(wid);
+                wpids.insert(wid, 42);
+            }
+        }
+        let handle = TestHandle::new(adapter);
+        let os: Box<dyn OsAdapter> = Box::new(handle.shared());
+        (handle, os)
+    }
+
+    fn apply_one(
+        writer: &mut LayoutWriter,
+        wid: WindowId,
+        rect: Rect,
+        os: &dyn OsAdapter,
+        grace: Duration,
+        now: Instant,
+    ) -> LayoutEffects {
+        let targets = HashMap::from([(wid, rect)]);
+        writer.apply(&targets, &HashSet::new(), os, grace, now)
     }
 
     #[test]
     fn skip_when_already_at_target() {
-        let (mut cache, t) = cache_with_placed_window();
-        assert!(!cache.should_write(7, t, None));
-        assert!(!cache.should_write(7, t, Some(Rect::new(500.0, 500.0, 10.0, 10.0))));
+        let (handle, os) = setup_adapter(&[7]);
+        let mut writer = LayoutWriter::new();
+        let t = target();
+        let now = Instant::now();
+
+        assert_eq!(
+            apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now),
+            LayoutEffects::default()
+        );
+        assert_eq!(handle.writes(), 1);
+        assert_eq!(handle.rect(7), Some(t));
+
+        // Even if OS drifts externally, skip-if-unchanged avoids redundant writes
+        // until invalidated.
+        handle.inject_rect(7, far());
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), 1);
     }
 
     #[test]
-    fn read_before_write_claims_placed_window() {
-        let mut cache = LayoutWriteCache::new();
+    fn read_before_write_claims_placed_window_and_falls_through_otherwise() {
+        let (handle, os) = setup_adapter(&[7, 8, 9]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        // No entry, OS already at target: skip AND claim, so the next
-        // layout skips without even needing the read.
-        assert!(!cache.should_write(7, t, Some(t)));
-        assert!(!cache.should_write(7, t, None));
+        let now = Instant::now();
+
+        // 7 already sits at target: read-before-write claims it without writing.
+        handle.inject_rect(7, t);
+        // 8 sits elsewhere: written. 9 is unreadable: written.
+        handle.inject_rect(8, far());
+        let targets = HashMap::from([(7, t), (8, t), (9, t)]);
+        writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), 2);
+
+        // Next pass skips all three with zero writes.
+        writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), 2);
     }
 
     #[test]
-    fn read_before_write_miss_and_unreadable_fall_through() {
-        let mut cache = LayoutWriteCache::new();
+    fn pin_strikes_back_off_then_heal_and_cap_stops_retrying() {
+        let (handle, os) = setup_adapter(&[7]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        assert!(cache.should_write(7, t, Some(Rect::new(500.0, 500.0, 10.0, 10.0))));
-        assert!(cache.should_write(7, t, None));
-    }
-
-    #[test]
-    fn pin_cap_stops_retrying_until_target_changes() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        let actual = Rect::new(500.0, 500.0, 10.0, 10.0);
-        // Strike cycles 1..=PIN_CAP: write → pinned → age well past the
-        // backoff so every retry is purely cap-driven, not timer-driven.
-        for strike in 1..=5 {
-            assert!(cache.should_write(7, t, None), "cycle {strike}");
-            assert_eq!(
-                cache.record_failure(7, t, WriteOutcome::Pinned { target: t, actual }),
-                AfterWrite::ProbeFullscreen
-            );
-            cache.age_pin_for_test(7, Duration::from_secs(30));
-        }
-        // Cap engaged: even fully aged out of the 15s backoff, the futile
-        // write is not retried — the flicker stops until the situation
-        // changes.
-        assert!(!cache.should_write(7, t, None));
-        assert!(cache.pin_backoff_active(7, Instant::now()));
-        // A changed target is a fresh situation — immediate write, pin dropped.
         let other = Rect::new(960.0, 0.0, 960.0, 1040.0);
-        assert!(cache.should_write(7, other, None));
-        assert!(!cache.pin_state.contains_key(&7));
-    }
+        let mut now = Instant::now();
+        handle.set_fault(7, Fault::Pinned);
+        handle.inject_rect(7, far());
 
-    #[test]
-    fn pin_strikes_back_off_then_heal() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        let pinned = |c: &LayoutWriteCache| c.pin_state.get(&7).map(|p| p.strikes).unwrap_or(0);
+        // Strikes 1..=3: each apply writes and probes fullscreen.
         for strike in 1..=3 {
-            assert!(cache.should_write(7, t, None));
-            assert_eq!(
-                cache.record_failure(
-                    7,
-                    t,
-                    WriteOutcome::Pinned {
-                        target: t,
-                        actual: Rect::new(500.0, 500.0, 10.0, 10.0),
-                    }
-                ),
-                AfterWrite::ProbeFullscreen
-            );
-            assert_eq!(pinned(&cache), strike);
+            let before = handle.writes();
+            let effects = apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+            assert_eq!(handle.writes(), before + 1, "strike {strike}");
+            assert_eq!(effects.probe_fullscreen, vec![7]);
         }
-        // Backoff engaged: no write.
-        assert!(!cache.should_write(7, t, None));
-        // Timer expires: retry.
-        cache.age_pin_for_test(7, Duration::from_secs(30));
-        assert!(cache.should_write(7, t, None));
-        // Changed target: fresh situation, immediate write.
-        let other = Rect::new(960.0, 0.0, 960.0, 1040.0);
-        assert!(cache.should_write(7, other, None));
-        // Healed: success clears the pin, skip resumes.
-        cache.record_success(7, t);
-        assert_eq!(pinned(&cache), 0);
-        assert!(!cache.should_write(7, t, None));
+
+        // Backoff active for 15s.
+        let backed = handle.writes();
+        apply_one(
+            &mut writer,
+            7,
+            t,
+            &*os,
+            NORMAL_GRACE,
+            now + Duration::from_secs(14),
+        );
+        assert_eq!(handle.writes(), backed);
+
+        // Strike 4 and 5 after backoff expires.
+        now += Duration::from_secs(16);
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 1);
+
+        now += Duration::from_secs(16);
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 2);
+
+        // At PIN_CAP (5 strikes), even waiting well past PIN_BACKOFF stays quiet.
+        now += Duration::from_secs(120);
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 2);
+
+        // Changed target is a fresh situation: writes immediately and heals when clear.
+        handle.clear_fault(7);
+        apply_one(&mut writer, 7, other, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 3);
+        assert_eq!(handle.rect(7), Some(other));
+
+        // Now skip-if-unchanged resumes.
+        apply_one(&mut writer, 7, other, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 3);
     }
 
     #[test]
-    fn invalidate_keeps_pin_evidence() {
-        // The misplaced sweep invalidates a pinned window on every tick —
-        // it reads as displaced *because* it is pinned. Clearing the strike
-        // count there reset the counter to 1 forever, so it could never
-        // reach PIN_STRIKES and the backoff never engaged.
-        let mut cache = LayoutWriteCache::new();
+    fn invalidate_keeps_pin_evidence_while_seed_hidden_clears_it() {
+        let (handle, os) = setup_adapter(&[7]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        let actual = Rect::new(500.0, 500.0, 10.0, 10.0);
-        for strike in 1..=3 {
-            assert!(cache.should_write(7, t, None));
-            cache.record_failure(7, t, WriteOutcome::Pinned { target: t, actual });
-            // What the sweep does on every tick.
-            cache.invalidate(7);
-            assert_eq!(cache.pin_state.get(&7).map(|p| p.strikes), Some(strike));
+        let mut now = Instant::now();
+        handle.set_fault(7, Fault::Pinned);
+        handle.inject_rect(7, far());
+
+        for _ in 1..=3 {
+            apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+            writer.invalidate(7);
         }
-        assert!(cache.pin_backoff_active(7, Instant::now()));
-        assert!(
-            !cache.should_write(7, t, None),
-            "backoff must hold across invalidate"
-        );
-        // Still time-bounded, and a landed write still heals it.
-        cache.age_pin_for_test(7, Duration::from_secs(30));
-        assert!(!cache.pin_backoff_active(7, Instant::now()));
-        assert!(cache.should_write(7, t, None));
-        cache.record_success(7, t);
-        assert!(!cache.pin_state.contains_key(&7));
+        let backed = handle.writes();
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed, "backoff holds across invalidate");
+
+        // Hiding resets the placement episode and clears pin backoff.
+        now += Duration::from_secs(1);
+        writer.seed_hidden(Rect::new(0.0, 1079.0, 1.0, 1.0), [7], now);
+        handle.clear_fault(7);
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), backed + 1);
+        assert_eq!(handle.rect(7), Some(t));
     }
 
     #[test]
-    fn gone_grace_keeps_then_untracks() {
-        let mut cache = LayoutWriteCache::new();
+    fn gone_grace_respects_caller_duration_and_live_readbacks_reset_it() {
+        let (handle, os) = setup_adapter(&[7, 8]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep
-        );
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep
-        );
-        cache.age_gone_for_test(7, Duration::from_secs(30));
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Untrack
-        );
-    }
+        let mut now = Instant::now();
+        handle.set_fault(7, Fault::Gone);
+        handle.set_fault(8, Fault::Gone);
 
-    #[test]
-    fn gone_grace_is_short_off_wake_and_patient_during_wake() {
-        // Off wake: 250ms — the listed-set sweep owns fast untracking of
-        // genuinely closed windows, so the write-path grace is only a
-        // fallback and must not add the old 10s to every missed close.
-        // While a wake resync is pending: patient again — a blacked-out
-        // AX reports live windows gone.
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        cache.record_failure(7, t, WriteOutcome::Gone);
-        cache.age_gone_for_test(7, Duration::from_millis(300));
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Untrack
+        // Off wake: 250ms untrack fallback.
+        let first = apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert!(first.untrack.is_empty());
+        let within = apply_one(
+            &mut writer,
+            7,
+            t,
+            &*os,
+            NORMAL_GRACE,
+            now + Duration::from_millis(200),
         );
+        assert!(within.untrack.is_empty());
 
-        cache.note_wake_pending(true);
-        cache.record_failure(8, t, WriteOutcome::Gone);
-        cache.age_gone_for_test(8, Duration::from_secs(1));
-        assert_eq!(
-            cache.record_failure(8, t, WriteOutcome::Gone),
-            AfterWrite::Keep,
-            "a 1s miss must not untrack during the wake blackout"
+        // Live readback (Pinned or Drift) resets a stale gone timer.
+        handle.set_fault(7, Fault::Pinned);
+        handle.inject_rect(7, far());
+        apply_one(
+            &mut writer,
+            7,
+            t,
+            &*os,
+            NORMAL_GRACE,
+            now + Duration::from_secs(300),
         );
-        cache.age_gone_for_test(8, Duration::from_secs(30));
-        assert_eq!(
-            cache.record_failure(8, t, WriteOutcome::Gone),
-            AfterWrite::Untrack
+        handle.set_fault(7, Fault::Gone);
+        handle.inject_rect(7, Rect::new(0.0, 0.0, 0.0, 0.0)); // unreadable? wait: Fault::Gone overrides, inject_rect only affects window_rect; remove via os.close_window:
+        os.close_window(7);
+        let reset = apply_one(
+            &mut writer,
+            7,
+            t,
+            &*os,
+            NORMAL_GRACE,
+            now + Duration::from_secs(301),
         );
-    }
+        assert!(reset.untrack.is_empty(), "live readback cleared old miss");
 
-    #[test]
-    fn live_readback_clears_a_stale_gone_grace() {
-        // `gone_since` records the *first* miss and used to survive until
-        // a write landed. A window that missed once, then went minutes
-        // without a successful write (it was at target, so writes were
-        // skipped), got untracked by the very next single miss — the
-        // grace had long since "expired". Any outcome carrying a readback
-        // proves the element is alive and must reset it.
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        let actual = Rect::new(500.0, 500.0, 10.0, 10.0);
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep
+        let expired = apply_one(
+            &mut writer,
+            7,
+            t,
+            &*os,
+            NORMAL_GRACE,
+            now + Duration::from_secs(302),
         );
-        // Minutes pass with the window alive but not written.
-        cache.age_gone_for_test(7, Duration::from_secs(300));
-        // A readback-carrying outcome proves it is alive.
-        cache.record_failure(7, t, WriteOutcome::Pinned { target: t, actual });
-        // The next miss starts a fresh grace instead of untracking.
+        assert_eq!(expired.untrack, vec![7]);
+
+        // Wake grace (10s): a 1s miss does not untrack, past 10s untracks.
+        apply_one(&mut writer, 8, t, &*os, WAKE_GRACE, now);
+        now += Duration::from_secs(1);
+        assert!(apply_one(&mut writer, 8, t, &*os, WAKE_GRACE, now)
+            .untrack
+            .is_empty());
+        now += Duration::from_secs(10);
         assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep,
-            "a live readback must reset the gone grace"
-        );
-        // Drift resets it too.
-        cache.age_gone_for_test(7, Duration::from_secs(300));
-        cache.record_failure(7, t, WriteOutcome::Drift { target: t, actual });
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep
-        );
-        // A window that really is gone still untracks.
-        cache.age_gone_for_test(7, Duration::from_secs(300));
-        assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Untrack
+            apply_one(&mut writer, 8, t, &*os, WAKE_GRACE, now).untrack,
+            vec![8]
         );
     }
 
     #[test]
     fn drift_and_transient_never_claim_and_arm_throttle() {
-        let mut cache = LayoutWriteCache::new();
+        let (handle, os) = setup_adapter(&[7]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        assert_eq!(
-            cache.record_failure(
-                7,
-                t,
-                WriteOutcome::Drift {
-                    target: t,
-                    actual: Rect::new(500.0, 500.0, 10.0, 10.0),
-                }
-            ),
-            AfterWrite::ProbeFullscreen
-        );
-        assert!(cache.should_write(7, t, None));
-        assert!(cache.throttle_armed(7));
-        assert_eq!(
-            cache.record_failure(
-                7,
-                t,
-                WriteOutcome::Transient("kAXErrorFailure (live resize)".into())
-            ),
-            AfterWrite::ProbeFullscreen
-        );
-        assert!(cache.throttle_armed(7));
-        // Success clears the episode.
-        cache.record_success(7, t);
-        assert!(!cache.throttle_armed(7));
-        assert!(!cache.should_write(7, t, None));
-    }
-
-    #[test]
-    fn displaced_outside_grace_invalidates() {
-        let (mut cache, t) = cache_with_placed_window();
-        let far = Rect::new(500.0, 500.0, 960.0, 1040.0);
-        // Fresh write: settling, not a drag — even a far read doesn't invalidate.
-        cache.note_displaced(7, Some(far));
-        assert!(!cache.should_write(7, t, None));
-        // Aged past grace: external move, rewrite.
-        cache.age_applied_for_test(7, Duration::from_secs(5));
-        cache.note_displaced(7, Some(far));
-        assert!(cache.should_write(7, t, None));
-        // Jitter inside epsilon never invalidates, however old.
-        cache.record_success(7, t);
-        cache.age_applied_for_test(7, Duration::from_secs(5));
-        cache.note_displaced(7, Some(Rect::new(1.0, 1.0, 960.0, 1040.0)));
-        assert!(!cache.should_write(7, t, None));
-        // Unreadable element with a placed entry re-probes: the window may
-        // be gone, and only a write attempt (→ Gone → grace) can tell.
-        cache.note_displaced(7, None);
-        assert!(cache.should_write(7, t, None));
-        // Unreadable with no entry is a no-op (nothing claimed to keep).
-        let mut fresh = LayoutWriteCache::new();
-        fresh.note_displaced(7, None);
-        assert!(fresh.should_write(7, t, None));
-    }
-
-    #[test]
-    fn is_displaced_needs_full_rect_mismatch_past_grace() {
-        let (mut cache, t) = cache_with_placed_window();
         let now = Instant::now();
-        assert!(!cache.is_displaced(7, t, t, now));
-        // Fresh write still settling: position drift doesn't count yet.
-        assert!(!cache.is_displaced(7, t, Rect::new(500.0, 0.0, 960.0, 1040.0), now));
-        // Past grace: position-only drift counts.
-        cache.age_applied_for_test(7, Duration::from_secs(5));
-        let now = Instant::now();
-        assert!(cache.is_displaced(7, t, Rect::new(500.0, 0.0, 960.0, 1040.0), now));
-        // ...but not while our own write is still settling.
-        cache.record_success(7, t);
-        assert!(!cache.is_displaced(7, t, Rect::new(500.0, 0.0, 960.0, 1040.0), Instant::now()));
-        // Size-only drift counts once settled.
-        cache.age_applied_for_test(7, Duration::from_secs(5));
-        assert!(cache.is_displaced(7, t, Rect::new(0.0, 0.0, 800.0, 1040.0), Instant::now()));
+        handle.inject_rect(7, far());
+        handle.set_fault(7, Fault::Drift);
+
+        let e1 = apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(e1.probe_fullscreen, vec![7]);
+        assert!(writer.throttle_armed(7));
+
+        handle.set_fault(7, Fault::Transient("kAXErrorFailure".into()));
+        let e2 = apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert_eq!(e2.probe_fullscreen, vec![7]);
+        assert!(writer.throttle_armed(7));
+
+        handle.clear_fault(7);
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        assert!(!writer.throttle_armed(7));
+        assert_eq!(handle.writes(), 3);
     }
 
     #[test]
-    fn seeded_hidden_rect_never_skips_a_tile() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        cache.seed_hidden(Rect::new(0.0, 1079.0, 1.0, 1.0), [7]);
-        // Hidden rect != tile target: the next layout must write.
-        assert!(cache.should_write(7, t, Some(Rect::new(0.0, 1079.0, 1.0, 1.0))));
-    }
-
-    #[test]
-    fn plan_writes_batches_the_should_write_funnel() {
-        let mut cache = LayoutWriteCache::new();
+    fn note_displaced_and_sweep_misplaced_enforce_grace_and_skips() {
+        let (handle, os) = setup_adapter(&[7, 8, 9, 10]);
+        let mut writer = LayoutWriter::new();
         let t = target();
         let other = Rect::new(960.0, 0.0, 960.0, 1040.0);
-        let far = Rect::new(500.0, 500.0, 10.0, 10.0);
-        // 7 already placed at target: skipped without a read.
-        cache.record_success(7, t);
-        let targets: HashMap<WindowId, Rect> = [(7, t), (8, other)].into_iter().collect();
-        // 8 reads far from target: planned. 7 skipped even with a far read.
-        let actuals: HashMap<WindowId, Option<Rect>> =
-            [(7, Some(far)), (8, Some(far))].into_iter().collect();
-        assert_eq!(cache.plan_writes(&targets, &actuals), vec![(8, other)]);
-        // Missing read falls through to the write (stale-element refresh).
-        let actuals: HashMap<WindowId, Option<Rect>> = [(8, None)].into_iter().collect();
-        assert_eq!(cache.plan_writes(&targets, &actuals), vec![(8, other)]);
-        // Read-before-write claims: OS already at target, no entry.
-        let actuals: HashMap<WindowId, Option<Rect>> = [(8, Some(other))].into_iter().collect();
-        assert!(cache.plan_writes(&targets, &actuals).is_empty());
+        let mut now = Instant::now();
+
+        let targets = HashMap::from([(7, t), (8, t), (9, t), (10, t)]);
+        writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
+        let writes_initial = handle.writes();
+
+        // Inside DISPLACE_GRACE: displacement neither invalidates nor reads.
+        handle.inject_rect(7, far());
+        writer.note_displaced(7, Some(far()), now);
+        assert!(!writer.sweep_misplaced(&targets, &*os, now, |wid| wid == 10));
+        writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), writes_initial);
+
+        // Past DISPLACE_GRACE: displaced 7 invalidates; 8 matches target; 9 unreadable; 10 skipped.
+        now += Duration::from_secs(5);
+        os.close_window(9);
+        handle.inject_rect(10, far());
+        assert!(writer.sweep_misplaced(&targets, &*os, now, |wid| wid == 10));
+        writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
+        assert_eq!(handle.writes(), writes_initial + 1);
+        assert_eq!(handle.rect(7), Some(t));
+        assert_eq!(handle.rect(10), Some(far()));
+
+        // Unsettled target (different rect for 8) triggers re-apply.
+        let changed = HashMap::from([(7, t), (8, other), (10, t)]);
+        assert!(writer.sweep_misplaced(&changed, &*os, now, |wid| wid == 10));
+
+        // note_displaced with None (unreadable) invalidates placed entries past grace.
+        now += Duration::from_secs(5);
+        writer.note_displaced(7, None, now);
+        assert!(writer.sweep_misplaced(&HashMap::from([(7, t)]), &*os, now, |_| false));
     }
 
     #[test]
-    fn sweep_displaced_invalidates_only_genuine_drift() {
-        let mut cache = LayoutWriteCache::new();
+    fn sweep_misplaced_respects_pin_backoff_until_expiry() {
+        let (handle, os) = setup_adapter(&[7]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        let far = Rect::new(500.0, 500.0, 960.0, 1040.0);
-        for wid in [7, 8, 9, 10] {
-            cache.record_success(wid, t);
-            cache.age_applied_for_test(wid, Duration::from_secs(5));
-        }
-        let targets: HashMap<WindowId, Rect> =
-            [(7, t), (8, t), (9, t), (10, t)].into_iter().collect();
-        let actuals: HashMap<WindowId, Option<Rect>> = [
-            (7, Some(far)),  // genuinely displaced
-            (8, Some(t)),    // at target
-            (9, None),       // unreadable: left alone
-            (10, Some(far)), // displaced but caller-skipped
-        ]
-        .into_iter()
-        .collect();
-        let invalidated =
-            cache.sweep_displaced(&targets, &actuals, Instant::now(), |wid| wid == 10);
-        assert_eq!(invalidated, vec![7]);
-        // Only 7 rewrites now.
-        assert!(cache.plan_writes(&targets, &actuals).contains(&(7, t)));
-        assert!(!cache.plan_writes(&targets, &actuals).contains(&(8, t)));
-    }
+        let mut now = Instant::now();
+        handle.set_fault(7, Fault::Pinned);
+        handle.inject_rect(7, far());
 
-    #[test]
-    fn sweep_displaced_respects_pin_backoff() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        let far = Rect::new(500.0, 500.0, 960.0, 1040.0);
         for _ in 1..=3 {
-            cache.record_failure(
-                7,
-                t,
-                WriteOutcome::Pinned {
-                    target: t,
-                    actual: far,
-                },
-            );
+            apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
         }
-        assert!(cache.pin_backoff_active(7, Instant::now()));
-        let targets: HashMap<WindowId, Rect> = [(7, t)].into_iter().collect();
-        let actuals: HashMap<WindowId, Option<Rect>> = [(7, Some(far))].into_iter().collect();
-        // Reads as displaced, but the backoff owns the retry cadence.
-        assert!(cache
-            .sweep_displaced(&targets, &actuals, Instant::now(), |_| false)
-            .is_empty());
+        let targets = HashMap::from([(7, t)]);
+        assert!(!writer.sweep_misplaced(&targets, &*os, now, |_| false));
+
+        now += Duration::from_secs(16);
+        assert!(writer.sweep_misplaced(&targets, &*os, now, |_| false));
     }
 
     #[test]
-    fn sweep_plan_reads_only_at_target_windows() {
-        let mut cache = LayoutWriteCache::new();
+    fn clear_topology_preserves_gone_grace_while_clear_on_wake_drops_everything() {
+        let (handle, os) = setup_adapter(&[7, 8]);
+        let mut writer = LayoutWriter::new();
         let t = target();
-        let other = Rect::new(960.0, 0.0, 960.0, 1040.0);
-        // 7 at target (aged past the grace): the drift detector's read.
-        cache.record_success(7, t);
-        cache.age_applied_for_test(7, Duration::from_secs(5));
-        // 8 has an entry for a DIFFERENT target: unsettled — scheduled for
-        // a write, the sweep read would be discarded.
-        cache.record_success(8, other);
-        cache.age_applied_for_test(8, Duration::from_secs(5));
-        // 9 has no entry: unsettled the same way (apply_layout reads it).
-        let targets: HashMap<WindowId, Rect> =
-            [(7, t), (8, t), (9, t), (10, t)].into_iter().collect();
-        let (needs_read, unsettled) = cache.sweep_plan(&targets, Instant::now(), |wid| wid == 10);
-        assert_eq!(needs_read, vec![7], "only the at-target window is read");
-        assert!(unsettled, "8's stale target and 9's missing entry re-apply");
-    }
+        let mut now = Instant::now();
+        handle.set_fault(7, Fault::Gone);
+        handle.set_fault(8, Fault::Transient("boom".into()));
 
-    #[test]
-    fn sweep_plan_skips_the_read_inside_the_write_grace() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        // Freshly written: the verdict is provably "not displaced" for the
-        // grace window, so the read buys nothing this sweep.
-        cache.record_success(7, t);
-        let targets: HashMap<WindowId, Rect> = [(7, t)].into_iter().collect();
-        let (needs_read, unsettled) = cache.sweep_plan(&targets, Instant::now(), |_| false);
-        assert!(needs_read.is_empty());
-        assert!(!unsettled);
-    }
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        apply_one(&mut writer, 8, t, &*os, NORMAL_GRACE, now);
+        assert!(writer.throttle_armed(8));
 
-    #[test]
-    fn sweep_plan_leaves_backoff_to_the_pin_until_it_expires() {
-        let mut cache = LayoutWriteCache::new();
-        let t = target();
-        let far = Rect::new(500.0, 500.0, 960.0, 1040.0);
-        for _ in 1..=3 {
-            cache.record_failure(
-                7,
-                t,
-                WriteOutcome::Pinned {
-                    target: t,
-                    actual: far,
-                },
-            );
-        }
-        let targets: HashMap<WindowId, Rect> = [(7, t)].into_iter().collect();
-        // Active backoff: neither a read nor a re-apply — the pin owns the
-        // retry cadence.
-        let (needs_read, unsettled) = cache.sweep_plan(&targets, Instant::now(), |_| false);
-        assert!(needs_read.is_empty());
-        assert!(!unsettled);
-        // Expired backoff: the re-apply IS the retry.
-        cache.age_pin_for_test(7, Duration::from_secs(16));
-        let (_, unsettled) = cache.sweep_plan(&targets, Instant::now(), |_| false);
-        assert!(unsettled, "an expired backoff re-arms the sweep's retry");
-    }
-
-    #[test]
-    fn forget_and_clear_on_wake_drop_everything() {
-        let (mut cache, t) = cache_with_placed_window();
-        cache.record_failure(7, t, WriteOutcome::Gone);
-        cache.log_transient(7, || "boom".to_string());
-        cache.forget(7);
-        assert!(cache.should_write(7, t, None));
-        assert!(!cache.throttle_armed(7));
-
-        cache.record_success(7, t);
-        cache.record_failure(7, t, WriteOutcome::Gone);
-        cache.clear_on_wake();
-        // Post-wake: no skip entry (rewrite), no grace (fresh patience).
-        assert!(cache.should_write(7, t, None));
+        writer.clear_topology();
+        assert!(!writer.throttle_armed(8));
+        // Gone grace timer for 7 survived topology clear.
+        now += Duration::from_secs(1);
         assert_eq!(
-            cache.record_failure(7, t, WriteOutcome::Gone),
-            AfterWrite::Keep
+            apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now).untrack,
+            vec![7]
         );
+
+        // Wake clear resets gone grace and skip entries too.
+        apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now);
+        writer.clear_on_wake();
+        now += Duration::from_secs(1);
+        assert!(
+            apply_one(&mut writer, 7, t, &*os, NORMAL_GRACE, now)
+                .untrack
+                .is_empty(),
+            "clear_on_wake restarts gone grace"
+        );
+
+        writer.forget(8);
+        assert!(!writer.throttle_armed(8));
     }
 }
