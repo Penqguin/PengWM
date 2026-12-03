@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.6.20 — Daemon architecture hardening & key-dispatch fixes (2026-12-02)
+
+- **Fixed: top-level `prefix` setting in `config.toml`.** `prefix = "..."` at
+  the top level of `config.toml` no longer fails keybind parsing or falls back
+  to defaults.
+- **Fixed: autorepeat suppression for one-shot/toggle chords.** Held
+  non-repeatable chords (`toggle-popout`, `toggle-magnify`, `close`, workspace
+  switches, etc.) now swallow OS key repeats cleanly without bouncing or typing
+  into the focused app.
+- **Fixed: wake resync pill retention & batched `App identity`.** Wake resync
+  shares incremental topology healing so workspace pills stay coherent and app
+  identity lookups batch once per discovery pass; window write grounding uses
+  consistent tolerances across initial and retry writes.
+- **Refactored: deeper daemon modules.** Consolidated `LayoutWriter`, private
+  `WakeState`, `macos::window_writer`, per-adapter `DisplayGeometryTracker`,
+  single-lock `KeyDispatcher` with single-pass startup config resolution,
+  private `SpaceGate` with unified hide actuation, and `SessionPersistence`
+  (merging placement seatbelt and live recovery); retired dead `wm_reset` code
+  and unused `PillCard::center`.
+
 ## v0.6.19 — Window pop-out (2026-11-24)
 
 - **New: Option+P toggles pop-out.** Take the focused tileable window out of
