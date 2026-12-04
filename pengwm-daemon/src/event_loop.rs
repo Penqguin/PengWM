@@ -1,6 +1,7 @@
 use crate::adapter::OsAdapter;
 use crate::adapter_macos::MacOsAdapter;
 use crate::bar_server::{spawn_bar_server, BarSender};
+use crate::config::watcher::ConfigWatcher;
 use crate::config::Settings;
 use crate::key_dispatch::KeyDispatcher;
 use crate::state::StateManager;
@@ -55,6 +56,7 @@ pub enum DaemonEvent {
 pub struct EventLoop {
     rx: mpsc::Receiver<DaemonEvent>,
     state: StateManager,
+    config_watcher: Option<ConfigWatcher>,
 }
 
 impl EventLoop {
@@ -70,7 +72,16 @@ impl EventLoop {
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
                 let _ = event_tx.try_send(event);
             })));
-        Self::assemble(settings, dispatcher, os, rx, tx.clone(), bar_sender)
+        let watcher = Some(ConfigWatcher::new(crate::config::config_file_path()));
+        Self::assemble(
+            settings,
+            dispatcher,
+            os,
+            rx,
+            tx.clone(),
+            bar_sender,
+            watcher,
+        )
     }
 
     /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
@@ -83,7 +94,7 @@ impl EventLoop {
         tx: mpsc::Sender<DaemonEvent>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let bar_sender: BarSender = spawn_bar_server();
-        Self::assemble(settings, dispatcher, os, rx, tx, bar_sender)
+        Self::assemble(settings, dispatcher, os, rx, tx, bar_sender, None)
     }
 
     /// The construction both entry points share. `bar_sender` arrives
@@ -96,6 +107,7 @@ impl EventLoop {
         rx: mpsc::Receiver<DaemonEvent>,
         tx: mpsc::Sender<DaemonEvent>,
         bar_sender: BarSender,
+        config_watcher: Option<ConfigWatcher>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let menubar_pid = if settings.menubar.enabled && !cfg!(test) {
             spawn_menubar_process()
@@ -114,7 +126,14 @@ impl EventLoop {
             bar_sender,
             excluded_pids,
         );
-        (Self { rx, state }, tx)
+        (
+            Self {
+                rx,
+                state,
+                config_watcher,
+            },
+            tx,
+        )
     }
 
     /// Run one iteration of the event loop: let the CFRunLoop process one source,
@@ -132,6 +151,17 @@ impl EventLoop {
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     self.state.on_tick();
+                    if self.state.shutdown_requested() {
+                        return false;
+                    }
+                    if let Some(watcher) = self.config_watcher.as_mut() {
+                        if watcher.poll(std::time::Instant::now()) {
+                            self.dispatch(DaemonEvent::Command(
+                                pengwm_core::command::Command::ReloadConfig,
+                                None,
+                            ));
+                        }
+                    }
                     return !self.state.shutdown_requested();
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => {
