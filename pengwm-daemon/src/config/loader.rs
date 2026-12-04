@@ -1,7 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::Path;
+
+use serde::Deserialize;
 
 use crate::config::keybinds::KeybindConfig;
 use crate::config::{config_file_path, Settings};
+
+#[derive(Deserialize)]
+struct RawConfig {
+    #[serde(flatten)]
+    settings: Settings,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
+}
 
 #[derive(Debug)]
 pub struct ConfigError(pub String);
@@ -36,7 +47,7 @@ pub fn load_from(path: &Path) -> Result<(Settings, KeybindConfig), ConfigError> 
         }
     };
 
-    let value: toml::Value = contents.parse().map_err(|e: toml::de::Error| {
+    let raw: RawConfig = toml::from_str(&contents).map_err(|e| {
         ConfigError(format!(
             "Failed to parse config '{}': {}",
             path.display(),
@@ -44,34 +55,62 @@ pub fn load_from(path: &Path) -> Result<(Settings, KeybindConfig), ConfigError> 
         ))
     })?;
 
-    let settings: Settings = value
-        .clone()
-        .try_into()
-        .map_err(|e| ConfigError(format!("Invalid settings in '{}': {}", path.display(), e)))?;
-
-    Ok((settings, keybinds_from_value(path, &value)?))
+    Ok((raw.settings, keybinds_from_extra(path, &raw.extra)?))
 }
 
-/// The one keybind decode, shared by startup and reload (one scrape — see
-/// `keybinds_from_value`). The strict loader used to extract ONLY a
-/// `[keybinds]` section while the startup scrape saw the whole file, so a
-/// `reload-config` silently replaced every documented top-level bind with
-/// defaults. Now both shapes are one behavior wherever the file is read.
-pub fn keybinds_from_value(path: &Path, value: &toml::Value) -> Result<KeybindConfig, ConfigError> {
+/// The one keybind decode, shared by startup and reload. The strict loader
+/// used to extract ONLY a `[keybinds]` section while the startup scrape saw
+/// the whole file, so a `reload-config` silently replaced every documented
+/// top-level bind with defaults. Now both shapes are one behavior wherever
+/// the file is read.
+fn keybinds_from_extra(
+    path: &Path,
+    extra: &BTreeMap<String, toml::Value>,
+) -> Result<KeybindConfig, ConfigError> {
     // The docs' primary convention is top-level `key = "action"` rows.
-    let mut config = crate::config::keybinds::try_from_toml_value(value)
+    // `Settings` fields were already consumed by `RawConfig`, so any string
+    // remaining in `extra` (except the `[keybinds]` section) is a keybind row.
+    // Non-string values (e.g. unknown tables/arrays) are skipped.
+    let top_level_pairs = extra.iter().filter_map(|(k, v)| {
+        if k == "keybinds" {
+            return None;
+        }
+        v.as_str().map(|action| (k.as_str(), action))
+    });
+    let mut config = crate::config::keybinds::try_from_pairs(top_level_pairs)
         .map_err(|e| ConfigError(format!("Invalid keybinds in '{}': {}", path.display(), e)))?;
+
     // The optional `[keybinds]` table adds its own rows on top.
-    if let Some(section) = value.get("keybinds") {
-        let extra = crate::config::keybinds::try_from_toml_value(section).map_err(|e| {
+    if let Some(section) = extra.get("keybinds") {
+        let table = section.as_table().ok_or_else(|| {
+            ConfigError(format!(
+                "Invalid [keybinds] section in '{}': expected a table",
+                path.display()
+            ))
+        })?;
+        let section_pairs = table
+            .iter()
+            .map(|(k, v)| {
+                let action = v.as_str().ok_or_else(|| {
+                    ConfigError(format!(
+                        "Invalid [keybinds] section in '{}': value for '{}' must be a string",
+                        path.display(),
+                        k
+                    ))
+                })?;
+                Ok((k.as_str(), action))
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        let extra_binds = crate::config::keybinds::try_from_pairs(section_pairs).map_err(|e| {
             ConfigError(format!(
                 "Invalid [keybinds] section in '{}': {}",
                 path.display(),
                 e
             ))
         })?;
-        config.bindings.extend(extra.bindings);
+        config.bindings.extend(extra_binds.bindings);
     }
+
     // Zero decoded rows = the file never speaks a keybind — fall back to
     // the built-in set, announced. The decode used to return an empty
     // binding list for a present-but-keybindless file, and every chord
@@ -280,5 +319,171 @@ alt-h = "focus-left"
             !keybinds.bindings.is_empty(),
             "defaults carry the built-in keybind set"
         );
+    }
+
+    #[test]
+    fn typed_settings_do_not_kill_the_keybind_table() {
+        let path = temp_config(
+            "typed-settings.toml",
+            r#"
+gap_outer = 5
+restricted_apps = ["com.apple.systempreferences"]
+
+cmd-h = "focus-left"
+"#,
+        );
+        let (settings, keybinds) = load_from(&path).expect("typed settings load cleanly");
+        assert_eq!(settings.gap_outer, 5);
+        assert_eq!(
+            settings.restricted_apps,
+            vec!["com.apple.systempreferences".to_string()]
+        );
+        assert_eq!(keybinds.bindings.len(), 1);
+        assert_eq!(
+            keybinds.bindings[0].action,
+            Command::Focus {
+                direction: Direction::Left
+            }
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn full_settings_shape_decodes_with_exact_values_and_defaults() {
+        let path = temp_config(
+            "full-settings.toml",
+            r#"
+gap_outer = 12
+gap_inner = 8
+max_tiles = 6
+restricted_apps = ["com.example.App"]
+restore_last_session = false
+focus_first_on_switch = true
+pill_enabled = false
+pill_duration_ms = 750
+main_ratio = 0.7
+prefix = "ctrl-a"
+prefix_timeout_ms = 2000
+alt-h = "focus-left"
+
+[menubar]
+enabled = false
+
+[windows]
+new_window_placement = "app-rules"
+hidden_strategy = "far_offscreen"
+fullscreen = "tile"
+popup_ratio = 0.8
+magnify_ratio = 0.9
+float_apps = ["Calculator"]
+float_level_overlays = false
+
+[[workspaces]]
+name = "Code"
+apps = ["ghostty"]
+monitor = 1
+autostart = ["open -a Ghostty"]
+
+[[workspaces]]
+name = "Web"
+apps = ["Safari"]
+monitor = "Built-in Retina Display"
+"#,
+        );
+        let (settings, keybinds) = load_from(&path).expect("full settings shape decodes");
+        assert_eq!(settings.gap_outer, 12);
+        assert_eq!(settings.gap_inner, 8);
+        assert_eq!(settings.max_tiles, 6);
+        assert_eq!(settings.restricted_apps, vec!["com.example.App"]);
+        assert!(!settings.restore_last_session);
+        assert!(settings.focus_first_on_switch);
+        assert!(!settings.pill_enabled);
+        assert_eq!(settings.pill_duration_ms, 750);
+        assert!((settings.main_ratio - 0.7).abs() < f64::EPSILON);
+        assert_eq!(settings.prefix, "ctrl-a");
+        assert_eq!(settings.prefix_timeout_ms, 2000);
+        assert!(!settings.menubar.enabled);
+        assert_eq!(
+            settings.windows.new_window_placement,
+            crate::config::NewWindowPlacement::AppRules
+        );
+        assert_eq!(
+            settings.windows.hidden_strategy,
+            crate::config::HiddenStrategy::FarOffscreen
+        );
+        assert_eq!(
+            settings.windows.fullscreen,
+            crate::config::FullscreenStrategy::Tile
+        );
+        assert!((settings.windows.popup_ratio - 0.8).abs() < f64::EPSILON);
+        assert!((settings.windows.magnify_ratio - 0.9).abs() < f64::EPSILON);
+        assert_eq!(settings.windows.float_apps, vec!["Calculator"]);
+        assert!(!settings.windows.float_level_overlays);
+        assert_eq!(settings.workspaces.len(), 2);
+        assert_eq!(settings.workspaces[0].name, "Code");
+        assert!(matches!(
+            settings.workspaces[0].monitor,
+            Some(crate::config::MonitorRef::Index(1))
+        ));
+        assert_eq!(settings.workspaces[0].autostart, vec!["open -a Ghostty"]);
+        assert!(matches!(
+            &settings.workspaces[1].monitor,
+            Some(crate::config::MonitorRef::Name(n)) if n == "Built-in Retina Display"
+        ));
+        assert_eq!(keybinds.bindings.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_default_serializes_without_keybind_collision() {
+        let toml_str = toml::to_string(&Settings::default()).unwrap();
+        let path = temp_config("serialized-defaults.toml", &toml_str);
+        let (settings, keybinds) = load_from(&path)
+            .expect("serialized Settings::default() must never collide with keybinds");
+        assert_eq!(settings.prefix, "alt-space");
+        assert_eq!(settings.gap_outer, 10);
+        assert!(
+            keybinds
+                .bindings
+                .iter()
+                .any(|b| matches!(b.action, Command::Workspace { id: 1 })),
+            "serialized Settings::default() carries default keybinds"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_settings_and_keybinds_report_errors() {
+        for (name, contents) in [
+            ("bad-gap.toml", "gap_outer = \"not-a-number\""),
+            ("bad-prefix.toml", "prefix = 123"),
+            (
+                "bad-placement.toml",
+                "[windows]\nnew_window_placement = \"other\"",
+            ),
+            ("bad-workspace.toml", "[[workspaces]]\napps = [\"Safari\"]"),
+            ("bad-keybinds-type.toml", "keybinds = \"focus-left\""),
+            ("bad-keybinds-int.toml", "keybinds = 123"),
+            ("bad-keybinds-entry.toml", "[keybinds]\nalt-h = 123"),
+            (
+                "bad-keybinds-action.toml",
+                "[keybinds]\nalt-h = \"bogus-action\"",
+            ),
+            ("bad-top-action.toml", "alt-h = \"bogus-action\""),
+            ("bad-top-key.toml", "alt-foobar = \"focus-left\""),
+        ] {
+            let path = temp_config(name, contents);
+            assert!(load_from(&path).is_err(), "{name} should fail load_from");
+            let (settings, keybinds) = resolve_from(&path);
+            assert_eq!(
+                settings.gap_outer, 10,
+                "{name} resolve_from falls back to defaults"
+            );
+            assert!(
+                !keybinds.bindings.is_empty(),
+                "{name} resolve_from falls back to default keybinds"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

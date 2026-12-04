@@ -123,10 +123,9 @@ fn find_keybind_layout_cycle_and_magnify() {
 
 #[test]
 fn default_and_custom_option_p_toggle_popout() {
-    let custom: toml::Value = r#"alt-p = "toggle-popout""#.parse().unwrap();
     for config in [
         KeybindConfig::default(),
-        try_from_toml_value(&custom).unwrap(),
+        try_from_pairs([("alt-p", "toggle-popout")]).unwrap(),
     ] {
         assert_eq!(
             find_keybind(0x23, MODIFIER_ALT, &config),
@@ -286,57 +285,38 @@ fn default_has_preset_layouts_on_alt_ctrl_digits() {
 }
 
 #[test]
-fn try_from_toml_valid() {
-    let toml_str = r#"
-cmd-h = "focus-left"
-cmd-shift-j = "move-window-down"
-cmd-1 = "workspace-1"
-"#;
-    let value: toml::Value = toml::from_str(toml_str).unwrap();
-    let config = try_from_toml_value(&value).unwrap();
+fn try_from_pairs_valid() {
+    let config = try_from_pairs([
+        ("cmd-h", "focus-left"),
+        ("cmd-shift-j", "move-window-down"),
+        ("cmd-1", "workspace-1"),
+    ])
+    .unwrap();
     assert_eq!(config.bindings.len(), 3);
 }
 
 #[test]
-fn typed_settings_do_not_kill_the_keybind_table() {
-    // The scrape walks the whole config file; typed settings ride the
-    // same top level as keybind rows. A number or array value must be
-    // skipped, not vetoed — a hard error here silently replaced every
-    // custom keybind with defaults behind a misleading warning.
-    let toml_str = r#"
-gap_outer = 5
-restricted_apps = ["com.apple.systempreferences"]
-
-cmd-h = "focus-left"
-"#;
-    let value: toml::Value = toml::from_str(toml_str).unwrap();
-    let config = try_from_toml_value(&value).unwrap();
-    assert_eq!(config.bindings.len(), 1);
-    assert!(matches!(
-        &config.bindings[0].action,
-        Command::Focus {
-            direction: Direction::Left
-        }
-    ));
+fn try_from_pairs_empty() {
+    let config = try_from_pairs(std::iter::empty::<(&str, &str)>()).unwrap();
+    assert!(config.bindings.is_empty());
 }
 
 #[test]
-fn try_from_toml_rejects_unknown_action() {
-    let toml_str = r#"
-cmd-h = "focus-left"
-cmd-x = "bogus-action"
-"#;
-    let value: toml::Value = toml::from_str(toml_str).unwrap();
-    let err = try_from_toml_value(&value).unwrap_err();
+fn try_from_pairs_rejects_unknown_action() {
+    let err = try_from_pairs([("cmd-h", "focus-left"), ("cmd-x", "bogus-action")]).unwrap_err();
     assert!(err.contains("bogus-action"), "unexpected error: {err}");
 }
 
 #[test]
-fn try_from_toml_rejects_invalid_workspace_id() {
-    let toml_str = r#"alt-z = "workspace-0""#;
-    let value: toml::Value = toml::from_str(toml_str).unwrap();
-    let err = try_from_toml_value(&value).unwrap_err();
+fn try_from_pairs_rejects_invalid_workspace_id() {
+    let err = try_from_pairs([("alt-z", "workspace-0")]).unwrap_err();
     assert!(err.contains("workspace-0"), "unexpected error: {err}");
+}
+
+#[test]
+fn try_from_pairs_rejects_unknown_key() {
+    let err = try_from_pairs([("alt-foobar", "focus-left")]).unwrap_err();
+    assert!(err.contains("foobar"), "unexpected error: {err}");
 }
 
 #[test]
@@ -344,16 +324,6 @@ fn split_keybind_str_basic() {
     let (mods, key) = split_keybind_str("cmd-shift-h");
     assert_eq!(mods, "cmd-shift");
     assert_eq!(key, "h");
-}
-
-#[test]
-fn settings_default_serializes_without_keybind_collision() {
-    let val = toml::Value::try_from(crate::config::Settings::default()).unwrap();
-    let config = try_from_toml_value(&val).unwrap();
-    assert!(
-        config.bindings.is_empty(),
-        "default Settings fields must never decode as keybinds"
-    );
 }
 
 #[test]
