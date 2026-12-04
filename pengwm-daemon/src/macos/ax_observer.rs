@@ -1,228 +1,122 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use accessibility_sys::*;
-use core_foundation::base::{CFEqual, CFTypeRef, TCFType};
-use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent};
+use core_foundation::base::{CFEqual, TCFType};
+use core_foundation::runloop::{
+    kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
+};
 use core_foundation::string::{CFString, CFStringRef};
 
 use crate::adapter::WindowClass;
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
+use crate::macos::cf_intern;
 use crate::macos::cf_ref::{CFPtr, CFRef};
 use crate::macos::cg_window_level;
 
 use pengwm_core::tree::WindowId;
 
-/// The element cache's value type, factored out for readability: one
-/// `CFRef`-owned element per window, its pid, and its discovery-time
-/// `WindowClass`.
-pub(crate) mod element_cache {
-    use super::*;
-    pub(crate) type CachedElement = (CFRef<AXUIElementRef>, i32, WindowClass);
-    pub type ElementCache = HashMap<WindowId, CachedElement>;
+/// Uniform per-window AX notifications enrolled for every observed window
+/// across all discovery, creation, refresh, and observer-renewal paths.
+pub(crate) const WINDOW_NOTIFICATIONS: [&str; 4] = [
+    kAXUIElementDestroyedNotification,
+    kAXWindowMovedNotification,
+    kAXWindowMiniaturizedNotification,
+    kAXWindowDeminiaturizedNotification,
+];
+
+/// Classification of an `AXObserverAddNotification` result for dedupe policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddNotificationOutcome {
+    /// Registered now or already registered; do not retry on future polls.
+    Settled,
+    /// Target window/element does not support this notification; record so
+    /// future polls do not repeat the failing RPC.
+    Unsupported,
+    /// Transient or element/observer state failure; leave unsettled so the
+    /// next poll retries.
+    Retryable(i32),
 }
 
-/// Shared mutable state accessible from both the AX observer callback and
-/// MacOsAdapter. The cache maps WindowId to an owned retained AXUIElementRef
-/// (`CFRef` — drop releases, and overwriting an existing key releases the
-/// old ref by construction), its pid, and a typed `WindowClass` —
-/// classified at the discovery gate, read back by `window_kind`. The
-/// event_callback forwards AX events to the event loop.
-pub struct ObserverContext {
-    cache: std::cell::UnsafeCell<element_cache::ElementCache>,
-    event_callback: Box<dyn Fn(DaemonEvent) + Send>,
-}
-
-impl ObserverContext {
-    pub fn new(event_callback: Box<dyn Fn(DaemonEvent) + Send>) -> Self {
-        Self {
-            cache: std::cell::UnsafeCell::new(HashMap::new()),
-            event_callback,
+impl AddNotificationOutcome {
+    pub(crate) fn from_ax_error(err: AXError) -> Self {
+        #[allow(non_upper_case_globals)]
+        match err {
+            kAXErrorSuccess | kAXErrorNotificationAlreadyRegistered => Self::Settled,
+            kAXErrorNotificationUnsupported
+            | kAXErrorNotImplemented
+            | kAXErrorActionUnsupported
+            | kAXErrorAttributeUnsupported => Self::Unsupported,
+            other => Self::Retryable(other),
         }
     }
 
-    /// # Safety
-    /// Caller must ensure no other mutable references to the cache are outstanding.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn cache_mut(&self) -> &mut element_cache::ElementCache {
-        &mut *self.cache.get()
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Settled | Self::Unsupported)
     }
+}
 
-    pub fn cache_get(&self) -> &element_cache::ElementCache {
-        unsafe { &*self.cache.get() }
-    }
+/// FFI seam behind `WindowObservation`: owns observer creation/teardown,
+/// per-window notification registration, and element identity comparison so
+/// the observation lifecycle policy runs in-process across real and fake
+/// backends.
+pub(crate) trait AxObserverBackend {
+    type Observer: Clone;
+    type Element: Clone;
 
-    pub fn call_event(&self, event: DaemonEvent) {
-        (self.event_callback)(event);
-    }
-
-    /// Insert a window into the cache with its discovery-time class. A
-    /// previously cached element for the same id is released by the map
-    /// overwrite — the balance the old hand-rolled insert dance provided.
-    pub fn cache_insert(
+    fn create_observer(&self, pid: i32, refcon: *mut c_void) -> Option<Self::Observer>;
+    fn destroy_observer(&self, observer: Self::Observer);
+    fn add_window_notification(
         &self,
-        window_id: WindowId,
-        element: CFRef<AXUIElementRef>,
-        pid: i32,
-        class: WindowClass,
-    ) {
-        unsafe { self.cache_mut() }.insert(window_id, (element, pid, class));
-    }
-
-    /// Find the window ID for a given element pointer by linear scan.
-    /// Uses CFEqual for reliable comparison (handles toll-free bridging).
-    pub fn find_window_id_by_element(&self, element: AXUIElementRef) -> Option<WindowId> {
-        for (&wid, (cached_elem, _, _)) in self.cache_get().iter() {
-            let equal: bool =
-                unsafe { CFEqual(cached_elem.ptr().as_cf_type(), element as CFTypeRef) != 0 };
-            if equal {
-                return Some(wid);
-            }
-        }
-        None
-    }
-
-    /// All cached window ids belonging to a pid (used for app-level events
-    /// like hide/show, where the notification element is the application).
-    pub fn window_ids_for_pid(&self, pid: i32) -> Vec<WindowId> {
-        self.cache_get()
-            .iter()
-            .filter_map(|(&wid, &(_, p, _))| if p == pid { Some(wid) } else { None })
-            .collect()
-    }
-
-    /// Release and drop every cached element belonging to `pid`, returning
-    /// the count. The app-termination funnel for cached-but-untracked
-    /// members: `on_app_terminated` evicts store-tracked windows per id
-    /// (`forget_window`); this releases the rest — an excluded app's
-    /// windows created after bootstrap (routing returned before
-    /// `register`), so their elements would otherwise outlive the app.
-    /// No eviction path of their own exists for those entries.
-    pub fn clear_pid(&self, pid: i32) -> usize {
-        let mut evicted = 0usize;
-        unsafe { self.cache_mut() }.retain(|_, (_, p, _)| {
-            if *p == pid {
-                // `retain` drops the removed value — the CFRef release.
-                evicted += 1;
-                false
-            } else {
-                true
-            }
-        });
-        evicted
-    }
-
-    /// Release and drop every cached element whose window id is not in
-    /// `keep`, returning the count. The tick sweep's cache-vs-store diff:
-    /// entries the store doesn't track have no eviction path (see
-    /// `clear_pid`), so the sweep prunes them here.
-    pub fn prune_untracked(&self, keep: &std::collections::HashSet<WindowId>) -> usize {
-        let mut evicted = 0usize;
-        unsafe { self.cache_mut() }.retain(|wid, (_, _, _)| {
-            if keep.contains(wid) {
-                true
-            } else {
-                evicted += 1;
-                false
-            }
-        });
-        evicted
-    }
+        observer: &Self::Observer,
+        element: &Self::Element,
+        notification: &'static str,
+        refcon: *mut c_void,
+    ) -> AddNotificationOutcome;
+    fn elements_equal(&self, a: &Self::Element, b: &Self::Element) -> bool;
 }
 
-impl Drop for ObserverContext {
-    fn drop(&mut self) {
-        // Release every cached ref. Correct on shutdown, and required if
-        // an adapter is ever built while an old one still lives — without
-        // this, the outgoing cache's refs were stranded wholesale.
-        unsafe { &mut *self.cache.get() }.clear();
-    }
-}
-
-unsafe impl Send for ObserverContext {}
-unsafe impl Sync for ObserverContext {}
-
-pub struct RegisteredObserver {
+#[derive(Clone)]
+pub(crate) struct MacOsObserver {
     observer: CFRef<AXObserverRef>,
     /// Held (never read) for its lifetime: our +1 keeps the app element
     /// the registrations were made against alive for as long as the
     /// observer lives. Released by the CFRef drop.
     _app: CFRef<AXUIElementRef>,
-    /// When `attach` built this observer. The age is the replacement
-    /// trigger: AX accumulates per-registration records for the observer's
-    /// lifetime and there is no per-notification removal, so a long-lived
-    /// observer grows its records with window churn. See `refresh_aged`.
-    attached_at: Instant,
-    /// Per-window, per-notification registration bookkeeping. AX
-    /// accumulates per-registration records for the lifetime of the
-    /// observer and there is no per-notification removal in AX, so the
-    /// daemon re-registers nothing: a window is registered once per
-    /// notification against the observer it lives under. (The key is the
-    /// (window id, notification) pair — a window id shared across
-    /// notification types once made the moved registration a silent
-    /// no-op behind the destroyed one, losing drag detection for
-    /// sweep-discovered windows.) Records die with the observer —
-    /// `attach` replaces the whole observer on re-attach intent (the wake
-    /// resync), which is what gives its first-following poll a clean
-    /// slate without any per-tick churn.
-    registered: std::cell::RefCell<std::collections::HashSet<(WindowId, &'static str)>>,
-    // The `CFRef` fields release themselves — no manual Drop, so the old
-    // balance-prone `impl Drop { CFRelease; CFRelease }` is gone.
 }
 
-pub struct ObserverRegistry {
-    observers: HashMap<i32, RegisteredObserver>,
-}
+pub(crate) struct MacOsObserverBackend;
 
-impl Default for ObserverRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl AxObserverBackend for MacOsObserverBackend {
+    type Observer = MacOsObserver;
+    type Element = CFRef<AXUIElementRef>;
 
-impl ObserverRegistry {
-    pub fn new() -> Self {
-        Self {
-            observers: HashMap::new(),
-        }
-    }
-
-    pub fn attach(&mut self, pid: i32, ctx: &ObserverContext) {
-        // Build the replacement first, swap second: a failed build (null app
-        // element, AXObserverCreate failure, notification registration
-        // failure) keeps the existing observer running instead of dropping
-        // observation of a live pid. The replace-on-attach intent (wake
-        // resync, aged-observer refresh) must never trade a working observer
-        // for nothing — so the old observer is only torn down once the new
-        // one is fully built and registered to the run loop.
+    fn create_observer(&self, pid: i32, refcon: *mut c_void) -> Option<Self::Observer> {
         let app = unsafe { ax_element::create_app_element(pid) };
         let Some(app) = app else {
             log::warn!("AXUIElementCreateApplication returned null for pid {}", pid);
-            return;
+            return None;
         };
 
         let mut observer: AXObserverRef = ptr::null_mut();
         let err = unsafe { AXObserverCreate(pid, observer_callback, &mut observer) };
-
         if err != kAXErrorSuccess || observer.is_null() {
             log::warn!(
                 "AXObserverCreate failed for pid {}: {}",
                 pid,
                 error_string(err)
             );
-            // `app` drops — the failed build releases what it owns.
-            return;
+            return None;
         }
         let observer = unsafe { CFRef::from_create(observer) }.expect("non-null checked above");
 
-        // Individual window destroyed notifications are registered per-window
-        // in observer_callback and register_window_destroyed — see below.
         // WindowCreated and FocusedWindowChanged are essential; app-level
-        // hide/show are best-effort (failure must not tear down the observer,
-        // since the per-window state is reconciled periodically anyway).
+        // hide/show are best-effort (per-window state is reconciled
+        // periodically anyway).
         let essential = [
             kAXWindowCreatedNotification,
             kAXFocusedWindowChangedNotification,
@@ -232,19 +126,10 @@ impl ObserverRegistry {
             kAXApplicationShownNotification,
         ];
 
-        let ctx_ptr = ctx as *const ObserverContext as *mut c_void;
-
         let mut all_succeeded = true;
         for &notif_name in essential.iter().chain(optional.iter()) {
-            let name = CFString::new(notif_name);
-            let err = unsafe {
-                AXObserverAddNotification(
-                    observer.ptr(),
-                    app.ptr(),
-                    name.as_concrete_TypeRef(),
-                    ctx_ptr,
-                )
-            };
+            let name = cf_intern::intern(notif_name);
+            let err = unsafe { AXObserverAddNotification(observer.ptr(), app.ptr(), name, refcon) };
             if err != kAXErrorSuccess && err != kAXErrorNotificationAlreadyRegistered {
                 if optional.contains(&notif_name) {
                     log::debug!(
@@ -266,14 +151,13 @@ impl ObserverRegistry {
         }
 
         if !all_succeeded {
-            // `observer` + `app` both drop — nothing released by hand.
-            return;
+            return None;
         }
 
         let run_loop_source = unsafe { AXObserverGetRunLoopSource(observer.ptr()) };
         if run_loop_source.is_null() {
             log::warn!("AXObserverGetRunLoopSource returned null for pid {}", pid);
-            return;
+            return None;
         }
 
         unsafe {
@@ -281,212 +165,576 @@ impl ObserverRegistry {
             CFRunLoopAddSource(run_loop, run_loop_source, kCFRunLoopDefaultMode);
         }
 
-        // Success: swap. The old observer — with every per-registration
-        // record AX built under it — dies here, giving the next poll a
-        // clean registration slate.
-        self.detach_locked(pid);
-        self.observers.insert(
-            pid,
-            RegisteredObserver {
-                observer,
-                _app: app,
-                attached_at: Instant::now(),
-                registered: std::cell::RefCell::new(std::collections::HashSet::new()),
-            },
-        );
+        Some(MacOsObserver {
+            observer,
+            _app: app,
+        })
     }
 
-    /// Run-loop teardown for one pid's observer. Shared by `detach` and the
-    /// replace-on-attach intent path. The removed `RegisteredObserver`
-    /// drops at scope end — observer and app element released — after the
-    /// runloop source removal below has detached the loop's retain.
-    fn detach_locked(&mut self, pid: i32) {
-        if let Some(registered) = self.observers.remove(&pid) {
-            let run_loop = unsafe { CFRunLoopGetCurrent() };
-            let run_loop_source = unsafe { AXObserverGetRunLoopSource(registered.observer.ptr()) };
-            if !run_loop_source.is_null() {
-                unsafe {
-                    core_foundation::runloop::CFRunLoopRemoveSource(
-                        run_loop,
-                        run_loop_source,
-                        kCFRunLoopDefaultMode,
-                    );
-                }
+    fn destroy_observer(&self, observer: Self::Observer) {
+        let run_loop = unsafe { CFRunLoopGetCurrent() };
+        let run_loop_source = unsafe { AXObserverGetRunLoopSource(observer.observer.ptr()) };
+        if !run_loop_source.is_null() {
+            unsafe {
+                CFRunLoopRemoveSource(run_loop, run_loop_source, kCFRunLoopDefaultMode);
             }
-            log::info!("Detached AXObserver for pid {}", pid);
-            drop(registered);
         }
+        drop(observer);
     }
 
-    /// Register a kAXWindowMovedNotification on a specific window element,
-    /// once per (observer, window id, notification): repeats are skipped —
-    /// both because the poll path runs every 2s per tracked window and
-    /// because AX accumulates per-registration records with no removal call.
-    /// # Safety
-    /// `window` must be a valid `AXUIElementRef` and `refcon` a valid pointer.
-    pub unsafe fn register_window_moved(
+    fn add_window_notification(
         &self,
-        pid: i32,
-        window_id: WindowId,
-        window: AXUIElementRef,
-        refcon: *mut c_void,
-    ) {
-        self.register_window_impl(
-            pid,
-            window_id,
-            window,
-            refcon,
-            kAXWindowMovedNotification,
-            false,
-        );
-    }
-
-    /// The refresh path: the old element died, so its registration records
-    /// are gone with it and the fresh element must carry its own — even
-    /// though the window id is already recorded.
-    /// # Safety
-    /// `window` must be a valid `AXUIElementRef` and `refcon` a valid pointer.
-    pub unsafe fn re_register_window_moved(
-        &self,
-        pid: i32,
-        window_id: WindowId,
-        window: AXUIElementRef,
-        refcon: *mut c_void,
-    ) {
-        self.register_window_impl(
-            pid,
-            window_id,
-            window,
-            refcon,
-            kAXWindowMovedNotification,
-            true,
-        );
-    }
-
-    /// Register a kAXUIElementDestroyedNotification on a specific window
-    /// element (once per (observer, window id); see `register_window_moved`).
-    /// This fires when the window is closed, allowing the daemon to re-layout.
-    /// # Safety
-    /// `window` must be a valid `AXUIElementRef` and `refcon` a valid pointer.
-    pub unsafe fn register_window_destroyed(
-        &self,
-        pid: i32,
-        window_id: WindowId,
-        window: AXUIElementRef,
-        refcon: *mut c_void,
-    ) {
-        self.register_window_impl(
-            pid,
-            window_id,
-            window,
-            refcon,
-            kAXUIElementDestroyedNotification,
-            false,
-        );
-    }
-
-    /// # Safety
-    /// `window` must be a valid `AXUIElementRef` and `refcon` a valid pointer.
-    pub unsafe fn re_register_window_destroyed(
-        &self,
-        pid: i32,
-        window_id: WindowId,
-        window: AXUIElementRef,
-        refcon: *mut c_void,
-    ) {
-        self.register_window_impl(
-            pid,
-            window_id,
-            window,
-            refcon,
-            kAXUIElementDestroyedNotification,
-            true,
-        );
-    }
-
-    unsafe fn register_window_impl(
-        &self,
-        pid: i32,
-        window_id: WindowId,
-        window: AXUIElementRef,
-        refcon: *mut c_void,
+        observer: &Self::Observer,
+        element: &Self::Element,
         notification: &'static str,
-        force: bool,
-    ) {
-        let Some(registered) = self.observers.get(&pid) else {
+        refcon: *mut c_void,
+    ) -> AddNotificationOutcome {
+        let name = cf_intern::intern(notification);
+        let err = unsafe {
+            AXObserverAddNotification(observer.observer.ptr(), element.ptr(), name, refcon)
+        };
+        AddNotificationOutcome::from_ax_error(err)
+    }
+
+    fn elements_equal(&self, a: &Self::Element, b: &Self::Element) -> bool {
+        unsafe { CFEqual(a.ptr().as_cf_type(), b.ptr().as_cf_type()) != 0 }
+    }
+}
+
+struct RegisteredObserver<O> {
+    observer: O,
+    attached_at: Instant,
+    registered: HashSet<(WindowId, &'static str)>,
+    generation: u64,
+}
+
+type CachedElement<E> = (E, i32, WindowClass);
+
+struct ObservationState<B: AxObserverBackend> {
+    observers: HashMap<i32, RegisteredObserver<B::Observer>>,
+    elements: HashMap<WindowId, CachedElement<B::Element>>,
+    next_generation: u64,
+}
+
+fn clear_window_registrations(
+    registered: &mut HashSet<(WindowId, &'static str)>,
+    window_id: WindowId,
+) {
+    for notif in WINDOW_NOTIFICATIONS {
+        registered.remove(&(window_id, notif));
+    }
+}
+
+/// Heap-pinned observation core shared between the `AXObserver` callback and
+/// `MacOsAdapter` via `WindowObservation`. Never hold a `RefCell` borrow across
+/// `backend` FFI calls or `event_callback` invocations.
+pub(crate) struct ObservationCore<B: AxObserverBackend> {
+    backend: B,
+    state: RefCell<ObservationState<B>>,
+    event_callback: Box<dyn Fn(DaemonEvent) + Send>,
+}
+
+impl<B: AxObserverBackend> ObservationCore<B> {
+    /// Allocate on the heap so `refcon` pointers handed to AX remain valid
+    /// regardless of where the owning `WindowObservation` moves.
+    pub(crate) fn new(backend: B, event_callback: Box<dyn Fn(DaemonEvent) + Send>) -> Box<Self> {
+        Box::new(Self {
+            backend,
+            state: RefCell::new(ObservationState {
+                observers: HashMap::new(),
+                elements: HashMap::new(),
+                next_generation: 1,
+            }),
+            event_callback,
+        })
+    }
+
+    fn refcon(&self) -> *mut c_void {
+        self as *const Self as *mut c_void
+    }
+
+    pub(crate) fn emit(&self, event: DaemonEvent) {
+        (self.event_callback)(event);
+    }
+
+    pub(crate) fn attach_app(&self, pid: i32) {
+        self.attach_app_at(pid, Instant::now());
+    }
+
+    /// Build a replacement observer first, then swap it in and destroy the old
+    /// one. Does not re-enroll pre-existing cached elements: wake resync calls
+    /// `attach_app` while cached refs are stale, then immediately polls.
+    pub(crate) fn attach_app_at(&self, pid: i32, now: Instant) {
+        let Some(new_obs) = self.backend.create_observer(pid, self.refcon()) else {
             return;
         };
-        {
-            let mut seen = registered.registered.borrow_mut();
-            if !force && seen.contains(&(window_id, notification)) {
-                return;
-            }
-            seen.insert((window_id, notification));
-        }
-        let name = CFString::new(notification);
-        let err = AXObserverAddNotification(
-            registered.observer.ptr(),
-            window,
-            name.as_concrete_TypeRef(),
-            refcon,
-        );
-        if err != kAXErrorSuccess && err != kAXErrorNotificationAlreadyRegistered {
-            log::warn!(
-                "register {} failed for pid {} window {}: {}",
-                notification,
+        let old_obs = {
+            let mut state = self.state.borrow_mut();
+            let generation = state.next_generation;
+            state.next_generation += 1;
+            state.observers.insert(
                 pid,
-                window_id,
-                error_string(err)
-            );
+                RegisteredObserver {
+                    observer: new_obs,
+                    attached_at: now,
+                    registered: HashSet::new(),
+                    generation,
+                },
+            )
+        };
+        if let Some(old) = old_obs {
+            self.backend.destroy_observer(old.observer);
+            log::info!("Detached AXObserver for pid {}", pid);
         }
     }
 
-    pub fn detach(&mut self, pid: i32) {
-        self.detach_locked(pid);
+    pub(crate) fn detach_app(&self, pid: i32) {
+        let old_obs = self.state.borrow_mut().observers.remove(&pid);
+        if let Some(old) = old_obs {
+            self.backend.destroy_observer(old.observer);
+            log::info!("Detached AXObserver for pid {}", pid);
+        }
     }
 
-    /// Every pid with an attached observer — the dead-pid sweep's suspect
-    /// set. An observer whose app quit without delivering the termination
-    /// notification is a stranded `AXObserverRef` + app element + retained
-    /// runloop source, and its callback can never fire again, so only this
-    /// diff can retire it.
-    pub fn observed_pids(&self) -> Vec<i32> {
-        self.observers.keys().copied().collect()
+    /// Every pid with an attached observer — the dead-pid sweep's suspect set.
+    pub(crate) fn observed_pids(&self) -> Vec<i32> {
+        self.state.borrow().observers.keys().copied().collect()
     }
 
-    /// Replace observers attached longer than `older_than`, re-attaching
-    /// each through `attach` (which builds the replacement before tearing
-    /// the old one down — a failed rebuild keeps the old observer running).
-    /// The replacement resets both the AX-side per-registration records and
-    /// the per-observer `registered` set, so long window churn between
-    /// sleep events no longer grows the observer unboundedly. The pid's
-    /// next poll re-registers each listed window once under the new
-    /// observer.
-    pub fn refresh_aged(&mut self, ctx: &ObserverContext, older_than: Duration) {
-        let aged: Vec<i32> = self
-            .observers
-            .iter()
-            .filter(|(_, registered)| registered.attached_at.elapsed() >= older_than)
-            .map(|(&pid, _)| pid)
-            .collect();
+    pub(crate) fn refresh_aged(&self, older_than: Duration) {
+        self.refresh_aged_at(Instant::now(), older_than);
+    }
+
+    /// Replace observers attached at least `older_than` ago, keeping the old
+    /// observer intact on rebuild failure and immediately re-enrolling all
+    /// cached windows for `pid` on the fresh observer.
+    pub(crate) fn refresh_aged_at(&self, now: Instant, older_than: Duration) {
+        let aged: Vec<i32> = {
+            let state = self.state.borrow();
+            state
+                .observers
+                .iter()
+                .filter(|(_, obs)| now.saturating_duration_since(obs.attached_at) >= older_than)
+                .map(|(&pid, _)| pid)
+                .collect()
+        };
+
         for pid in aged {
             log::info!(
-                "Refreshing observer for pid {} (attached > {:?}, AX record bound)",
+                "Refreshing observer for pid {} (attached >= {:?}, AX record bound)",
                 pid,
                 older_than
             );
-            self.attach(pid, ctx);
+            let Some(new_obs) = self.backend.create_observer(pid, self.refcon()) else {
+                continue;
+            };
+            let (old_obs, cached_windows) = {
+                let mut state = self.state.borrow_mut();
+                let generation = state.next_generation;
+                state.next_generation += 1;
+                let old_obs = state.observers.insert(
+                    pid,
+                    RegisteredObserver {
+                        observer: new_obs,
+                        attached_at: now,
+                        registered: HashSet::new(),
+                        generation,
+                    },
+                );
+                let cached_windows: Vec<(WindowId, B::Element)> = state
+                    .elements
+                    .iter()
+                    .filter(|(_, (_, p, _))| *p == pid)
+                    .map(|(&wid, (elem, _, _))| (wid, elem.clone()))
+                    .collect();
+                (old_obs, cached_windows)
+            };
+            if let Some(old) = old_obs {
+                self.backend.destroy_observer(old.observer);
+            }
+            for (wid, elem) in cached_windows {
+                self.enroll_notifications(pid, wid, &elem);
+            }
+        }
+    }
+
+    pub(crate) fn cached_element(&self, window_id: WindowId) -> Option<(B::Element, i32)> {
+        self.state
+            .borrow()
+            .elements
+            .get(&window_id)
+            .map(|(elem, pid, _)| (elem.clone(), *pid))
+    }
+
+    pub(crate) fn cached_class(&self, window_id: WindowId) -> Option<WindowClass> {
+        self.state
+            .borrow()
+            .elements
+            .get(&window_id)
+            .map(|(_, _, class)| *class)
+    }
+
+    pub(crate) fn cached_class_for_pid(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+    ) -> Option<WindowClass> {
+        self.state
+            .borrow()
+            .elements
+            .get(&window_id)
+            .and_then(|(_, cached_pid, class)| (*cached_pid == pid).then_some(*class))
+    }
+
+    pub(crate) fn window_ids_for_pid(&self, pid: i32) -> Vec<WindowId> {
+        self.state
+            .borrow()
+            .elements
+            .iter()
+            .filter_map(|(&wid, &(_, p, _))| if p == pid { Some(wid) } else { None })
+            .collect()
+    }
+
+    pub(crate) fn find_window_id_by_element(&self, element: &B::Element) -> Option<WindowId> {
+        let snapshot: Vec<(WindowId, B::Element)> = {
+            let state = self.state.borrow();
+            state
+                .elements
+                .iter()
+                .map(|(&wid, (cached_elem, _, _))| (wid, cached_elem.clone()))
+                .collect()
+        };
+        for (wid, cached_elem) in snapshot {
+            if self.backend.elements_equal(&cached_elem, element) {
+                return Some(wid);
+            }
+        }
+        None
+    }
+
+    /// Cache/update `(element, pid, class)` (preserving existing class for the
+    /// same pid and clearing prior pid records if pid changed) and enroll any
+    /// unsettled notifications among `WINDOW_NOTIFICATIONS`.
+    pub(crate) fn observe_window(
+        &self,
+        window_id: WindowId,
+        element: B::Element,
+        pid: i32,
+        class: WindowClass,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            let effective_class = match state.elements.get(&window_id) {
+                Some((_, old_pid, old_class)) if *old_pid == pid => *old_class,
+                Some(_) => {
+                    clear_records_for_window(&mut state, window_id, Some(pid));
+                    class
+                }
+                None => class,
+            };
+            state
+                .elements
+                .insert(window_id, (element.clone(), pid, effective_class));
+        }
+        self.enroll_notifications(pid, window_id, &element);
+    }
+
+    /// Cache a newly created window element, clearing any prior registration
+    /// records for `window_id`, and enroll all 4 notifications.
+    pub(crate) fn observe_fresh_window(
+        &self,
+        window_id: WindowId,
+        element: B::Element,
+        pid: i32,
+        class: WindowClass,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            clear_records_for_window(&mut state, window_id, Some(pid));
+            state
+                .elements
+                .insert(window_id, (element.clone(), pid, class));
+        }
+        self.enroll_notifications(pid, window_id, &element);
+    }
+
+    /// Handle a `kAXWindowCreatedNotification` element: cache + enroll all 4
+    /// notifications, then emit `DaemonEvent::WindowCreated` with no borrow held.
+    pub(crate) fn on_window_created_element(
+        &self,
+        window_id: WindowId,
+        element: B::Element,
+        pid: i32,
+        class: WindowClass,
+    ) {
+        self.observe_fresh_window(window_id, element, pid, class);
+        self.emit(DaemonEvent::WindowCreated(window_id, pid));
+    }
+
+    /// Replace a stale cached element while preserving its first-classification-wins
+    /// `WindowClass` (calling `fallback_class` only when absent), clearing old
+    /// registration records and enrolling all 4 notifications on the new element.
+    pub(crate) fn replace_window_element<F>(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+        element: B::Element,
+        fallback_class: F,
+    ) -> WindowClass
+    where
+        F: FnOnce() -> WindowClass,
+    {
+        let existing_class = self
+            .state
+            .borrow()
+            .elements
+            .get(&window_id)
+            .map(|(_, _, c)| *c);
+        let class = existing_class.unwrap_or_else(fallback_class);
+        {
+            let mut state = self.state.borrow_mut();
+            clear_records_for_window(&mut state, window_id, Some(pid));
+            state
+                .elements
+                .insert(window_id, (element.clone(), pid, class));
+        }
+        self.enroll_notifications(pid, window_id, &element);
+        class
+    }
+
+    /// Atomically remove `window_id` from the element cache and clear its
+    /// dedupe records without issuing `AXObserverRemoveNotification` (ADR-0010).
+    pub(crate) fn retire_window(&self, window_id: WindowId) {
+        let mut state = self.state.borrow_mut();
+        clear_records_for_window(&mut state, window_id, None);
+    }
+
+    /// Release all cached elements for `pid` and clear its observer's
+    /// registration records, returning the eviction count.
+    pub(crate) fn retire_pid(&self, pid: i32) -> usize {
+        let mut state = self.state.borrow_mut();
+        let mut evicted = 0usize;
+        state.elements.retain(|_, (_, p, _)| {
+            if *p == pid {
+                evicted += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(obs) = state.observers.get_mut(&pid) {
+            obs.registered.clear();
+        }
+        evicted
+    }
+
+    /// Evict every cached element not in `keep` and clear its registration
+    /// records from its observer, returning the eviction count.
+    pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
+        let mut state = self.state.borrow_mut();
+        let mut evicted: Vec<(WindowId, i32)> = Vec::new();
+        state.elements.retain(|&wid, (_, pid, _)| {
+            if keep.contains(&wid) {
+                true
+            } else {
+                evicted.push((wid, *pid));
+                false
+            }
+        });
+        let count = evicted.len();
+        for (wid, pid) in evicted {
+            if let Some(obs) = state.observers.get_mut(&pid) {
+                clear_window_registrations(&mut obs.registered, wid);
+            }
+        }
+        count
+    }
+
+    fn enroll_notifications(&self, pid: i32, window_id: WindowId, element: &B::Element) {
+        let (observer, generation, pending): (B::Observer, u64, Vec<&'static str>) = {
+            let state = self.state.borrow();
+            let Some(obs) = state.observers.get(&pid) else {
+                return;
+            };
+            let pending: Vec<&'static str> = WINDOW_NOTIFICATIONS
+                .iter()
+                .copied()
+                .filter(|&notif| !obs.registered.contains(&(window_id, notif)))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            (obs.observer.clone(), obs.generation, pending)
+        };
+
+        let refcon = self.refcon();
+        let mut terminal = Vec::new();
+        for notif in pending {
+            let outcome = self
+                .backend
+                .add_window_notification(&observer, element, notif, refcon);
+            if outcome.is_terminal() {
+                terminal.push(notif);
+            } else if let AddNotificationOutcome::Retryable(err) = outcome {
+                if notif == kAXUIElementDestroyedNotification {
+                    log::warn!(
+                        "register {} failed for pid {} window {}: {}",
+                        notif,
+                        pid,
+                        window_id,
+                        error_string(err)
+                    );
+                } else {
+                    log::debug!(
+                        "register {} skipped for pid {} window {}: {}",
+                        notif,
+                        pid,
+                        window_id,
+                        error_string(err)
+                    );
+                }
+            }
+        }
+
+        if !terminal.is_empty() {
+            let mut state = self.state.borrow_mut();
+            if let Some(obs) = state.observers.get_mut(&pid) {
+                if obs.generation == generation {
+                    for notif in terminal {
+                        obs.registered.insert((window_id, notif));
+                    }
+                }
+            }
         }
     }
 }
 
+fn clear_records_for_window<B: AxObserverBackend>(
+    state: &mut ObservationState<B>,
+    window_id: WindowId,
+    target_pid: Option<i32>,
+) {
+    if let Some((_, old_pid, _)) = state.elements.remove(&window_id) {
+        if let Some(old_obs) = state.observers.get_mut(&old_pid) {
+            clear_window_registrations(&mut old_obs.registered, window_id);
+        }
+    } else {
+        for obs in state.observers.values_mut() {
+            clear_window_registrations(&mut obs.registered, window_id);
+        }
+    }
+    if let Some(pid) = target_pid {
+        if let Some(obs) = state.observers.get_mut(&pid) {
+            clear_window_registrations(&mut obs.registered, window_id);
+        }
+    }
+}
+
+impl<B: AxObserverBackend> Drop for ObservationCore<B> {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        state.elements.clear();
+        let observers: Vec<_> = state.observers.drain().map(|(_, obs)| obs).collect();
+        for obs in observers {
+            self.backend.destroy_observer(obs.observer);
+        }
+    }
+}
+
+/// Unified macOS Accessibility observation owner: per-app `AXObserver`s,
+/// uniform per-window notification enrollment/dedupe, cached window elements,
+/// atomic retirement without `AXObserverRemoveNotification` (ADR-0010), and
+/// age-bounded observer renewal.
+pub struct WindowObservation {
+    core: Box<ObservationCore<MacOsObserverBackend>>,
+}
+
+impl WindowObservation {
+    pub fn new(event_callback: Box<dyn Fn(DaemonEvent) + Send>) -> Self {
+        Self {
+            core: ObservationCore::new(MacOsObserverBackend, event_callback),
+        }
+    }
+
+    pub fn attach_app(&self, pid: i32) {
+        self.core.attach_app(pid);
+    }
+
+    pub fn detach_app(&self, pid: i32) {
+        self.core.detach_app(pid);
+    }
+
+    pub fn observed_pids(&self) -> Vec<i32> {
+        self.core.observed_pids()
+    }
+
+    pub fn refresh_aged(&self, older_than: Duration) {
+        self.core.refresh_aged(older_than);
+    }
+
+    pub(crate) fn cached_element(
+        &self,
+        window_id: WindowId,
+    ) -> Option<(CFRef<AXUIElementRef>, i32)> {
+        self.core.cached_element(window_id)
+    }
+
+    pub(crate) fn cached_class(&self, window_id: WindowId) -> Option<WindowClass> {
+        self.core.cached_class(window_id)
+    }
+
+    pub(crate) fn cached_class_for_pid(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+    ) -> Option<WindowClass> {
+        self.core.cached_class_for_pid(window_id, pid)
+    }
+
+    pub(crate) fn observe_window(
+        &self,
+        window_id: WindowId,
+        element: CFRef<AXUIElementRef>,
+        pid: i32,
+        class: WindowClass,
+    ) {
+        self.core.observe_window(window_id, element, pid, class);
+    }
+
+    pub(crate) fn replace_window_element<F>(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+        element: CFRef<AXUIElementRef>,
+        fallback_class: F,
+    ) -> WindowClass
+    where
+        F: FnOnce() -> WindowClass,
+    {
+        self.core
+            .replace_window_element(window_id, pid, element, fallback_class)
+    }
+
+    pub(crate) fn retire_window(&self, window_id: WindowId) {
+        self.core.retire_window(window_id);
+    }
+
+    pub(crate) fn retire_pid(&self, pid: i32) -> usize {
+        self.core.retire_pid(pid)
+    }
+
+    pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
+        self.core.prune_untracked(keep)
+    }
+}
+
 unsafe extern "C" fn observer_callback(
-    observer: AXObserverRef,
+    _observer: AXObserverRef,
     element: AXUIElementRef,
     notification: CFStringRef,
     refcon: *mut c_void,
 ) {
-    let ctx = &*(refcon as *const ObserverContext);
+    let core = &*(refcon as *const ObservationCore<MacOsObserverBackend>);
 
     if notification.is_null() {
         return;
@@ -498,37 +746,30 @@ unsafe extern "C" fn observer_callback(
     AXUIElementGetPid(element, &mut pid);
 
     // Handle kAXUIElementDestroyedNotification early — the element is dead
-    // so ax_window_id_from_element will fail. Fall back to cache lookup by
+    // so ax_window_id_from_element may fail. Fall back to cache lookup by
     // element pointer.
     if notif_str.as_str() == kAXUIElementDestroyedNotification {
         let window_id = match ax_element::ax_window_id_from_element(element) {
             Some(id) => id,
-            None => match ctx.find_window_id_by_element(element) {
+            None => match CFRef::from_get(element)
+                .and_then(|owned| core.find_window_id_by_element(&owned))
+            {
                 Some(id) => id,
                 None => {
-                    // The reliable window id is unknowable (stale ref /
-                    // CFEqual mismatch), but the pid tells us which app
-                    // reported the death. Probe that pid's listing and
-                    // untrack whatever tracked window of it is now
-                    // unlisted — a dropped warning here used to strand
-                    // the dead window in the tree until the 10s write-
-                    // path grace (or forever, if no layout ever ran).
                     log::warn!("WindowDestroyed: unknown element, probing pid {}", pid);
-                    ctx.call_event(DaemonEvent::UnknownWindowDestroyed(pid));
+                    core.emit(DaemonEvent::UnknownWindowDestroyed(pid));
                     return;
                 }
             },
         };
         log::debug!("WindowDestroyed: {}", window_id);
-        // The removed CFRef releases itself.
-        unsafe { ctx.cache_mut() }.remove(&window_id);
-        ctx.call_event(DaemonEvent::WindowDestroyed(window_id));
+        core.retire_window(window_id);
+        core.emit(DaemonEvent::WindowDestroyed(window_id));
         return;
     }
 
     // App-level hide/show (Cmd-H) fires on the application element, not a
-    // window — there is no window id to extract. Stop tracking all of the
-    // app's windows and retile them when the app is shown again.
+    // window — there is no window id to extract.
     #[allow(non_upper_case_globals)]
     if notif_str.as_str() == kAXApplicationHiddenNotification
         || notif_str.as_str() == kAXApplicationShownNotification
@@ -539,8 +780,8 @@ unsafe extern "C" fn observer_callback(
             if hidden { "AppHidden" } else { "AppShown" },
             pid
         );
-        for window_id in ctx.window_ids_for_pid(pid) {
-            ctx.call_event(if hidden {
+        for window_id in core.window_ids_for_pid(pid) {
+            core.emit(if hidden {
                 DaemonEvent::WindowHidden(window_id)
             } else {
                 DaemonEvent::WindowShown(window_id)
@@ -560,9 +801,6 @@ unsafe extern "C" fn observer_callback(
     #[allow(non_upper_case_globals)]
     match notif_str.as_str() {
         kAXWindowCreatedNotification => {
-            // Classify, don't drop: Sheets and unknowns return at the gate
-            // exactly as the old binary check did; everything else is
-            // cached + observed + evented, and the class rides the cache.
             let class = WindowClass::apply_level_gate(
                 ax_element::classify(element),
                 cg_window_level::window_level(window_id),
@@ -577,111 +815,29 @@ unsafe extern "C" fn observer_callback(
                 return;
             }
             log::debug!("WindowCreated: {} pid={} class={:?}", window_id, pid, class);
-            // Get-rule borrow from the notification: retain it into
-            // ownership for the cache. The fresh element releases the
-            // previous cache entry when insert overwrites it.
             if let Some(owned) = CFRef::from_get(element) {
                 ax_element::apply_messaging_timeout(owned.ptr());
-                ctx.cache_insert(window_id, owned, pid, class);
+                core.on_window_created_element(window_id, owned, pid, class);
+            } else {
+                core.emit(DaemonEvent::WindowCreated(window_id, pid));
             }
-
-            // Register per-window notifications directly, NOT through the
-            // registry's dedupe set: this C callback holds only the
-            // ObserverContext, not the registry, and the element it fired
-            // on is the freshest possible evidence of the live element —
-            // adding unconditionally here is what keeps a window whose id
-            // the poll has already recorded (a late-created, a re-created,
-            // or a refreshed element) covered. AX tolerates the duplicate
-            // the next poll makes (AlreadyRegistered); the age-bounded
-            // observer refresh bounds the accumulated records.
-            //
-            // Destroyed, so we detect when this window closes (the
-            // app-level registration does NOT fire for child windows):
-            let destroyed_name = CFString::new(kAXUIElementDestroyedNotification);
-            let add_err = AXObserverAddNotification(
-                observer,
-                element,
-                destroyed_name.as_concrete_TypeRef(),
-                refcon,
-            );
-            if add_err != kAXErrorSuccess && add_err != kAXErrorNotificationAlreadyRegistered {
-                log::warn!(
-                    "Failed to register kAXUIElementDestroyedNotification on window {}: {}",
-                    window_id,
-                    error_string(add_err)
-                );
-            }
-
-            // Moved, so we detect drags for swap-on-hold and snap-back:
-            let moved_name = CFString::new(kAXWindowMovedNotification);
-            let moved_err = AXObserverAddNotification(
-                observer,
-                element,
-                moved_name.as_concrete_TypeRef(),
-                refcon,
-            );
-            if moved_err != kAXErrorSuccess && moved_err != kAXErrorNotificationAlreadyRegistered {
-                log::debug!(
-                    "kAXWindowMovedNotification registration skipped for window {}: {}",
-                    window_id,
-                    error_string(moved_err)
-                );
-            }
-
-            // Miniaturize/restore, so a miniaturized window stops occupying
-            // tiled space and is retiled on deminiaturize:
-            let mini_name = CFString::new(kAXWindowMiniaturizedNotification);
-            let mini_err = AXObserverAddNotification(
-                observer,
-                element,
-                mini_name.as_concrete_TypeRef(),
-                refcon,
-            );
-            if mini_err != kAXErrorSuccess && mini_err != kAXErrorNotificationAlreadyRegistered {
-                log::debug!(
-                    "kAXWindowMiniaturizedNotification registration skipped for window {}: {}",
-                    window_id,
-                    error_string(mini_err)
-                );
-            }
-            let demini_name = CFString::new(kAXWindowDeminiaturizedNotification);
-            let demini_err = AXObserverAddNotification(
-                observer,
-                element,
-                demini_name.as_concrete_TypeRef(),
-                refcon,
-            );
-            if demini_err != kAXErrorSuccess && demini_err != kAXErrorNotificationAlreadyRegistered
-            {
-                log::debug!(
-                    "kAXWindowDeminiaturizedNotification registration skipped for window {}: {}",
-                    window_id,
-                    error_string(demini_err)
-                );
-            }
-
-            ctx.call_event(DaemonEvent::WindowCreated(window_id, pid));
         }
         kAXFocusedWindowChangedNotification => {
             log::debug!("WindowFocused: {}", window_id);
-            ctx.call_event(DaemonEvent::WindowFocused(window_id));
+            core.emit(DaemonEvent::WindowFocused(window_id));
         }
         kAXWindowMovedNotification => {
-            if let Some(rect) = unsafe { crate::macos::ax_element::get_window_rect(element) } {
-                // The full rect travels with the event: the drag gesture
-                // wants position, the displacement note wants size drift
-                // too — one read serves both, and the handler does not
-                // re-read the same rect through the cache.
-                ctx.call_event(DaemonEvent::WindowMoved(window_id, rect));
+            if let Some(rect) = unsafe { ax_element::get_window_rect(element) } {
+                core.emit(DaemonEvent::WindowMoved(window_id, rect));
             }
         }
         kAXWindowMiniaturizedNotification => {
             log::debug!("WindowHidden (miniaturized): {}", window_id);
-            ctx.call_event(DaemonEvent::WindowHidden(window_id));
+            core.emit(DaemonEvent::WindowHidden(window_id));
         }
         kAXWindowDeminiaturizedNotification => {
             log::debug!("WindowShown (deminiaturized): {}", window_id);
-            ctx.call_event(DaemonEvent::WindowShown(window_id));
+            core.emit(DaemonEvent::WindowShown(window_id));
         }
         _ => {}
     }
@@ -690,16 +846,391 @@ unsafe extern "C" fn observer_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
 
-    #[test]
-    fn registry_new_is_empty() {
-        let registry = ObserverRegistry::new();
-        assert!(registry.observers.is_empty());
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FakeObserver(u64);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FakeElement(u64);
+
+    struct FakeBackendState {
+        next_observer_id: u64,
+        create_results: VecDeque<bool>,
+        add_results: HashMap<(u64, u64, &'static str), VecDeque<AddNotificationOutcome>>,
+        created_observers: Vec<(i32, u64)>,
+        destroyed_observers: Vec<u64>,
+        add_calls: Vec<(u64, u64, &'static str)>,
+    }
+
+    impl FakeBackendState {
+        fn new() -> Self {
+            Self {
+                next_observer_id: 1,
+                create_results: VecDeque::new(),
+                add_results: HashMap::new(),
+                created_observers: Vec::new(),
+                destroyed_observers: Vec::new(),
+                add_calls: Vec::new(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeBackend {
+        inner: Rc<RefCell<FakeBackendState>>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            Self {
+                inner: Rc::new(RefCell::new(FakeBackendState::new())),
+            }
+        }
+
+        fn state(&self) -> std::cell::Ref<'_, FakeBackendState> {
+            self.inner.borrow()
+        }
+
+        fn state_mut(&self) -> std::cell::RefMut<'_, FakeBackendState> {
+            self.inner.borrow_mut()
+        }
+    }
+
+    impl AxObserverBackend for FakeBackend {
+        type Observer = FakeObserver;
+        type Element = FakeElement;
+
+        fn create_observer(&self, pid: i32, _refcon: *mut c_void) -> Option<Self::Observer> {
+            let mut st = self.inner.borrow_mut();
+            let succeed = st.create_results.pop_front().unwrap_or(true);
+            if !succeed {
+                return None;
+            }
+            let id = st.next_observer_id;
+            st.next_observer_id += 1;
+            st.created_observers.push((pid, id));
+            Some(FakeObserver(id))
+        }
+
+        fn destroy_observer(&self, observer: Self::Observer) {
+            self.inner.borrow_mut().destroyed_observers.push(observer.0);
+        }
+
+        fn add_window_notification(
+            &self,
+            observer: &Self::Observer,
+            element: &Self::Element,
+            notification: &'static str,
+            _refcon: *mut c_void,
+        ) -> AddNotificationOutcome {
+            let mut st = self.inner.borrow_mut();
+            st.add_calls.push((observer.0, element.0, notification));
+            st.add_results
+                .get_mut(&(observer.0, element.0, notification))
+                .and_then(|q| q.pop_front())
+                .unwrap_or(AddNotificationOutcome::Settled)
+        }
+
+        fn elements_equal(&self, a: &Self::Element, b: &Self::Element) -> bool {
+            a.0 == b.0
+        }
+    }
+
+    type EventLog = std::sync::Arc<std::sync::Mutex<Vec<DaemonEvent>>>;
+
+    fn make_test_core() -> (Box<ObservationCore<FakeBackend>>, FakeBackend, EventLog) {
+        let backend = FakeBackend::new();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = std::sync::Arc::clone(&events);
+        let core = ObservationCore::new(
+            backend.clone(),
+            Box::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            }),
+        );
+        (core, backend, events)
     }
 
     #[test]
-    fn app_pid_stored_as_i32() {
-        let pid: i32 = 12345;
-        assert_eq!(pid, 12345);
+    fn observe_window_enrolls_all_four_notifications_and_dedupes_repeats() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(
+                backend.state().add_calls.contains(&(1, 1, notif)),
+                "expected notification {notif}"
+            );
+        }
+
+        // Duplicate observe_window makes zero additional AX calls.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+    }
+
+    #[test]
+    fn on_window_created_element_followed_by_poll_makes_zero_duplicate_ax_calls() {
+        let (core, backend, events) = make_test_core();
+        core.attach_app(42);
+
+        core.on_window_created_element(100, FakeElement(10), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [DaemonEvent::WindowCreated(100, 42)]
+        ));
+
+        // Subsequent 2s poll hits the same window: zero duplicate add calls.
+        core.observe_window(100, FakeElement(11), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+        assert_eq!(core.cached_element(100), Some((FakeElement(11), 42)));
+    }
+
+    #[test]
+    fn retryable_error_retries_whereas_unsupported_stays_settled() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+
+        backend
+            .state_mut()
+            .add_results
+            .entry((1, 1, kAXWindowMovedNotification))
+            .or_default()
+            .push_back(AddNotificationOutcome::Retryable(kAXErrorCannotComplete));
+        backend
+            .state_mut()
+            .add_results
+            .entry((1, 1, kAXWindowMiniaturizedNotification))
+            .or_default()
+            .push_back(AddNotificationOutcome::Unsupported);
+
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        // Next poll retries ONLY the retryable Moved notification, never Unsupported.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 5);
+        assert_eq!(
+            backend.state().add_calls[4],
+            (1, 1, kAXWindowMovedNotification)
+        );
+
+        // Once settled, a third poll makes zero calls.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 5);
+    }
+
+    #[test]
+    fn replace_window_element_preserves_class_clears_dedupe_and_enrolls_all_four() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Dialog);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        let fallback_called = Cell::new(false);
+        let class = core.replace_window_element(100, 42, FakeElement(2), || {
+            fallback_called.set(true);
+            WindowClass::Standard
+        });
+
+        assert_eq!(class, WindowClass::Dialog, "first-classification-wins");
+        assert!(
+            !fallback_called.get(),
+            "cached class skips fallback closure"
+        );
+        assert_eq!(core.cached_class(100), Some(WindowClass::Dialog));
+        assert_eq!(core.cached_element(100), Some((FakeElement(2), 42)));
+        assert_eq!(
+            backend.state().add_calls.len(),
+            8,
+            "fresh element re-enrolls all 4 notifications"
+        );
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(backend.state().add_calls[4..].contains(&(1, 2, notif)));
+        }
+    }
+
+    #[test]
+    fn retire_window_clears_cache_and_dedupe_so_recycled_id_reenrolls() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        core.retire_window(100);
+        assert!(core.cached_element(100).is_none());
+        assert!(core.cached_class(100).is_none());
+
+        // Recycled window ID re-enrolls all 4 notifications cleanly.
+        core.observe_window(100, FakeElement(2), 42, WindowClass::Floating);
+        assert_eq!(backend.state().add_calls.len(), 8);
+        assert_eq!(core.cached_class(100), Some(WindowClass::Floating));
+    }
+
+    #[test]
+    fn prune_untracked_clears_cache_and_dedupe_for_evicted_only() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        core.observe_window(200, FakeElement(2), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+
+        let keep: HashSet<WindowId> = [100].into_iter().collect();
+        assert_eq!(core.prune_untracked(&keep), 1);
+        assert!(core.cached_element(100).is_some());
+        assert!(core.cached_element(200).is_none());
+
+        // Tracked 100 stays deduped (0 calls); pruned 200 re-enrolls all 4.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+        core.observe_window(200, FakeElement(3), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 12);
+    }
+
+    #[test]
+    fn retire_pid_clears_cached_elements_and_dedupe_for_that_pid_only() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.attach_app(77);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        core.observe_window(200, FakeElement(2), 77, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+
+        assert_eq!(core.retire_pid(42), 1);
+        assert!(core.cached_element(100).is_none());
+        assert!(core.cached_element(200).is_some());
+
+        // Pid 77 stays deduped (0 calls); pid 42 re-enrolls all 4.
+        core.observe_window(200, FakeElement(2), 77, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+        core.observe_window(100, FakeElement(3), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 12);
+    }
+
+    #[test]
+    fn refresh_aged_at_replaces_observer_destroys_old_and_reenrolls_cached_windows() {
+        let (core, backend, _events) = make_test_core();
+        let t0 = Instant::now();
+        core.attach_app_at(42, t0);
+        core.attach_app_at(77, t0 + Duration::from_secs(600));
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        core.observe_window(200, FakeElement(2), 77, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+
+        let now = t0 + Duration::from_secs(15 * 60);
+        core.refresh_aged_at(now, Duration::from_secs(15 * 60));
+
+        // Only pid 42 (observer 1) was aged; replaced by observer 3 and destroyed.
+        assert_eq!(backend.state().destroyed_observers, vec![1]);
+        assert_eq!(
+            backend.state().created_observers,
+            vec![(42, 1), (77, 2), (42, 3)]
+        );
+        // Window 100 was immediately re-enrolled (all 4 notifications) on observer 3.
+        assert_eq!(backend.state().add_calls.len(), 12);
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(backend.state().add_calls[8..].contains(&(3, 1, notif)));
+        }
+
+        // Subsequent poll makes zero duplicate calls on observer 3 or 2.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        core.observe_window(200, FakeElement(2), 77, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 12);
+    }
+
+    #[test]
+    fn refresh_aged_at_keeps_old_observer_and_dedupe_when_rebuild_fails() {
+        let (core, backend, _events) = make_test_core();
+        let t0 = Instant::now();
+        core.attach_app_at(42, t0);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        backend.state_mut().create_results.push_back(false);
+        let now = t0 + Duration::from_secs(15 * 60);
+        core.refresh_aged_at(now, Duration::from_secs(15 * 60));
+
+        assert!(
+            backend.state().destroyed_observers.is_empty(),
+            "old observer stays attached on rebuild failure"
+        );
+        assert_eq!(core.observed_pids(), vec![42]);
+        // Dedupe records on observer 1 are preserved.
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+    }
+
+    #[test]
+    fn attach_app_replaces_observer_without_reenrolling_preexisting_elements() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        // Wake-resync contract: attach_app replaces observer without touching
+        // stale pre-sleep cached elements; subsequent poll enrolls fresh refs.
+        core.attach_app(42);
+        assert_eq!(backend.state().destroyed_observers, vec![1]);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        core.observe_window(100, FakeElement(2), 42, WindowClass::Standard);
+        assert_eq!(backend.state().add_calls.len(), 8);
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(backend.state().add_calls[4..].contains(&(2, 2, notif)));
+        }
+    }
+
+    #[test]
+    fn observe_window_across_pid_change_updates_class_and_resets_dedupe() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.attach_app(77);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Dialog);
+        assert_eq!(
+            core.cached_class_for_pid(100, 42),
+            Some(WindowClass::Dialog)
+        );
+        assert_eq!(core.cached_class_for_pid(100, 77), None);
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        // Recycled window_id owned by a different pid updates class, clears
+        // old pid's dedupe, and enrolls all 4 on the new pid's observer.
+        core.observe_window(100, FakeElement(2), 77, WindowClass::Standard);
+        assert_eq!(
+            core.cached_class_for_pid(100, 77),
+            Some(WindowClass::Standard)
+        );
+        assert_eq!(backend.state().add_calls.len(), 8);
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(backend.state().add_calls[4..].contains(&(2, 2, notif)));
+        }
+
+        // Moving back to pid 42 also re-enrolls because pid 42's old dedupe
+        // records were cleared when ownership moved to pid 77.
+        core.observe_window(100, FakeElement(3), 42, WindowClass::Floating);
+        assert_eq!(backend.state().add_calls.len(), 12);
+        for notif in WINDOW_NOTIFICATIONS {
+            assert!(backend.state().add_calls[8..].contains(&(1, 3, notif)));
+        }
+    }
+
+    #[test]
+    fn dropping_observation_destroys_all_attached_observers() {
+        let (core, backend, _events) = make_test_core();
+        core.attach_app(42);
+        core.attach_app(77);
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert!(backend.state().destroyed_observers.is_empty());
+
+        drop(core);
+
+        let mut destroyed = backend.state().destroyed_observers.clone();
+        destroyed.sort_unstable();
+        assert_eq!(destroyed, vec![1, 2]);
     }
 }

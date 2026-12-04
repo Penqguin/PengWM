@@ -121,12 +121,12 @@ pub trait ObserverRegistry {
     /// an observer whose app died without a termination notification is a
     /// stranded `AXObserverRef` + app element + runloop-source retain.
     fn observed_pids(&self) -> Vec<i32>;
-    /// Replace observers attached longer than `older_than`. AX accumulates
-    /// per-registration records for an observer's lifetime (no
-    /// per-notification removal), so the tick re-attaches on an age bound —
-    /// the same replace-on-attach path the wake resync uses. The adapter owns
-    /// the mechanics; the state owns the policy (the interval), passed here
-    /// so configuration can tune it from one place later.
+    /// Replace observers attached longer than `older_than` (ADR-0010).
+    /// Window retirement omits `AXObserverRemoveNotification` RPCs to avoid
+    /// synchronous mach stalls on the event-loop thread, so the tick replaces
+    /// aged observers on a ceiling interval and immediately re-enrolls the
+    /// pid's cached windows on the fresh observer. The adapter owns the
+    /// mechanics; the state owns the policy (interval and wake-blackout gate).
     fn refresh_aged_observers(&mut self, older_than: Duration);
 }
 

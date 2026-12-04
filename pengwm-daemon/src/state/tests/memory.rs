@@ -176,3 +176,42 @@ fn tick_replaces_observers_older_than_the_age_bound() {
         "a freshly replaced observer is not re-aged"
     );
 }
+
+#[test]
+fn aged_observer_refresh_is_suppressed_while_wake_resync_pending() {
+    // Aged observer renewal must sit out the post-wake AX blackout rather
+    // than rebuilding observers or re-enrolling stale refs mid-blackout.
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.set_ax_blackout(true);
+    let mut now = std::time::Instant::now();
+    sm.on_system_woke_at(now);
+    // Run the initial wake probe so the next tick within PROBE_INTERVAL does
+    // not re-attach via `try_wake_resync` before `reconcile_aged_observers`.
+    sm.on_tick_at(now);
+    assert!(sm.wake_resync_pending(), "precondition: resync armed");
+
+    handle.age_observers_for_test(15 * 60);
+    now += std::time::Duration::from_millis(100);
+    sm.store.force_reconcile_for_test();
+    sm.on_tick_at(now);
+    assert_eq!(
+        handle.refreshes(),
+        0,
+        "aged observer refresh must not run while wake resync is pending"
+    );
+
+    // Once AX answers and the wake resync commits, aged renewal resumes.
+    handle.set_ax_blackout(false);
+    now += crate::state::blackout::WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
+    assert!(!sm.wake_resync_pending(), "resync commits once AX answers");
+
+    handle.age_observers_for_test(15 * 60);
+    sm.store.force_reconcile_for_test();
+    sm.on_tick_at(now);
+    assert_eq!(
+        handle.refreshes(),
+        1,
+        "aged observer refresh runs normally after wake resync commits"
+    );
+}

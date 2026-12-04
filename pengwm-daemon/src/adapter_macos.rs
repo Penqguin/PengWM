@@ -9,7 +9,7 @@ use crate::adapter::{
 };
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
-use crate::macos::ax_observer::{ObserverContext, ObserverRegistry as AxObserverRegistry};
+use crate::macos::ax_observer::WindowObservation;
 use crate::macos::cf_ref::CFRef;
 use crate::macos::cg_display;
 use crate::macos::cg_window_level::{self, window_cg_frame};
@@ -32,8 +32,7 @@ const AX_FULLSCREEN_ATTRIBUTE: &str = "AXFullScreen";
 const IDENTITY_TTL: Duration = Duration::from_secs(60);
 
 pub struct MacOsAdapter {
-    observer_registry: AxObserverRegistry,
-    ctx: Box<ObserverContext>,
+    observation: WindowObservation,
     /// Per-pid identity memo behind every bundle/name ask — the batched
     /// sweep ask (`app_identities`) and the per-event ask
     /// (`app_identity`) share it, so A pids cost one running-apps scan
@@ -59,8 +58,7 @@ struct IdentityMemo {
 impl MacOsAdapter {
     pub fn with_callback(callback: Box<dyn Fn(DaemonEvent) + Send>) -> Self {
         Self {
-            observer_registry: AxObserverRegistry::new(),
-            ctx: Box::new(ObserverContext::new(callback)),
+            observation: WindowObservation::new(callback),
             identities: RefCell::new(IdentityMemo {
                 entries: HashMap::new(),
             }),
@@ -130,10 +128,7 @@ impl MacOsAdapter {
     }
 
     fn cache_get_element(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
-        self.ctx
-            .cache_get()
-            .get(&window_id)
-            .map(|(elem, pid, _)| (elem.clone(), *pid))
+        self.observation.cached_element(window_id)
     }
 
     /// Search for a fresh AXUIElementRef for `window_id` by re-querying the app.
@@ -167,48 +162,32 @@ impl MacOsAdapter {
     }
 
     /// Re-resolve after a stale-element failure: re-poll the owning app,
-    /// re-cache + re-register observers on hit, evict the dead entry on miss.
-    /// Returns the fresh element for one retry.
+    /// replace the cached element + re-enroll all 4 notifications on hit,
+    /// retire the window on miss. Returns the fresh element for one retry.
     fn refresh_after_stale(&self, window_id: WindowId, pid: i32) -> Option<CFRef<AXUIElementRef>> {
         if let Some(new_elem) = self.refresh_element(window_id, pid) {
-            // First-classification-wins (Q10): a refreshed element keeps the
-            // class the window was discovered with; re-classifying here
-            // could silently flip a settled popup's cached kind.
-            let prior = self
-                .ctx
-                .cache_get()
-                .get(&window_id)
-                .map(|(_, _, c)| *c)
-                .unwrap_or_else(|| unsafe { ax_element::classify(new_elem.ptr()) });
-            self.ctx
-                .cache_insert(window_id, new_elem.clone(), pid, prior);
-            unsafe {
-                // Force: the old element died, so the fresh one must carry
-                // its own registration records.
-                self.observer_registry.re_register_window_destroyed(
-                    pid,
-                    window_id,
-                    new_elem.ptr(),
-                    &*self.ctx as *const ObserverContext as *mut c_void,
-                );
-                self.observer_registry.re_register_window_moved(
-                    pid,
-                    window_id,
-                    new_elem.ptr(),
-                    &*self.ctx as *const ObserverContext as *mut c_void,
-                );
-            }
+            // First-classification-wins (ADR-0003): `replace_window_element`
+            // keeps the cached class when present and calls the closure only
+            // if absent, then clears old dedupe records and enrolls all 4
+            // notifications on the fresh element.
+            self.observation
+                .replace_window_element(window_id, pid, new_elem.clone(), || {
+                    WindowClass::apply_level_gate(
+                        unsafe { ax_element::classify(new_elem.ptr()) },
+                        cg_window_level::window_level(window_id),
+                    )
+                });
             return Some(new_elem);
         }
         self.evict_element(window_id);
         None
     }
 
-    /// Drop a dead window's cached element (remove + release via the
-    /// `CFRef`). One eviction rule for every path — tile, hide, close, and
-    /// the trait's `forget_window` delegate.
+    /// Retire a dead window from cache and registration dedupe without
+    /// issuing `AXObserverRemoveNotification` (ADR-0010). One eviction rule
+    /// for every path — tile, hide, close, and `forget_window`.
     fn evict_element(&self, window_id: WindowId) {
-        unsafe { self.ctx.cache_mut() }.remove(&window_id);
+        self.observation.retire_window(window_id);
     }
 
     /// Position-only write with stale-element refresh. Hide never resizes:
@@ -257,14 +236,21 @@ impl MacOsAdapter {
             }
             if let Some(elem) = found {
                 log::debug!("discover_window hit {} pid {}", window_id, pid);
-                // Discovery saw the window but not its class; classify on
-                // the owned element before handing it back — through the
-                // ADR-0002 level gate, same as every other discovery path.
-                let class = WindowClass::apply_level_gate(
-                    unsafe { ax_element::classify(elem.ptr()) },
-                    cg_window_level::window_level(window_id),
-                );
-                self.ctx.cache_insert(window_id, elem.clone(), pid, class);
+                // Discovery saw the window but not its class; preserve any
+                // cached class (first-classification-wins) or classify through
+                // the ADR-0002 level gate, then cache + enroll all 4
+                // notifications immediately via `observe_window`.
+                let class = self
+                    .observation
+                    .cached_class_for_pid(window_id, pid)
+                    .unwrap_or_else(|| {
+                        WindowClass::apply_level_gate(
+                            unsafe { ax_element::classify(elem.ptr()) },
+                            cg_window_level::window_level(window_id),
+                        )
+                    });
+                self.observation
+                    .observe_window(window_id, elem.clone(), pid, class);
                 return Some((elem, pid));
             }
         }
@@ -405,7 +391,7 @@ impl MacOsAdapter {
         };
         let mut result = Vec::new();
         for (element, window_id) in windows {
-            let class = match self.cached_class(window_id) {
+            let class = match self.observation.cached_class_for_pid(window_id, pid) {
                 Some(cached) => cached,
                 None => {
                     // Fresh element on a first poll: read + level gate.
@@ -435,44 +421,14 @@ impl MacOsAdapter {
                     gated
                 }
             };
-            unsafe {
-                // Once per (observer, window id, notification): repeated
-                // registrations on every sweep allocate AX-side records with
-                // no removal call — the churn that grows the daemon at
-                // idle. The age-bounded observer refresh resets the
-                // bookkeeping. (The WindowCreated callback also registers
-                // destroyed/moved directly and does not record here — it
-                // holds only the ObserverContext, not this registry — so
-                // the first poll after a callback registration adds each
-                // notification once more; AX tolerates the duplicate with
-                // AlreadyRegistered and the age refresh bounds the records.)
-                self.observer_registry.register_window_destroyed(
-                    pid,
-                    window_id,
-                    element.ptr(),
-                    &*self.ctx as *const ObserverContext as *mut c_void,
-                );
-                self.observer_registry.register_window_moved(
-                    pid,
-                    window_id,
-                    element.ptr(),
-                    &*self.ctx as *const ObserverContext as *mut c_void,
-                );
-            }
-            // Ownership moves into the cache; overwrite releases the old ref.
-            self.ctx.cache_insert(window_id, element, pid, class);
+            // Uniform 4-notification enrollment + dedupe via `WindowObservation`:
+            // windows already enrolled on `WindowCreated` are skipped with zero
+            // duplicate AX calls; newly discovered or retryable ones enroll now.
+            self.observation
+                .observe_window(window_id, element, pid, class);
             result.push(window_id);
         }
         WindowListing::Answered(result)
-    }
-
-    /// The class the cache already holds for `window_id`, if any — the
-    /// first classification that wins and is never re-derived.
-    fn cached_class(&self, window_id: WindowId) -> Option<WindowClass> {
-        self.ctx
-            .cache_get()
-            .get(&window_id)
-            .map(|(_, _, class)| *class)
     }
 }
 
@@ -604,7 +560,7 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn window_kind(&self, window_id: WindowId) -> Option<WindowClass> {
-        self.ctx.cache_get().get(&window_id).map(|(_, _, c)| *c)
+        self.observation.cached_class(window_id)
     }
 
     fn window_title(&self, window_id: WindowId) -> Option<String> {
@@ -776,7 +732,7 @@ impl OsAdapter for MacOsAdapter {
     /// per-window untrack loop in `on_app_terminated` covers store-tracked
     /// windows; this releases what the observer cached beyond that set.
     fn forget_pid(&self, pid: i32) -> usize {
-        let evicted = self.ctx.clear_pid(pid);
+        let evicted = self.observation.retire_pid(pid);
         // The app-element memo dies with the pid too — an app relaunch
         // must never write through the dead process's element.
         self.app_elements.borrow_mut().remove(&pid);
@@ -795,7 +751,7 @@ impl OsAdapter for MacOsAdapter {
     /// windows that closed between resync and untrack) are evicted here —
     /// the funnel that gives every cached ref a release path.
     fn prune_untracked_elements(&self, keep: &std::collections::HashSet<WindowId>) -> usize {
-        let evicted = self.ctx.prune_untracked(keep);
+        let evicted = self.observation.prune_untracked(keep);
         if evicted > 0 {
             log::debug!(
                 "prune_untracked_elements: released {} element(s) not tracked by the store",
@@ -837,18 +793,18 @@ impl OsAdapter for MacOsAdapter {
 
 impl AdapterObserverRegistry for MacOsAdapter {
     fn attach_observer(&mut self, pid: i32) {
-        self.observer_registry.attach(pid, &self.ctx);
+        self.observation.attach_app(pid);
     }
 
     fn detach_observer(&mut self, pid: i32) {
-        self.observer_registry.detach(pid);
+        self.observation.detach_app(pid);
     }
 
     fn observed_pids(&self) -> Vec<i32> {
-        self.observer_registry.observed_pids()
+        self.observation.observed_pids()
     }
 
     fn refresh_aged_observers(&mut self, older_than: std::time::Duration) {
-        self.observer_registry.refresh_aged(&self.ctx, older_than);
+        self.observation.refresh_aged(older_than);
     }
 }

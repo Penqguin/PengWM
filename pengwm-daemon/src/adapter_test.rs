@@ -41,7 +41,7 @@ pub struct TestAdapter {
     pub hidden_windows: RefCell<HashSet<WindowId>>,
     pub hidden_apps: RefCell<HashSet<i32>>,
     /// The element-cache stand-in: window id → pid for every element the
-    /// "observer callback or poll" cached. Mirrors `ObserverContext`'s
+    /// "observer callback or poll" cached. Mirrors `WindowObservation`'s
     /// cache so prune/forget funnels are observable: eviction removes from
     /// here (and records it) while listings stay untouched, exactly as
     /// prod releases the ref but the app keeps its window.
@@ -170,7 +170,7 @@ impl TestAdapter {
 
     /// Replace observers attached longer than `older_than`: detach +
     /// attach each, recording the replacement count. The mechanics prod's
-    /// `ObserverRegistry::refresh_aged` performs under its AX FFI.
+    /// `WindowObservation::refresh_aged` performs under its AX FFI.
     pub fn refresh_aged_impl(&self, older_than: Duration) {
         let now = Instant::now();
         let aged: Vec<i32> = self
