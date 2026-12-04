@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.21 — Unified macOS window observation lifecycle (2026-12-04)
+
+- **Refactored: unified `WindowObservation` lifecycle.** Consolidated per-app
+  AX observers, uniform per-window notification enrollment, cached window
+  elements, stale-element replacement, retirement, and age-bounded renewal
+  behind one macOS observation owner.
+- **Improved: non-blocking window retirement (ADR-0010).** Evicting, pruning,
+  or replacing cached window elements now retires Rust registration records
+  atomically without synchronous `AXObserverRemoveNotification` mach RPCs,
+  eliminating main-thread stall risk on unresponsive apps while preserving the
+  15-minute `ObserverAgeBound` reset ceiling.
+- **Docs:** added ADR-0010, updated `CONTEXT.md` and focus-timing research
+  notes, and captured the workspace command focus spec (Spec 0006).
+
 ## v0.6.20 — Daemon architecture hardening & key-dispatch fixes (2026-12-02)
 
 - **Fixed: top-level `prefix` setting in `config.toml`.** `prefix = "..."` at
