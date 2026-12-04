@@ -10,7 +10,7 @@ use crate::adapter::{
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
 use crate::macos::ax_observer::WindowObservation;
-use crate::macos::cf_ref::CFRef;
+use crate::macos::cf::CFRef;
 use crate::macos::cg_display;
 use crate::macos::cg_window_level::{self, window_cg_frame};
 use crate::macos::ns_workspace;

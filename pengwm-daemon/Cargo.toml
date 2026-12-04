@@ -51,6 +51,5 @@ objc2-app-kit = { version = "0.3", features = [
   "NSVisualEffectView",
   "NSParagraphStyle",
 ] }
-core-foundation = "0.9"
+core-foundation = "0.10"
 accessibility-sys = "0.2"
-core-graphics = "0.21"

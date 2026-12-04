@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDecision, KeyDispatcher};
-use crate::macos::cf_ref::CFRef;
+use crate::macos::cf::CFRef;
 
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;

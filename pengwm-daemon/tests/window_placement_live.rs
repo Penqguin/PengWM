@@ -159,25 +159,15 @@ fn read_bar_state(path: &std::path::Path) -> pengwm_core::command::BarState {
 
 /// Drive only a dedicated fixture window, then wait for native confirmation.
 fn set_fixture_flag(
-    element: &pengwm_daemon::macos::cf_ref::CFRef<accessibility_sys::AXUIElementRef>,
+    element: &pengwm_daemon::macos::cf::CFRef<accessibility_sys::AXUIElementRef>,
     attribute: &'static str,
     enabled: bool,
 ) {
-    use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
-    use core_foundation::boolean::{kCFBooleanFalse, kCFBooleanTrue};
-    use core_foundation::string::CFString;
+    use pengwm_daemon::macos::cf::{self, CFRef, CFTypeRef};
 
-    let name = CFString::new(attribute);
+    let name = cf::intern(attribute);
     let result = unsafe {
-        accessibility_sys::AXUIElementSetAttributeValue(
-            element.ptr(),
-            name.as_concrete_TypeRef(),
-            if enabled {
-                kCFBooleanTrue
-            } else {
-                kCFBooleanFalse
-            } as CFTypeRef,
-        )
+        accessibility_sys::AXUIElementSetAttributeValue(element.ptr(), name, cf::cf_bool(enabled))
     };
     assert_eq!(
         result,
@@ -188,17 +178,13 @@ fn set_fixture_flag(
     loop {
         let mut value: CFTypeRef = std::ptr::null();
         let result = unsafe {
-            accessibility_sys::AXUIElementCopyAttributeValue(
-                element.ptr(),
-                name.as_concrete_TypeRef(),
-                &mut value,
-            )
+            accessibility_sys::AXUIElementCopyAttributeValue(element.ptr(), name, &mut value)
         };
-        if result == accessibility_sys::kAXErrorSuccess && !value.is_null() {
-            let actual = unsafe { CFEqual(value, kCFBooleanTrue as CFTypeRef) != 0 };
-            unsafe { CFRelease(value) };
-            if actual == enabled {
-                return;
+        if result == accessibility_sys::kAXErrorSuccess {
+            if let Some(value) = unsafe { CFRef::from_create(value) } {
+                if unsafe { cf::is_cf_true(value.ptr()) } == enabled {
+                    return;
+                }
             }
         }
         assert!(std::time::Instant::now() < deadline, "wait for {attribute}");
@@ -224,13 +210,7 @@ fn monitor_hardware(
     let start = std::time::Instant::now();
     eprintln!("HARDWARE_MONITOR={}", root.display());
     while start.elapsed() < Duration::from_secs(1800) {
-        unsafe {
-            core_foundation::runloop::CFRunLoopRunInMode(
-                core_foundation::runloop::kCFRunLoopDefaultMode,
-                0.05,
-                1,
-            );
-        }
+        pengwm_daemon::macos::cf::run_loop_pump(0.05);
         while let Ok(event) = events.try_recv() {
             let description = format!("{event:?}");
             match event {

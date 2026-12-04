@@ -17,14 +17,9 @@
 use std::ffi::{c_void, CString};
 use std::sync::OnceLock;
 
-use core_foundation::array::{CFArray, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-use core_foundation::base::{CFType, CFTypeRef, TCFType};
-use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
-use core_foundation::number::{CFNumber, CFNumberRef};
-use core_foundation::string::{CFString, CFStringRef};
-use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef, CFUUID};
-
-use super::cf_intern::intern;
+use super::cf::{
+    self, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFDictionaryRef, CFRef, CFUUIDRef,
+};
 
 const SKYLIGHT_PATH: &str =
     "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight";
@@ -72,12 +67,8 @@ pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
     unsafe {
         let cid = (syms.main_connection)();
         let array_ref = (syms.copy_managed_display_spaces)(cid);
-        if array_ref.is_null() {
-            return None;
-        }
-        // Create rule: the CFArray owns the +1 and releases on drop.
-        let array: CFArray<CFType> = CFArray::wrap_under_create_rule(array_ref);
-        let raw_array = array.as_concrete_TypeRef();
+        let array = CFRef::from_create(array_ref)?;
+        let raw_array = array.ptr();
         let count = CFArrayGetCount(raw_array);
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -85,16 +76,20 @@ pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
             if display_ref.is_null() {
                 continue;
             }
-            let Some(uuid) = string_value(display_ref, "Display Identifier") else {
+            let Some(uuid_str) = cf::dict_get_cf_string(display_ref, "Display Identifier") else {
                 continue;
             };
-            let Some(display_id) = display_id_for_uuid(&uuid, syms) else {
+            let Some(uuid) = cf::uuid_from_cf_string(uuid_str) else {
                 continue;
             };
-            let Some(current_ref) = value(display_ref, "Current Space") else {
+            let id = (syms.display_id_from_uuid)(uuid.ptr());
+            let Some(display_id) = (id != 0).then_some(id) else {
                 continue;
             };
-            let Some(current_space) = number_value(current_ref as CFDictionaryRef, "id64") else {
+            let Some(current_ref) = cf::dict_get_dict(display_ref, "Current Space") else {
+                continue;
+            };
+            let Some(current_space) = cf::dict_get_i64(current_ref, "id64") else {
                 continue;
             };
             let current_space = current_space as u64;
@@ -160,45 +155,14 @@ unsafe fn resolve(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
     Some(symbol)
 }
 
-/// The dictionary value for `key`, borrowed from the enclosing snapshot.
-unsafe fn value(dict: CFDictionaryRef, key: &'static str) -> Option<CFTypeRef> {
-    let typed: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(dict);
-    let item = typed.find(intern(key))?;
-    Some(TCFType::as_concrete_TypeRef(&*item))
-}
-
-unsafe fn number_value(dict: CFDictionaryRef, key: &'static str) -> Option<i64> {
-    let raw = value(dict, key)?;
-    CFNumber::wrap_under_get_rule(raw as CFNumberRef).to_i64()
-}
-
-unsafe fn string_value(dict: CFDictionaryRef, key: &'static str) -> Option<String> {
-    let raw = value(dict, key)?;
-    Some(CFString::wrap_under_get_rule(raw as CFStringRef).to_string())
-}
-
-unsafe fn display_id_for_uuid(uuid: &str, syms: &Symbols) -> Option<u32> {
-    let text = CFString::new(uuid);
-    let uuid_ref = CFUUIDCreateFromString(std::ptr::null(), text.as_concrete_TypeRef());
-    if uuid_ref.is_null() {
-        return None;
-    }
-    let uuid = CFUUID::wrap_under_create_rule(uuid_ref);
-    let id = (syms.display_id_from_uuid)(uuid.as_concrete_TypeRef());
-    (id != 0).then_some(id)
-}
-
 unsafe fn first_user_space(cid: u32, display: CFDictionaryRef, syms: &Symbols) -> Option<u64> {
-    let spaces_ref = value(display, "Spaces")? as CFArrayRef;
-    if spaces_ref.is_null() {
-        return None;
-    }
+    let spaces_ref = cf::dict_get_array(display, "Spaces")?;
     for i in 0..CFArrayGetCount(spaces_ref) {
         let space_ref = CFArrayGetValueAtIndex(spaces_ref, i) as CFDictionaryRef;
         if space_ref.is_null() {
             continue;
         }
-        let Some(id) = number_value(space_ref, "id64") else {
+        let Some(id) = cf::dict_get_i64(space_ref, "id64") else {
             continue;
         };
         let id = id as u64;

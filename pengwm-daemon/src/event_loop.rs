@@ -4,7 +4,6 @@ use crate::bar_server::{spawn_bar_server, BarSender};
 use crate::config::Settings;
 use crate::key_dispatch::KeyDispatcher;
 use crate::state::StateManager;
-use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -122,24 +121,22 @@ impl EventLoop {
     /// then drain all queued mpsc messages. Returns `false` if the channel is
     /// disconnected or a shutdown was requested.
     pub fn pump(&mut self) -> bool {
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 1);
-            loop {
-                match self.rx.try_recv() {
-                    Ok(event) => {
-                        self.dispatch(event);
-                        if self.state.shutdown_requested() {
-                            return false;
-                        }
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        self.state.on_tick();
-                        return !self.state.shutdown_requested();
-                    }
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        log::error!("Event loop channel closed");
+        crate::macos::cf::run_loop_pump(0.05);
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => {
+                    self.dispatch(event);
+                    if self.state.shutdown_requested() {
                         return false;
                     }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    self.state.on_tick();
+                    return !self.state.shutdown_requested();
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    log::error!("Event loop channel closed");
+                    return false;
                 }
             }
         }
