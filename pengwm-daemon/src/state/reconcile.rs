@@ -6,12 +6,11 @@ use pengwm_core::tree::WindowId;
 use super::drag::DragTickAction;
 use super::StateManager;
 
-/// Replace observers attached longer than this. AX accumulates
-/// per-registration records for an observer's lifetime (no
-/// per-notification removal), so a long-lived app's observer grows with
-/// window churn until it is replaced — previously only on wake resync or
-/// app relaunch. Age-bounded replacement keeps the bound regardless of
-/// whether the machine ever sleeps.
+/// Replace observers attached longer than this (ADR-0010). Window
+/// retirement omits `AXObserverRemoveNotification` RPCs to avoid synchronous
+/// mach stalls on the event-loop thread, so age-bounded replacement bounds
+/// target-app-side observer state regardless of whether the machine ever
+/// sleeps.
 const OBSERVER_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 /// Owns the tick path: the hidden-state reconcile (predicate-injected, no
@@ -52,7 +51,7 @@ impl StateManager {
             self.reconcile_hidden_windows();
             self.reconcile_fullscreen_windows();
             self.reconcile_dead_pids();
-            self.os.refresh_aged_observers(OBSERVER_MAX_AGE);
+            self.reconcile_aged_observers();
         }
 
         // Safety net for windows whose WindowCreated notification never
@@ -143,6 +142,19 @@ impl StateManager {
             );
             self.on_app_terminated(pid);
         }
+    }
+
+    /// Replace observers attached longer than `OBSERVER_MAX_AGE`.
+    ///
+    /// Suppressed while a wake resync is pending: during the post-wake AX
+    /// blackout, observer rebuilds or immediate re-enrollments can fail or see
+    /// stale state, and the wake resync's own commit pass already re-attaches
+    /// and re-polls every running app.
+    fn reconcile_aged_observers(&mut self) {
+        if !self.may_judge("observer age refresh") {
+            return;
+        }
+        self.os.refresh_aged_observers(OBSERVER_MAX_AGE);
     }
 
     /// Evict cached elements for windows the store doesn't track — the one

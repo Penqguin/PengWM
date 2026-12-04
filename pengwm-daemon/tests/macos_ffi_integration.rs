@@ -13,7 +13,7 @@ use pengwm_daemon::config::Settings;
 use pengwm_daemon::event_loop::EventLoop;
 use pengwm_daemon::key_dispatch::{KeyDispatcher, PrefixConfig};
 use pengwm_daemon::macos::ax_element;
-use pengwm_daemon::macos::ax_observer::{ObserverContext, ObserverRegistry};
+use pengwm_daemon::macos::ax_observer::WindowObservation;
 use pengwm_daemon::macos::cg_display;
 
 fn test_dispatcher() -> Arc<Mutex<KeyDispatcher>> {
@@ -99,14 +99,13 @@ fn macos_ffi_integration() {
 #[ignore = "requires Accessibility permissions"]
 fn observer_registry_create_and_detach() {
     let (tx, _rx) = mpsc::channel(64);
-    let ctx = Box::new(ObserverContext::new(Box::new(move |event| {
+    let observation = WindowObservation::new(Box::new(move |event| {
         let _ = tx.try_send(event);
-    })));
-    let mut registry = ObserverRegistry::new();
+    }));
 
     let front_pid = ax_element::frontmost_pid().expect("should have frontmost app");
-    registry.attach(front_pid, &ctx);
-    registry.detach(front_pid);
+    observation.attach_app(front_pid);
+    observation.detach_app(front_pid);
 }
 
 #[test]
