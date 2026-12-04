@@ -49,16 +49,13 @@ impl FileStamp {
 }
 
 /// Stat `path` (following symlinks). `NotFound` maps cleanly to `Ok(None)`;
-/// any other I/O error is logged and returns `Err(())` so caller state stays
-/// unchanged.
-fn read_stamp(path: &Path) -> Result<Option<FileStamp>, ()> {
+/// any other I/O error is returned so the caller leaves state unchanged and
+/// can throttle repeated warnings.
+fn read_stamp(path: &Path) -> Result<Option<FileStamp>, std::io::Error> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(Some(FileStamp::from_metadata(&meta))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => {
-            log::warn!("Failed to stat config file '{}': {e}", path.display());
-            Err(())
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -69,6 +66,7 @@ pub struct ConfigWatcher {
     committed: Option<FileStamp>,
     pending: Option<(Option<FileStamp>, Instant)>,
     last_poll: Instant,
+    stat_error_logged: bool,
 }
 
 impl ConfigWatcher {
@@ -79,12 +77,36 @@ impl ConfigWatcher {
 
     /// Start watching `path` at an explicit `now` timestamp.
     pub fn new_at(path: PathBuf, now: Instant) -> Self {
-        let committed = read_stamp(&path).unwrap_or(None);
-        Self {
+        let mut watcher = Self {
             path,
-            committed,
+            committed: None,
             pending: None,
             last_poll: now,
+            stat_error_logged: false,
+        };
+        let stamp = read_stamp(&watcher.path);
+        if let Some(committed) = watcher.record_stamp(stamp) {
+            watcher.committed = committed;
+        }
+        watcher
+    }
+
+    fn record_stamp(
+        &mut self,
+        result: Result<Option<FileStamp>, std::io::Error>,
+    ) -> Option<Option<FileStamp>> {
+        match result {
+            Ok(stamp) => {
+                self.stat_error_logged = false;
+                Some(stamp)
+            }
+            Err(e) => {
+                if !self.stat_error_logged {
+                    log::warn!("Failed to stat config file '{}': {e}", self.path.display());
+                    self.stat_error_logged = true;
+                }
+                None
+            }
         }
     }
 
@@ -104,7 +126,8 @@ impl ConfigWatcher {
         }
         self.last_poll = now;
 
-        let Ok(current) = read_stamp(&self.path) else {
+        let stamp = read_stamp(&self.path);
+        let Some(current) = self.record_stamp(stamp) else {
             return false;
         };
 
@@ -345,5 +368,39 @@ mod tests {
         assert!(!watcher.poll(t2));
         assert!(!watcher.poll(t2 + SETTLE_WINDOW));
         assert!(!watcher.poll(t2 + POLL_INTERVAL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_error_flag_sets_once_and_resets_after_recovery() {
+        let dir = TempDir::new("stat-error");
+        let parent_blocker = dir.path.join("not_a_dir");
+        let config_path = parent_blocker.join("config.toml");
+        let t0 = Instant::now();
+
+        // A regular file as a parent component produces ENOTDIR (non-NotFound).
+        fs::write(&parent_blocker, "blocker").unwrap();
+        assert!(read_stamp(&config_path).is_err());
+
+        let mut watcher = ConfigWatcher::new_at(config_path.clone(), t0);
+        assert!(watcher.stat_error_logged);
+
+        let t1 = t0 + POLL_INTERVAL;
+        assert!(!watcher.poll(t1));
+        assert!(watcher.stat_error_logged);
+
+        // Replacing the blocker with a directory clears the error on next poll.
+        fs::remove_file(&parent_blocker).unwrap();
+        fs::create_dir_all(&parent_blocker).unwrap();
+        let t2 = t1 + POLL_INTERVAL;
+        assert!(!watcher.poll(t2));
+        assert!(!watcher.stat_error_logged);
+
+        // Subsequent non-NotFound error trips the flag again.
+        fs::remove_dir_all(&parent_blocker).unwrap();
+        fs::write(&parent_blocker, "blocker").unwrap();
+        let t3 = t2 + POLL_INTERVAL;
+        assert!(!watcher.poll(t3));
+        assert!(watcher.stat_error_logged);
     }
 }

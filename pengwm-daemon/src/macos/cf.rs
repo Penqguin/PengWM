@@ -24,7 +24,8 @@ pub use core_foundation::dictionary::{
 };
 use core_foundation::mach_port::CFMachPortRef;
 use core_foundation::number::{
-    kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+    kCFNumberFloat64Type, kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+    CFNumberType,
 };
 use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode, CFRunLoopSourceRef};
 use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
@@ -227,6 +228,24 @@ unsafe fn dict_get_typed(
     Some(raw)
 }
 
+unsafe fn dict_get_number<T: Default>(
+    dict: CFDictionaryRef,
+    key: &'static str,
+    number_type: CFNumberType,
+) -> Option<T> {
+    let raw = dict_get_typed(dict, key, CFNumberGetTypeID())?;
+    let mut value = T::default();
+    if CFNumberGetValue(
+        raw as CFNumberRef,
+        number_type,
+        (&mut value as *mut T).cast(),
+    ) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// Read an integer value from `dict` for `key` without retaining the
 /// `CFNumber`. Returns `None` if `dict` is null, the key is missing, or
 /// the value is not a `CFNumber`.
@@ -234,17 +253,17 @@ unsafe fn dict_get_typed(
 /// # Safety
 /// `dict` must be null or a valid `CFDictionaryRef`.
 pub unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &'static str) -> Option<i64> {
-    let raw = dict_get_typed(dict, key, CFNumberGetTypeID())?;
-    let mut value: i64 = 0;
-    if CFNumberGetValue(
-        raw as CFNumberRef,
-        kCFNumberSInt64Type,
-        (&mut value as *mut i64).cast(),
-    ) {
-        Some(value)
-    } else {
-        None
-    }
+    dict_get_number(dict, key, kCFNumberSInt64Type)
+}
+
+/// Read a floating-point value from `dict` for `key` without retaining the
+/// `CFNumber`. Returns `None` if `dict` is null, the key is missing, or
+/// the value is not a `CFNumber`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`.
+pub unsafe fn dict_get_f64(dict: CFDictionaryRef, key: &'static str) -> Option<f64> {
+    dict_get_number(dict, key, kCFNumberFloat64Type)
 }
 
 /// Borrow a nested `CFDictionaryRef` from `dict` for `key` without
@@ -374,6 +393,10 @@ mod tests {
                 CFString::new("num").as_CFType(),
                 CFNumber::from(42i64).as_CFType(),
             ),
+            (
+                CFString::new("frac").as_CFType(),
+                CFNumber::from(12.5f64).as_CFType(),
+            ),
             (CFString::new("nested").as_CFType(), nested.as_CFType()),
             (CFString::new("arr").as_CFType(), array.as_CFType()),
             (
@@ -388,6 +411,12 @@ mod tests {
             assert_eq!(dict_get_i64(raw, "missing"), None);
             assert_eq!(dict_get_i64(raw, "text"), None);
             assert_eq!(dict_get_i64(std::ptr::null(), "num"), None);
+
+            assert_eq!(dict_get_f64(raw, "num"), Some(42.0));
+            assert_eq!(dict_get_f64(raw, "frac"), Some(12.5));
+            assert_eq!(dict_get_f64(raw, "missing"), None);
+            assert_eq!(dict_get_f64(raw, "text"), None);
+            assert_eq!(dict_get_f64(std::ptr::null(), "num"), None);
 
             let nested_ref = dict_get_dict(raw, "nested").expect("nested dict");
             assert_eq!(dict_get_i64(nested_ref, "id64"), Some(77));

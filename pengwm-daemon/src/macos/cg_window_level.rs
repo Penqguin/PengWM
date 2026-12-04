@@ -100,16 +100,14 @@ pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect>
                 continue;
             };
             let (Some(x), Some(y), Some(w), Some(h)) = (
-                cf::dict_get_i64(bounds_ref, "X"),
-                cf::dict_get_i64(bounds_ref, "Y"),
-                cf::dict_get_i64(bounds_ref, "Width"),
-                cf::dict_get_i64(bounds_ref, "Height"),
+                cf::dict_get_f64(bounds_ref, "X"),
+                cf::dict_get_f64(bounds_ref, "Y"),
+                cf::dict_get_f64(bounds_ref, "Width"),
+                cf::dict_get_f64(bounds_ref, "Height"),
             ) else {
                 continue;
             };
-            return Some(pengwm_core::layout::Rect::new(
-                x as f64, y as f64, w as f64, h as f64,
-            ));
+            return Some(pengwm_core::layout::Rect::new(x, y, w, h));
         }
     }
     None
