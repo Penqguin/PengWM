@@ -6,7 +6,7 @@ use core_foundation::mach_port::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef,
 };
 use core_foundation::runloop::{
-    kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef,
+    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef,
     CFRunLoopRemoveSource, CFRunLoopSourceRef,
 };
 use tokio::sync::mpsc;
@@ -51,7 +51,7 @@ impl Drop for EventTap {
         // The callback runs only on this thread via this source. Detach and
         // invalidate it before reclaiming the box passed to Core Graphics.
         unsafe {
-            CFRunLoopRemoveSource(self.run_loop, self.source.ptr(), kCFRunLoopDefaultMode);
+            CFRunLoopRemoveSource(self.run_loop, self.source.ptr(), kCFRunLoopCommonModes);
             CFMachPortInvalidate(self.tap.ptr());
             drop(Box::from_raw(self.ctx));
         }
@@ -109,7 +109,7 @@ pub fn start(
 
         (*ctx).tap = tap.ptr();
         let run_loop = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(run_loop, run_loop_source.ptr(), kCFRunLoopDefaultMode);
+        CFRunLoopAddSource(run_loop, run_loop_source.ptr(), kCFRunLoopCommonModes);
 
         let guard = EventTap {
             tap,
@@ -177,6 +177,7 @@ unsafe extern "C" fn event_tap_callback(
                 .try_send(DaemonEvent::Command(command, None))
                 .is_ok()
             {
+                crate::ui::wake_main_loop();
                 std::ptr::null_mut()
             } else {
                 event

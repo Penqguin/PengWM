@@ -399,7 +399,7 @@ mod tests {
             crate::config::Settings::default(),
             dispatcher,
             Box::new(handle.shared()),
-            crate::bar_server::BarSender::from_channel(bar_tx),
+            crate::ui::UiHandle::from_channel(bar_tx),
             vec![],
         );
         sm.on_window_created(100, 42);

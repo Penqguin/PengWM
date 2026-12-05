@@ -8,13 +8,12 @@
 //! owns only the cadence and the shared `latest` cell.
 //!
 //! Version source: this crate's own `CARGO_PKG_VERSION`. The workspace does
-//! NOT pin versions (`workspace.package` is unused), so pengwm-core,
-//! pengwm-daemon, and pengwm-menubar each carry their own `version` field
-//! that is kept in sync manually — release tags and this comparison depend
-//! on that staying true.
+//! NOT pin versions (`workspace.package` is unused), so pengwm-core and
+//! pengwm-daemon carry their own `version` field kept in sync manually —
+//! release tags and this comparison depend on that staying true.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use pengwm_core::release;
@@ -24,10 +23,29 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// skipped release tag. See `write_skipped_tag`.
 const SKIP_FILE_NAME: &str = "skip-update";
 
-/// Spawn the watcher thread. Runs forever; on every tick it overwrites
-/// `latest` with the newest release tag whenever that release is strictly
-/// newer than this build, and leaves it untouched on network/parse trouble.
-pub fn watch(latest: Arc<Mutex<Option<String>>>) {
+/// Release tag of a strictly newer PengWM release, if the update check found one.
+pub type UpdateState = Arc<Mutex<Option<String>>>;
+
+static STARTED: Once = Once::new();
+
+/// Start the background 6-hour release check thread at most once.
+/// Called lazily only when `menubar.enabled` is `true`, so headless
+/// (`menubar.enabled = false`) users pay zero threads and zero network.
+pub fn ensure_started(latest: UpdateState) {
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || watch(latest))
+        {
+            log::warn!("failed to spawn update-check thread: {e}");
+        }
+    });
+}
+
+/// Run the release check forever; on every tick it overwrites `latest` with
+/// the newest release tag whenever that release is strictly newer than this
+/// build, and leaves it untouched on network/parse trouble.
+fn watch(latest: UpdateState) {
     loop {
         check(&latest);
         std::thread::sleep(CHECK_INTERVAL);
@@ -81,7 +99,7 @@ fn read_skipped_tag() -> Option<String> {
 }
 
 /// Record the user's "Not now" for `tag`: `$PENGWM_HOME` is the layout
-/// seam, so the verdict survives menubar restarts. Only silences this one
+/// seam, so the verdict survives daemon restarts. Only silences this one
 /// tag — a different, newer tag re-arms the ask.
 pub fn write_skipped_tag(tag: &str) -> Result<(), String> {
     let path = skip_file_path().ok_or("PENGWM_HOME/HOME not resolvable")?;
@@ -112,7 +130,8 @@ mod tests {
 
     #[test]
     fn skip_file_roundtrip() {
-        // PENGWM_HOME is the test seam; the only menubar test touching it.
+        let _guard = crate::location::PENGWM_HOME_LOCK.lock().unwrap();
+        // PENGWM_HOME is the test seam; serialized with location.rs via PENGWM_HOME_LOCK.
         let dir = std::env::temp_dir().join(format!("pengwm-skip-test-{}", std::process::id()));
         std::env::set_var("PENGWM_HOME", &dir);
         assert_eq!(read_skipped_tag(), None);

@@ -1,15 +1,14 @@
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use clap::Parser;
 use pengwm_core::command::Command;
 use pengwm_core::ipc::send_command;
 use pengwm_daemon::config;
-use pengwm_daemon::event_loop;
 use pengwm_daemon::ipc_server;
-use pengwm_daemon::macos;
+use pengwm_daemon::key_dispatch::KeyDispatcher;
 
 mod cli;
+
 fn main() {
     let cli = cli::Cli::parse();
 
@@ -42,6 +41,369 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_main {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    };
+    use objc2_foundation::{NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+    use pengwm_core::command::{BarMessage, BarState, Command};
+    use pengwm_daemon::config::Settings;
+    use pengwm_daemon::event_loop::{DaemonEvent, EventLoop};
+    use pengwm_daemon::ipc_server;
+    use pengwm_daemon::key_dispatch::KeyDispatcher;
+    use pengwm_daemon::macos;
+    use pengwm_daemon::macos::hud::{self, HudSlot, HudSlotRef};
+    use pengwm_daemon::ui::{self, UiEvent, UiHandle};
+    use pengwm_daemon::update_check::UpdateState;
+    use tokio::sync::mpsc;
+
+    const DRAIN_INTERVAL_SECS: f64 = 0.05;
+    const TRUST_POLL_INTERVAL_SECS: f64 = 1.0;
+
+    #[repr(C)]
+    struct DispatchQueueS {
+        _opaque: [u8; 0],
+    }
+
+    extern "C" {
+        static _dispatch_main_q: DispatchQueueS;
+        fn dispatch_async_f(
+            queue: *const DispatchQueueS,
+            context: *mut core::ffi::c_void,
+            work: extern "C" fn(*mut core::ffi::c_void),
+        );
+    }
+
+    static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+    struct PendingActivation {
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
+        ui: UiHandle,
+        event_tx_slot: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    }
+
+    struct DaemonRuntime {
+        event_loop: Option<EventLoop>,
+        event_tap: Option<macos::event_tap::EventTap>,
+        drain_timer: Option<Retained<NSTimer>>,
+        trust_timer: Option<Retained<NSTimer>>,
+        pending: Option<PendingActivation>,
+        quit_requested: Arc<AtomicBool>,
+        stopping: bool,
+    }
+
+    impl DaemonRuntime {
+        fn shutdown(&mut self, mtm: MainThreadMarker) {
+            self.stopping = true;
+            if let Some(t) = self.trust_timer.take() {
+                t.invalidate();
+            }
+            if let Some(t) = self.drain_timer.take() {
+                t.invalidate();
+            }
+            self.pending = None;
+            self.event_tap = None;
+            self.event_loop = None;
+            stop_ns_application(mtm);
+        }
+    }
+
+    thread_local! {
+        static DAEMON_LOOP: RefCell<Option<DaemonRuntime>> = const { RefCell::new(None) };
+    }
+
+    extern "C" fn wake_trampoline(_context: *mut core::ffi::c_void) {
+        WAKE_PENDING.store(false, Ordering::SeqCst);
+        step_daemon_loop();
+    }
+
+    pub fn wake_main_loop() {
+        if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
+            unsafe {
+                dispatch_async_f(
+                    core::ptr::addr_of!(_dispatch_main_q),
+                    core::ptr::null_mut(),
+                    wake_trampoline,
+                );
+            }
+        }
+    }
+
+    fn request_stop_main_loop() {
+        DAEMON_LOOP.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow() {
+                if let Some(rt) = borrow.as_ref() {
+                    rt.quit_requested.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        wake_main_loop();
+    }
+
+    fn stop_ns_application(mtm: MainThreadMarker) {
+        let app = NSApplication::sharedApplication(mtm);
+        app.stop(None);
+        // `NSApplication.stop:` is checked only after an event is dequeued;
+        // post a dummy ApplicationDefined event so `app.run()` returns at once.
+        if let Some(event) =
+            NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                0,
+                0,
+                0,
+            )
+        {
+            app.postEvent_atStart(&event, true);
+        }
+    }
+
+    fn activate_into_runtime(rt: &mut DaemonRuntime) {
+        let Some(pending) = rt.pending.take() else {
+            return;
+        };
+
+        // Bound every AX request before the first one is issued: a wedged
+        // app must never stall the run loop that serves keybinds.
+        macos::ax_element::set_global_messaging_timeout(macos::ax_element::MESSAGING_TIMEOUT_SECS);
+
+        eprintln!("Initializing event loop and state…");
+        let (event_loop, tx) = EventLoop::new_with_ui(
+            pending.settings,
+            Arc::clone(&pending.dispatcher),
+            pending.ui,
+        );
+        *pending.event_tx_slot.lock().unwrap() = Some(tx.clone());
+
+        eprintln!("Starting global keybind tap…");
+        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&pending.dispatcher));
+
+        eprintln!("Attaching app lifecycle observers…");
+        macos::ns_workspace::observe(tx.clone());
+
+        eprintln!("Registering display hotplug callback…");
+        macos::cg_display::register_hotplug_callback(tx.clone());
+
+        eprintln!("Starting IPC server…");
+        let ipc_tx = tx.clone();
+        thread::spawn(move || {
+            ipc_server::start_ipc_server(ipc_tx);
+        });
+
+        rt.event_loop = Some(event_loop);
+        rt.event_tap = tap;
+
+        let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
+            step_daemon_loop();
+        });
+        let timer = unsafe {
+            let timer =
+                NSTimer::timerWithTimeInterval_repeats_block(DRAIN_INTERVAL_SECS, true, &block);
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        rt.drain_timer = Some(timer);
+
+        eprintln!("PengWM daemon ready (pid {})", std::process::id());
+        wake_main_loop();
+    }
+
+    fn step_daemon_loop() {
+        objc2::rc::autoreleasepool(|_| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            DAEMON_LOOP.with(|cell| {
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if rt.stopping {
+                    return;
+                }
+                if rt.quit_requested.load(Ordering::SeqCst) {
+                    rt.shutdown(mtm);
+                    return;
+                }
+                if let Some(ref mut el) = rt.event_loop {
+                    if !el.drain_and_tick() {
+                        rt.shutdown(mtm);
+                    }
+                }
+            });
+        });
+    }
+
+    fn poll_accessibility_trust() {
+        objc2::rc::autoreleasepool(|_| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            DAEMON_LOOP.with(|cell| {
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
+                let Some(rt) = borrow.as_mut() else {
+                    return;
+                };
+                if rt.stopping {
+                    return;
+                }
+                if rt.quit_requested.load(Ordering::SeqCst) {
+                    rt.shutdown(mtm);
+                    return;
+                }
+                if macos::ax_element::is_process_trusted() {
+                    if let Some(t) = rt.trust_timer.take() {
+                        t.invalidate();
+                    }
+                    eprintln!("\n✓ Permission granted. Starting PengWM…");
+                    activate_into_runtime(rt);
+                }
+            });
+        });
+    }
+
+    pub fn run(settings: Settings, dispatcher: Arc<Mutex<KeyDispatcher>>) {
+        let mtm = MainThreadMarker::new().expect("daemon_main must run on the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let hud_slot: HudSlotRef = Arc::new(Mutex::new(HudSlot::Hide));
+        let bar_state: Arc<Mutex<Option<BarState>>> = Arc::new(Mutex::new(None));
+        let update_state: UpdateState = Arc::new(Mutex::new(None));
+        let event_tx_slot: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>> =
+            Arc::new(Mutex::new(None));
+        let quit_requested = Arc::new(AtomicBool::new(false));
+
+        hud::start_main_thread_drain(Arc::clone(&hud_slot));
+        macos::menubar::init(
+            mtm,
+            Arc::clone(&bar_state),
+            Arc::clone(&update_state),
+            Arc::clone(&event_tx_slot),
+            settings.menubar.enabled,
+            wake_main_loop,
+            request_stop_main_loop,
+        );
+        ui::set_wake_hook(wake_main_loop);
+
+        let ui_bar_state = Arc::clone(&bar_state);
+        let ui_hud_slot = Arc::clone(&hud_slot);
+        let ui = UiHandle::from_callback(Arc::new(move |event| match event {
+            UiEvent::Bar(BarMessage::State(s)) => {
+                *ui_bar_state.lock().unwrap() = Some(s);
+            }
+            UiEvent::Bar(BarMessage::Pill { cards, duration_ms }) => {
+                *ui_hud_slot.lock().unwrap() = HudSlot::Show {
+                    cards,
+                    expires: Instant::now() + Duration::from_millis(duration_ms.max(1)),
+                };
+                hud::notify_main_thread();
+            }
+            UiEvent::Bar(BarMessage::PillRetain { display_ids }) => {
+                ui_hud_slot.lock().unwrap().retain_displays(&display_ids);
+                hud::notify_main_thread();
+            }
+            UiEvent::Bar(BarMessage::PillHide) => {
+                *ui_hud_slot.lock().unwrap() = HudSlot::Hide;
+                hud::notify_main_thread();
+            }
+            UiEvent::SetMenubarEnabled(enabled) => {
+                macos::menubar::set_enabled(enabled);
+            }
+        }));
+
+        // Ctrl-C / SIGTERM handler: route through Command::Quit when active so
+        // the session saves, or stop NSApplication immediately if waiting on AX.
+        {
+            let signal_tx_slot = Arc::clone(&event_tx_slot);
+            let signal_quit = Arc::clone(&quit_requested);
+            let _ = ctrlc::set_handler(move || {
+                log::info!("Signal received — requesting quit");
+                let sent = if let Some(tx) = signal_tx_slot.lock().unwrap().clone() {
+                    tx.blocking_send(DaemonEvent::Command(Command::Quit, None))
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !sent {
+                    signal_quit.store(true, Ordering::SeqCst);
+                }
+                wake_main_loop();
+            });
+        }
+
+        let mut rt = DaemonRuntime {
+            event_loop: None,
+            event_tap: None,
+            drain_timer: None,
+            trust_timer: None,
+            pending: Some(PendingActivation {
+                settings,
+                dispatcher,
+                ui,
+                event_tx_slot,
+            }),
+            quit_requested,
+            stopping: false,
+        };
+
+        if macos::ax_element::is_process_trusted() {
+            activate_into_runtime(&mut rt);
+        } else {
+            eprintln!("PengWM needs Accessibility permissions to control windows.");
+            eprintln!("Opening System Settings…\n");
+            macos::ax_element::request_trusted_access();
+
+            let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
+                poll_accessibility_trust();
+            });
+            let trust_timer = unsafe {
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(
+                    TRUST_POLL_INTERVAL_SECS,
+                    true,
+                    &block,
+                );
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                timer
+            };
+            rt.trust_timer = Some(trust_timer);
+        }
+
+        DAEMON_LOOP.with(|cell| {
+            *cell.borrow_mut() = Some(rt);
+        });
+
+        app.run();
+
+        DAEMON_LOOP.with(|cell| {
+            if let Some(mut rt) = cell.borrow_mut().take() {
+                if !rt.stopping {
+                    rt.shutdown(mtm);
+                }
+            }
+        });
+    }
+}
+
 fn daemon_main() {
     env_logger::init();
 
@@ -64,110 +426,38 @@ fn daemon_main() {
     // Accessibility check so a bare dev run fails fast and quiet.
     pengwm_daemon::location::enforce_installed_location();
 
-    #[cfg(target_os = "macos")]
-    {
-        if !macos::ax_element::is_process_trusted() {
-            eprintln!("PengWM needs Accessibility permissions to control windows.");
-            eprintln!("Opening System Settings…\n");
-
-            macos::ax_element::request_trusted_access();
-
-            let start = std::time::Instant::now();
-            let timeout = std::time::Duration::from_secs(120);
-            loop {
-                if macos::ax_element::is_process_trusted() {
-                    eprintln!("\n✓ Permission granted. Starting PengWM…");
-                    break;
-                }
-                if start.elapsed() > timeout {
-                    eprintln!("\nTimed out waiting for Accessibility permission.");
-                    eprintln!("Grant it manually:");
-                    eprintln!("  System Settings → Privacy & Security → Accessibility");
-                    eprintln!("Then re-run the daemon.");
-                    std::process::exit(1);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-        }
-    }
-
-    eprintln!("[1/6] Loading config…");
     // One decode for both halves; recovery policy and logging live in
     // `config::loader::resolve` (never quietly default).
     let (settings, keybind_config) = config::loader::resolve();
-    let dispatcher = Arc::new(Mutex::new(
-        pengwm_daemon::key_dispatch::KeyDispatcher::from_settings(&settings, keybind_config),
-    ));
+    let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
+        &settings,
+        keybind_config,
+    )));
 
     #[cfg(target_os = "macos")]
     {
-        // Bound every AX request before the first one is issued: a wedged
-        // app must never stall the run loop that serves keybinds.
-        macos::ax_element::set_global_messaging_timeout(macos::ax_element::MESSAGING_TIMEOUT_SECS);
-
-        eprintln!("[2/6] Initializing NSApplication as accessory…");
-        use objc2::MainThreadMarker;
-        use objc2_app_kit::{
-            NSApplication, NSApplicationActivationPolicy,
-            NSApplicationDidFinishLaunchingNotification,
-        };
-        use objc2_foundation::NSNotificationCenter;
-        let app = NSApplication::sharedApplication(unsafe { MainThreadMarker::new_unchecked() });
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let center = NSNotificationCenter::defaultCenter();
-        unsafe {
-            center.postNotificationName_object(
-                NSApplicationDidFinishLaunchingNotification,
-                Some(&app),
-            );
-        }
+        macos_main::run(settings, dispatcher);
     }
 
-    eprintln!("[3/6] Initializing event loop and state…");
-    let (mut event_loop, tx) = event_loop::EventLoop::new(settings, Arc::clone(&dispatcher));
-
-    #[cfg(target_os = "macos")]
-    let _event_tap = {
-        eprintln!("[4/6] Starting global keybind tap…");
-        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&dispatcher));
-
-        eprintln!("[5/6] Attaching app lifecycle observers…");
-        macos::ns_workspace::observe(tx.clone());
-
-        eprintln!("[6/6] Registering display hotplug callback…");
-        macos::cg_display::register_hotplug_callback(tx.clone());
-        tap
-    };
-
-    eprintln!("[7/7] Starting IPC server…");
-
-    // Ctrl-C / SIGTERM handler: forward Quit through the same channel so
-    // the session is saved before exit.
+    #[cfg(not(target_os = "macos"))]
     {
+        let (mut event_loop, tx) = pengwm_daemon::event_loop::EventLoop::new_with_ui(
+            settings,
+            dispatcher,
+            pengwm_daemon::ui::UiHandle::noop(),
+        );
         let signal_tx = tx.clone();
         let _ = ctrlc::set_handler(move || {
-            log::info!("Signal received — requesting quit");
             let _ = signal_tx.blocking_send(pengwm_daemon::event_loop::DaemonEvent::Command(
-                pengwm_core::command::Command::Quit,
+                Command::Quit,
                 None,
             ));
         });
+        std::thread::spawn(move || {
+            ipc_server::start_ipc_server(tx);
+        });
+        event_loop.run_sync();
     }
-
-    let ipc_tx = tx.clone();
-    // Spawn the UDS listener on a background thread.
-    thread::spawn(move || {
-        ipc_server::start_ipc_server(ipc_tx);
-    });
-
-    // The `pengwm-menubar` process is spawned inside EventLoop::new (gated on
-    // `menubar.enabled`), and its pid is excluded from window management.
-
-    eprintln!("PengWM daemon ready (pid {})", std::process::id());
-
-    // Run the event loop synchronously on this thread.
-    // Drains macOS events (AXObserver, CGEventTap, NSWorkspace) and mpsc messages.
-    event_loop.run_sync();
 
     // Quit stays quit: deregister the LaunchAgent job so launchd cannot
     // respawn us after this clean exit. See `launchd::` for why the plist's

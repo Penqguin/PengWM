@@ -108,11 +108,15 @@ pub fn enforce_installed_for_update() {
 }
 
 #[cfg(test)]
+pub(crate) static PENGWM_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn exe_inside_install_root_is_installed() {
+        let _guard = PENGWM_HOME_LOCK.lock().unwrap();
         // Build the candidate from the same source as the check so the test
         // stays correct whether or not the root exists on this machine.
         let bin = installed_bin_dirs()
@@ -125,6 +129,7 @@ mod tests {
 
     #[test]
     fn lookalike_directory_is_not_installed() {
+        let _guard = PENGWM_HOME_LOCK.lock().unwrap();
         // starts_with compares components, so a sibling directory whose
         // name merely shares the bin dir's name as a prefix must not pass.
         let bin = installed_bin_dirs().into_iter().next().unwrap();
@@ -162,19 +167,17 @@ mod tests {
 
     #[test]
     fn pengwm_home_override_redirects_the_root() {
+        let _guard = PENGWM_HOME_LOCK.lock().unwrap();
         // PENGWM_HOME is the test seam for the policy: it must move the
-        // blessed bin dir wholesale. Serialized crudely by being the only
-        // test that touches PENGWM_HOME.
+        // blessed bin dir wholesale.
         let dir = std::env::temp_dir().join(format!("pengwm-location-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        // The files must exist so canonicalization runs on both sides (the
+        // The file must exist so canonicalization runs on both sides (the
         // /var -> /private/var symlink on macOS only resolves for real
         // paths).
         std::fs::write(dir.join("bin/pengwm"), b"stub").unwrap();
-        std::fs::write(dir.join("bin/pengwm-menubar"), b"stub").unwrap();
         std::env::set_var("PENGWM_HOME", &dir);
         assert!(path_is_installed_entry(&dir.join("bin/pengwm")));
-        assert!(path_is_installed_entry(&dir.join("bin/pengwm-menubar")));
         std::env::remove_var("PENGWM_HOME");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,7 +7,7 @@ impl StateManager {
         self.pill_enabled = enabled;
         self.pill_duration_ms = duration_ms.max(1);
         if !enabled {
-            self.bar_sender.send(BarMessage::PillHide);
+            self.ui.send(BarMessage::PillHide);
         }
     }
 
@@ -21,7 +21,7 @@ impl StateManager {
             })
             .map(|display| display.id)
             .collect();
-        self.bar_sender.send(BarMessage::PillRetain { display_ids });
+        self.ui.send(BarMessage::PillRetain { display_ids });
     }
 
     pub(super) fn flash_workspace_pills(&self) {
@@ -48,7 +48,7 @@ impl StateManager {
                 focused: focused == Some(display.id),
             });
         }
-        self.bar_sender.send(BarMessage::Pill {
+        self.ui.send(BarMessage::Pill {
             cards,
             duration_ms: self.pill_duration_ms.max(1),
         });

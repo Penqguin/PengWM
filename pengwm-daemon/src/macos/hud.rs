@@ -1,11 +1,41 @@
 //! Transient workspace pill renderer (Spec 0002).
 //! Display identity is matched against live AppKit geometry on the main thread.
 //!
-//! Updates arrive via the connection thread into a shared `HudSlot`
-//! (the enum lives in `main.rs` — the connection thread is not
-//! macOS-gated); `notify_main_thread()` coalesces wakeups onto the main
-//! dispatch queue, and a single one-shot `NSTimer` hides an active pill
-//! when its deadline arrives (0 Hz while idle).
+//! Updates arrive into a shared `HudSlot`; `notify_main_thread()` coalesces
+//! wakeups onto the main dispatch queue, and a single one-shot `NSTimer` hides
+//! an active pill when its deadline arrives (0 Hz while idle).
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use pengwm_core::command::PillCard;
+
+#[derive(Clone)]
+pub enum HudSlot {
+    Hide,
+    Show {
+        cards: Vec<PillCard>,
+        expires: Instant,
+    },
+}
+
+impl HudSlot {
+    /// The latest deadline alone determines visibility; there are no stale timers.
+    pub fn visible_cards(&self, now: Instant) -> Option<&[PillCard]> {
+        match self {
+            Self::Show { cards, expires } if now < *expires && !cards.is_empty() => Some(cards),
+            _ => None,
+        }
+    }
+
+    pub fn retain_displays(&mut self, display_ids: &[u32]) {
+        if let Self::Show { cards, .. } = self {
+            cards.retain(|card| display_ids.contains(&card.display_id));
+        }
+    }
+}
+
+pub type HudSlotRef = Arc<Mutex<HudSlot>>;
 
 #[cfg(not(target_os = "macos"))]
 pub fn notify_main_thread() {}
@@ -18,13 +48,14 @@ mod imp {
     use std::time::Instant;
 
     use block2::RcBlock;
-    use objc2::encode::{Encoding, RefEncode};
     use objc2::rc::Retained;
     use objc2::runtime::NSObjectProtocol;
     use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSFont,
-        NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSScreen, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior,
+        NSWindowStyleMask,
     };
     use objc2_foundation::{
         NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSRunLoop,
@@ -32,10 +63,9 @@ mod imp {
     };
     use pengwm_core::command::PillCard;
 
-    use crate::{HudSlot, HudSlotRef};
+    use super::{HudSlot, HudSlotRef};
 
-    /// Fixed pill geometry (points). Cross-reference the daemon-side spec
-    /// screenshot expectations: monospaced, dark surface, centered.
+    /// Fixed pill geometry (points). Monospaced, dark translucent vibrancy, centered.
     const PADDING_X: f64 = 14.0;
     const PADDING_Y: f64 = 7.0;
     const CORNER_RADIUS: f64 = 9.0;
@@ -43,6 +73,9 @@ mod imp {
     /// Dead-center: the pill fully covers a mid-screen strip momentarily —
     /// that's the point ("where did things land"), and it's click-through.
     const WINDOW_LEVEL: isize = 3;
+    /// Clamp the one-shot expiry timer interval so early macOS timer wakeups
+    /// never cause a tight reschedule spin right around `expires`.
+    const MIN_TIMER_INTERVAL_SECS: f64 = 0.005;
 
     #[repr(C)]
     struct DispatchQueueS {
@@ -56,17 +89,6 @@ mod imp {
             context: *mut core::ffi::c_void,
             work: extern "C" fn(*mut core::ffi::c_void),
         );
-    }
-
-    #[repr(C)]
-    struct CGColor {
-        _priv: [u8; 0],
-    }
-
-    // SAFETY: `CGColorRef` (`struct CGColor *`) is an opaque CoreGraphics type
-    // whose Objective-C type encoding for pointers is `^{CGColor=}`.
-    unsafe impl RefEncode for CGColor {
-        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
     }
 
     static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
@@ -171,8 +193,8 @@ mod imp {
             }
         }
 
-        /// Order out, close, and drop every pill window so WindowServer backing
-        /// stores are released while idle. Idempotent.
+        /// Order out, close, and clear every pill window so WindowServer /
+        /// vibrancy backing stores are released while idle. Idempotent.
         pub fn hide(&mut self) {
             if self.panels.is_empty() {
                 return;
@@ -184,6 +206,7 @@ mod imp {
             for (_, panel) in self.panels.drain() {
                 panel.close_and_order_out();
             }
+            self.panels.clear();
         }
 
         fn show_card(&mut self, card: &PillCard, screens: &[(u32, NSRect)], mtm: MainThreadMarker) {
@@ -269,7 +292,7 @@ mod imp {
             .label
             .setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
         // The window resizes its content view to fill on setFrame, so the
-        // container view (and the rounded clipping) tracks the new capsule.
+        // effect view (and the rounded clipping) tracks the new capsule.
         // No display flag: the next run-loop pass draws it — pills flash,
         // they don't animate. Re-centered per size so a shorter text never
         // leaves the pill off-center.
@@ -278,7 +301,7 @@ mod imp {
             .setFrame_display(pill_frame(width, height, center), false);
     }
 
-    /// Create the borderless window and rounded dark translucent backing view for one pill.
+    /// Create the borderless window and rounded `NSVisualEffectView` HUD backing for one pill.
     fn build_panel(
         mtm: MainThreadMarker,
         label: Retained<NSTextField>,
@@ -288,26 +311,26 @@ mod imp {
         let width = text_size.width + PADDING_X * 2.0;
         let height = text_size.height + PADDING_Y * 2.0;
 
-        let container = NSView::new(mtm);
-        container.setWantsLayer(true);
+        let effect = NSVisualEffectView::new(mtm);
+        effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setWantsLayer(true);
         let layer: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![&container, layer] };
+            unsafe { msg_send![&effect, layer] };
         if let Some(layer) = layer {
-            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.10, 0.12, 0.90);
             unsafe {
-                let cg_color: *const CGColor = msg_send![&*bg, CGColor];
-                let _: () = msg_send![&layer, setBackgroundColor: cg_color];
                 let _: () = msg_send![&layer, setCornerRadius: CORNER_RADIUS];
                 let _: () = msg_send![&layer, setMasksToBounds: true];
             }
         }
-        container.setFrame(NSRect::new(
+        effect.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(width, height),
         ));
 
         label.setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
-        container.addSubview(&label);
+        effect.addSubview(&label);
 
         let frame = pill_frame(width, height, center);
         let window: Retained<HudWindow> = unsafe {
@@ -327,7 +350,7 @@ mod imp {
                 | NSWindowCollectionBehavior::Stationary,
         );
         window.setIgnoresMouseEvents(true);
-        window.setContentView(Some(&container));
+        window.setContentView(Some(&effect));
         window.orderFrontRegardless();
         Some((window, label.clone()))
     }
@@ -426,7 +449,10 @@ mod imp {
                         if let Some(old) = state.expire_timer.take() {
                             old.invalidate();
                         }
-                        let remaining_secs = expires.saturating_duration_since(now).as_secs_f64();
+                        let remaining_secs = expires
+                            .saturating_duration_since(now)
+                            .as_secs_f64()
+                            .max(MIN_TIMER_INTERVAL_SECS);
                         let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
                             drain_main_thread();
                         });
@@ -484,3 +510,89 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{notify_main_thread, start_main_thread_drain};
+
+#[cfg(test)]
+mod hud_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn card(id: u32) -> PillCard {
+        PillCard {
+            display_id: id,
+            number: id as usize,
+            name: format!("Workspace {id}"),
+            focused: id == 1,
+        }
+    }
+
+    #[test]
+    fn newer_flash_survives_previous_deadline_and_expires_at_its_own() {
+        let now = Instant::now();
+        let old_deadline = now + Duration::from_millis(500);
+        let mut slot = HudSlot::Show {
+            cards: vec![card(1)],
+            expires: old_deadline,
+        };
+        assert_eq!(slot.visible_cards(now).unwrap()[0].number, 1);
+        let new_deadline = old_deadline + Duration::from_millis(300);
+        slot = HudSlot::Show {
+            cards: vec![card(2)],
+            expires: new_deadline,
+        };
+        assert_eq!(slot.visible_cards(old_deadline).unwrap()[0].number, 2);
+        assert!(slot.visible_cards(new_deadline).is_none());
+    }
+
+    #[test]
+    fn selective_removal_preserves_other_cards_and_original_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(500);
+        let mut slot = HudSlot::Show {
+            cards: vec![card(1), card(2)],
+            expires: deadline,
+        };
+        slot.retain_displays(&[2]);
+        assert_eq!(slot.visible_cards(now).unwrap(), &[card(2)]);
+        assert!(slot.visible_cards(deadline).is_none());
+        slot.retain_displays(&[]);
+        assert!(slot.visible_cards(now).is_none());
+    }
+
+    #[test]
+    fn hide_and_empty_cards_report_not_visible() {
+        let now = Instant::now();
+        assert!(HudSlot::Hide.visible_cards(now).is_none());
+        let empty = HudSlot::Show {
+            cards: vec![],
+            expires: now + Duration::from_millis(500),
+        };
+        assert!(empty.visible_cards(now).is_none());
+        let expired = HudSlot::Show {
+            cards: vec![card(1)],
+            expires: now,
+        };
+        assert!(expired.visible_cards(now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn replug_does_not_restore_a_pruned_flash() {
+        let now = Instant::now();
+        let mut slot = HudSlot::Show {
+            cards: vec![PillCard {
+                display_id: 2,
+                number: 1,
+                name: "one".into(),
+                focused: true,
+            }],
+            expires: now + std::time::Duration::from_millis(500),
+        };
+        slot.retain_displays(&[]);
+        slot.retain_displays(&[2]);
+        assert!(slot.visible_cards(now).is_none());
+    }
+}

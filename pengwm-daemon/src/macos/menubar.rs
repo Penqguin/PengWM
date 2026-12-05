@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
@@ -6,26 +8,38 @@ use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+    NSBezierPath, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
-
 use pengwm_core::command::{BarState, Command};
-use pengwm_core::ipc::send_command;
+use tokio::sync::mpsc;
 
-use crate::{HudSlotRef, UpdateState};
+use crate::event_loop::DaemonEvent;
+use crate::update_check::{self, UpdateState};
 
-// SAFETY: `AXIsProcessTrusted` is HIServices' documented zero-arg function;
-// ApplicationServices (and so HIServices) is already linked transitively by
-// AppKit. It returns 0 or 1, which is a valid C `bool`.
-extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+#[repr(C)]
+struct DispatchQueueS {
+    _opaque: [u8; 0],
 }
+
+extern "C" {
+    static _dispatch_main_q: DispatchQueueS;
+    fn dispatch_async_f(
+        queue: *const DispatchQueueS,
+        context: *mut core::ffi::c_void,
+        work: extern "C" fn(*mut core::ffi::c_void),
+    );
+}
+
+static DESIRED_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub struct MenuTargetIvars {
     state: Arc<Mutex<Option<BarState>>>,
     update: UpdateState,
+    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    wake_fn: fn(),
+    stop_fn: fn(),
 }
 
 define_class!(
@@ -45,16 +59,13 @@ define_class!(
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
             let ivars = self.ivars();
-            rebuild_menu(menu, &ivars.state, &ivars.update, self);
+            rebuild_menu(menu, &ivars.state, &ivars.update, &ivars.event_tx, self);
         }
     }
 
     impl MenuTarget {
-        // SAFETY: matches `openAccessibility:` — the action selector attached
-        // to the "needs permission" row shown while the daemon is unreachable
-        // and this process lacks Accessibility trust. Deep-links System
-        // Settings to the Accessibility pane, which modern macOS silently
-        // remaps to Privacy & Security → Accessibility.
+        // SAFETY: matches `openAccessibility:` — deep-links System Settings to
+        // Privacy & Security → Accessibility while waiting for permission.
         #[unsafe(method(openAccessibility:))]
         fn open_accessibility(&self, _sender: &NSMenuItem) {
             log::info!("menubar opening System Settings → Accessibility");
@@ -66,23 +77,12 @@ define_class!(
             }
         }
 
-        // SAFETY: matches `runUpdateNow:` — the action selector attached to
-        // the "Update now…" row shown next to the update-available label.
-        // The click is the consent, so pass --yes: the child runs detached
-        // with stdin nulled and would otherwise read EOF and politely
-        // decline to update.
-        // Detaches the daemon binary's own `pengwm update` subcommand so the
-        // menubar never blocks or waits on it.
+        // SAFETY: matches `runUpdateNow:` — spawns `pengwm update --yes`
+        // detached so the main loop never blocks waiting on the installer.
         #[unsafe(method(runUpdateNow:))]
         fn run_update_now(&self, _sender: &NSMenuItem) {
-            // Same candidate-path pattern the daemon uses to find this
-            // menubar: the sibling next to ourselves first (bare-binary and
-            // bundle layouts both colocate the two binaries), else let
-            // $PATH resolve `pengwm`.
             let bin = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("pengwm")))
-                .filter(|path| path.is_file())
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "pengwm".to_string());
             log::info!("menubar launching {bin} update --yes");
@@ -97,19 +97,14 @@ define_class!(
             }
         }
 
-        // SAFETY: matches `skipUpdate:` — the action selector attached to
-        // the "Skip this version" row next to the update-available label.
-        // Records the declined tag in $PENGWM_HOME/skip-update (the verdict
-        // survives menubar restarts) and clears the shared cell so the rows
-        // disappear on the next menu open. A different, newer tag re-arms
-        // the ask; `pengwm update` never consults the skip — an explicit
-        // command always offers.
+        // SAFETY: matches `skipUpdate:` — records the declined tag in
+        // `$PENGWM_HOME/skip-update` and clears the shared update cell.
         #[unsafe(method(skipUpdate:))]
         fn skip_update(&self, _sender: &NSMenuItem) {
             let Some(tag) = self.ivars().update.lock().unwrap().clone() else {
                 return;
             };
-            match crate::update_check::write_skipped_tag(&tag) {
+            match update_check::write_skipped_tag(&tag) {
                 Ok(()) => {
                     *self.ivars().update.lock().unwrap() = None;
                     log::info!("menubar skipping update {tag} (recorded in skip-update)");
@@ -118,51 +113,39 @@ define_class!(
             }
         }
 
-        // SAFETY: matches `switchWorkspace:` — the action selector attached to
-        // workspace rows; the sender's tag carries the workspace id.
+        // SAFETY: matches `switchWorkspace:` — sends `Command::Workspace`
+        // directly into the daemon's mpsc channel (zero UDS hop).
         #[unsafe(method(switchWorkspace:))]
         fn switch_workspace(&self, sender: &NSMenuItem) {
             let id = sender.tag() as u32;
             log::debug!("menubar switching to workspace {id}");
-            if let Err(e) = send_command(&Command::Workspace { id }) {
-                log::warn!("menubar workspace switch failed: {e}");
+            let tx = self.ivars().event_tx.lock().unwrap().clone();
+            if let Some(tx) = tx {
+                if let Err(e) = tx.try_send(DaemonEvent::Command(Command::Workspace { id }, None)) {
+                    log::warn!("menubar workspace switch failed: {e}");
+                } else {
+                    (self.ivars().wake_fn)();
+                }
             }
         }
 
-        // SAFETY: matches `quitPengwm:` — the action selector attached to the
-        // Quit row. Asks the daemon to shut itself down (which deregisters
-        // the launchd job — quit stays quit), then terminates this menubar
-        // so the whole app stops together.
+        // SAFETY: matches `quitPengwm:` — sends `Command::Quit` directly into
+        // the active daemon loop, or stops NSApplication immediately if still
+        // waiting for Accessibility trust.
         #[unsafe(method(quitPengwm:))]
-        fn quit_pengwm(&self, sender: &NSMenuItem) {
-            let mtm = self.mtm();
-            log::info!("menubar quit — shutting down daemon");
-            match send_command(&Command::Quit) {
-                Ok(_) => {}
-                // Daemon unreachable or wedged (a hung event loop never
-                // replies and the IPC socket has no client-side timeout):
-                // the whole app should still die. Deregister the launchd
-                // job first (nothing respawns us), then SIGTERM and — if
-                // the daemon survived even that — SIGKILL, so the icon
-                // cannot quit while the daemon limps on.
-                Err(e) => {
-                    log::warn!("menubar quit command failed, killing daemon: {e}");
-                    let _ = std::process::Command::new("sh")
-                        .args([
-                            "-c",
-                            "launchctl bootout gui/$(id -u)/com.pengwm.daemon 2>/dev/null || true",
-                        ])
-                        .status();
-                    let _ = std::process::Command::new("killall")
-                        .args(["-TERM", "pengwm"])
-                        .status();
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let _ = std::process::Command::new("killall")
-                        .args(["-KILL", "pengwm"])
-                        .status();
+        fn quit_pengwm(&self, _sender: &NSMenuItem) {
+            log::info!("menubar quit — shutting down PengWM");
+            let tx = self.ivars().event_tx.lock().unwrap().clone();
+            if let Some(tx) = tx {
+                if let Err(e) = tx.try_send(DaemonEvent::Command(Command::Quit, None)) {
+                    log::warn!("menubar quit command failed: {e}");
+                    (self.ivars().stop_fn)();
+                } else {
+                    (self.ivars().wake_fn)();
                 }
+            } else {
+                (self.ivars().stop_fn)();
             }
-            NSApplication::sharedApplication(mtm).terminate(Some(sender));
         }
     }
 );
@@ -172,8 +155,17 @@ impl MenuTarget {
         mtm: MainThreadMarker,
         state: Arc<Mutex<Option<BarState>>>,
         update: UpdateState,
+        event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+        wake_fn: fn(),
+        stop_fn: fn(),
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { state, update });
+        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars {
+            state,
+            update,
+            event_tx,
+            wake_fn,
+            stop_fn,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -201,50 +193,123 @@ fn build_menubar_icon() -> Retained<NSImage> {
     image
 }
 
-/// Enter the menubar app loop. Runs forever on the main thread.
-pub fn run(state: Arc<Mutex<Option<BarState>>>, update: UpdateState, hud: HudSlotRef) {
-    let mtm = MainThreadMarker::new().expect("run() must be called on the main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
-    crate::hud::start_main_thread_drain(hud);
+struct MenubarController {
+    mtm: MainThreadMarker,
+    _target: Retained<MenuTarget>,
+    menu: Retained<NSMenu>,
+    update: UpdateState,
+    status_item: Option<Retained<NSStatusItem>>,
+}
 
-    let target = MenuTarget::new(mtm, state, update);
+thread_local! {
+    static MENUBAR: RefCell<Option<MenubarController>> = const { RefCell::new(None) };
+}
 
-    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+extern "C" fn sync_enabled_trampoline(_context: *mut core::ffi::c_void) {
+    sync_enabled_on_main();
+}
+
+fn sync_enabled_on_main() {
+    let desired = DESIRED_ENABLED.load(Ordering::SeqCst);
+    MENUBAR.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ctrl) = borrow.as_mut() else {
+            return;
+        };
+        if desired {
+            if ctrl.status_item.is_some() {
+                return;
+            }
+            update_check::ensure_started(Arc::clone(&ctrl.update));
+            let item =
+                NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+            item.setMenu(Some(&ctrl.menu));
+            if let Some(button) = item.button(ctrl.mtm) {
+                let image = build_menubar_icon();
+                button.setImage(Some(&image));
+                button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
+            }
+            ctrl.status_item = Some(item);
+        } else if let Some(item) = ctrl.status_item.take() {
+            NSStatusBar::systemStatusBar().removeStatusItem(&item);
+        }
+    });
+}
+
+/// Initialize the in-process menubar controller on the main thread.
+pub fn init(
+    mtm: MainThreadMarker,
+    state: Arc<Mutex<Option<BarState>>>,
+    update: UpdateState,
+    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    enabled: bool,
+    wake_fn: fn(),
+    stop_fn: fn(),
+) {
+    let target = MenuTarget::new(
+        mtm,
+        Arc::clone(&state),
+        Arc::clone(&update),
+        Arc::clone(&event_tx),
+        wake_fn,
+        stop_fn,
+    );
 
     let menu = NSMenu::new(mtm);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     menu.setAutoenablesItems(false);
-    rebuild_menu(
-        &menu,
-        &target.ivars().state,
-        &target.ivars().update,
-        &target,
-    );
-    item.setMenu(Some(&menu));
+    rebuild_menu(&menu, &state, &update, &event_tx, &target);
 
-    if let Some(button) = item.button(mtm) {
-        let image = build_menubar_icon();
-        button.setImage(Some(&image));
-        button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
+    MENUBAR.with(|cell| {
+        *cell.borrow_mut() = Some(MenubarController {
+            mtm,
+            _target: target,
+            menu,
+            update,
+            status_item: None,
+        });
+    });
+
+    set_enabled(enabled);
+}
+
+/// Live-toggle the status bar item (and lazily start `update_check` on first enable).
+pub fn set_enabled(enabled: bool) {
+    DESIRED_ENABLED.store(enabled, Ordering::SeqCst);
+    if MainThreadMarker::new().is_some() {
+        sync_enabled_on_main();
+    } else {
+        unsafe {
+            dispatch_async_f(
+                core::ptr::addr_of!(_dispatch_main_q),
+                core::ptr::null_mut(),
+                sync_enabled_trampoline,
+            );
+        }
     }
-
-    NSApplication::sharedApplication(mtm).run();
 }
 
 fn rebuild_menu(
     menu: &NSMenu,
     state: &Mutex<Option<BarState>>,
     update: &UpdateState,
+    event_tx: &Mutex<Option<mpsc::Sender<DaemonEvent>>>,
     target: &MenuTarget,
 ) {
     let mtm = target.mtm();
     menu.removeAllItems();
 
+    let is_waiting = event_tx.lock().unwrap().is_none();
+    if is_waiting {
+        add_waiting_for_accessibility_items(menu, mtm, target);
+        add_quit_item(menu, mtm, target);
+        return;
+    }
+
     add_update_items(menu, mtm, target, update);
 
     let Some(state) = state.lock().unwrap().clone() else {
-        add_disconnected_items(menu, mtm, target);
+        add_placeholder(menu, mtm, "Starting PengWM\u{2026}");
         add_quit_item(menu, mtm, target);
         return;
     };
@@ -302,8 +367,6 @@ fn add_quit_item(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     let quit = NSMenuItem::new(mtm);
-    // The menubar's Quit is the app-level quit: it stops the daemon (and
-    // deregisters the launchd job), then exits itself.
     quit.setTitle(&NSString::from_str("Quit PengWM"));
     let quit_sel = Sel::register(c"quitPengwm:");
     unsafe {
@@ -320,30 +383,22 @@ fn add_placeholder(menu: &NSMenu, mtm: MainThreadMarker, text: &str) {
     menu.addItem(&item);
 }
 
-/// The disconnected surface (replaces the old bare "Daemon not running"
-/// placeholder). The daemon is (re)started forever by launchd KeepAlive, so
-/// once trust is granted the system heals itself with no further user action;
-/// hence the enabled deep-link row plus the disabled "it's trying" row.
-fn add_disconnected_items(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
-    if !unsafe { AXIsProcessTrusted() } {
-        let needs = NSMenuItem::new(mtm);
-        needs.setTitle(&NSString::from_str("PengWM needs Accessibility \u{26A0}"));
-        let sel = Sel::register(c"openAccessibility:");
-        unsafe {
-            needs.setTarget(Some(target));
-            needs.setAction(Some(sel));
-        }
-        menu.addItem(&needs);
+fn add_waiting_for_accessibility_items(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
+    let needs = NSMenuItem::new(mtm);
+    needs.setTitle(&NSString::from_str("PengWM needs Accessibility \u{26A0}"));
+    let sel = Sel::register(c"openAccessibility:");
+    unsafe {
+        needs.setTarget(Some(target));
+        needs.setAction(Some(sel));
     }
-    let starting = NSMenuItem::new(mtm);
-    starting.setTitle(&NSString::from_str("Starting PengWM\u{2026}"));
-    starting.setEnabled(false);
-    menu.addItem(&starting);
+    menu.addItem(&needs);
+
+    let waiting = NSMenuItem::new(mtm);
+    waiting.setTitle(&NSString::from_str("Waiting for Accessibility\u{2026}"));
+    waiting.setEnabled(false);
+    menu.addItem(&waiting);
 }
 
-/// Update-available surface when update_check.rs saw a strictly newer
-/// release: a disabled informational label naming the version, then an
-/// enabled row that kicks off `pengwm update` via the installed app bundle.
 fn add_update_items(
     menu: &NSMenu,
     mtm: MainThreadMarker,
@@ -369,8 +424,6 @@ fn add_update_items(
     }
     menu.addItem(&now);
 
-    // The decline row: one click records the verdict, the rows vanish on
-    // the next open, and the same tag stays quiet across menubar restarts.
     let skip = NSMenuItem::new(mtm);
     skip.setTitle(&NSString::from_str("Skip this version"));
     let skip_sel = Sel::register(c"skipUpdate:");

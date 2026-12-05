@@ -8,10 +8,10 @@ use std::time::Duration;
 use pengwm_core::command::{Command, DaemonResponse, WorkspaceInfo};
 use pengwm_daemon::adapter::{ObserverRegistry, OsAdapter, WindowListing};
 use pengwm_daemon::adapter_macos::MacOsAdapter;
-use pengwm_daemon::bar_server::spawn_bar_server_with_path;
 use pengwm_daemon::key_dispatch::KeyDispatcher;
 use pengwm_daemon::macos::ax_element;
 use pengwm_daemon::state::StateManager;
+use pengwm_daemon::ui::UiHandle;
 use tokio::sync::mpsc;
 
 struct Fixture(Child);
@@ -125,36 +125,22 @@ fn assert_native_focus(adapter: &MacOsAdapter, pid: i32, id: u64) {
     }
 }
 
-fn read_bar_state(path: &std::path::Path) -> pengwm_core::command::BarState {
-    let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut latest = None;
-    loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let pengwm_core::command::BarMessage::State(state) =
-                    serde_json::from_str(&line).unwrap()
-                {
-                    latest = Some(state);
-                }
+struct BarStateCatcher {
+    rx: mpsc::Receiver<pengwm_core::command::BarMessage>,
+    last: Option<pengwm_core::command::BarState>,
+}
+
+impl BarStateCatcher {
+    fn latest(&mut self) -> &pengwm_core::command::BarState {
+        while let Ok(msg) = self.rx.try_recv() {
+            if let pengwm_core::command::BarMessage::State(state) = msg {
+                self.last = Some(state);
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break;
-            }
-            Err(error) => panic!("read native fixture bar state: {error}"),
         }
+        self.last
+            .as_ref()
+            .expect("fixture bar must publish its focused workspace")
     }
-    latest.expect("fixture bar must publish its focused workspace")
 }
 
 /// Drive only a dedicated fixture window, then wait for native confirmation.
@@ -358,7 +344,11 @@ name = "Fixture C"
         .into_iter()
         .filter(|other| *other != pid)
         .collect();
-    let bar = spawn_bar_server_with_path(root.join("bar.sock").to_str().unwrap());
+    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let mut bar_catcher = BarStateCatcher {
+        rx: bar_rx,
+        last: None,
+    };
     let (settings, keybinds) = pengwm_daemon::config::loader::resolve();
     let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
         &settings, keybinds,
@@ -368,7 +358,7 @@ name = "Fixture C"
         settings,
         dispatcher,
         Box::new(adapter),
-        bar,
+        UiHandle::from_channel(bar_tx),
         excluded.clone(),
     );
     for id in &ids {
@@ -415,8 +405,7 @@ name = "Fixture C"
             Direction::Down,
         ] {
             state.on_command(Command::FocusDisplay { direction }, None);
-            let bar = read_bar_state(&root.join("bar.sock"));
-            let active = bar.active_workspace;
+            let active = bar_catcher.latest().active_workspace;
             if active != 0 && query(&mut state)[active].window_count == 0 {
                 assert_native_focus(&focus_adapter, pid, ids[0]);
                 selected_empty = true;
@@ -491,7 +480,11 @@ name = "Fixture C"
     );
     std::fs::write(config_path, config).unwrap();
     let (tx, _rx) = mpsc::channel(512);
-    let bar = spawn_bar_server_with_path(root.join("bar-restart.sock").to_str().unwrap());
+    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let mut bar_catcher = BarStateCatcher {
+        rx: bar_rx,
+        last: None,
+    };
     let (settings, keybinds) = pengwm_daemon::config::loader::resolve();
     let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
         &settings, keybinds,
@@ -501,7 +494,7 @@ name = "Fixture C"
         settings,
         dispatcher,
         Box::new(MacOsAdapter::with_callback(Box::new(|_| {}))),
-        bar,
+        UiHandle::from_channel(bar_tx),
         excluded,
     );
     assert_eq!(
@@ -563,16 +556,13 @@ name = "Fixture C"
         std::thread::sleep(Duration::from_millis(200));
         state.on_window_focused_event(ids[1]);
         assert_eq!(
-            read_bar_state(&root.join("bar-restart.sock")).active_workspace,
+            bar_catcher.latest().active_workspace,
             0,
             "hidden notification must not steal the focused output seat"
         );
         std::thread::sleep(Duration::from_millis(275));
         state.on_tick();
-        assert_eq!(
-            read_bar_state(&root.join("bar-restart.sock")).active_workspace,
-            0
-        );
+        assert_eq!(bar_catcher.latest().active_workspace, 0);
         state.save_session(&session_path).unwrap();
         assert_eq!(
             pengwm_daemon::state::session::load_from(&session_path)

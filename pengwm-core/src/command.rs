@@ -347,13 +347,9 @@ pub struct WorkspaceInfo {
     pub focused_window: Option<WindowId>,
 }
 
-/// Messages the daemon pushes to a connected `pengwm-menubar` over the UI
-/// socket (/tmp/pengwm-bar.sock — the legacy name of the daemon→UI channel).
+/// Messages the daemon pushes to the in-process UI layer (`menubar` + `hud`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BarMessage {
-    /// The daemon is exiting cleanly (`pengwm quit`): the menubar exits
-    /// immediately instead of waiting out its disconnect grace.
-    Exit,
     State(BarState),
     Pill {
         cards: Vec<PillCard>,
@@ -543,12 +539,5 @@ mod tests {
         let json = serde_json::to_string(&BarMessage::State(state)).unwrap();
         let back: BarMessage = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, BarMessage::State(_)));
-    }
-
-    #[test]
-    fn bar_message_exit_roundtrips() {
-        let json = serde_json::to_string(&BarMessage::Exit).unwrap();
-        let back: BarMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, BarMessage::Exit));
     }
 }
