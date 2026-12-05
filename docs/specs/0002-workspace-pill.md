@@ -27,14 +27,17 @@ Status: Implemented, 2026-11-04; interactive macOS validation pending.
 
 ## Rendering and lifecycle
 
-> **Note ([ADR-0011](../adr/0011-single-process-menubar-and-pills.md)):**
-> Pill rendering was folded back in-process into `pengwm`
-> (`pengwm-daemon/src/macos/hud.rs`) running on `NSApplication.run()`
-> (keeping `NSScreen::screens()` fresh on hotplug via
-> `NSApplicationDidChangeScreenParametersNotification`), preserving the
-> `NSVisualEffectView` (`HUDWindow`) frosted-glass appearance with
-> `setReleasedWhenClosed(false)` and close-on-hide backing-store release via
-> coalesced main-queue drains and a single one-shot expiry `NSTimer`.
+> **Note ([ADR-0011](../adr/0011-single-process-menubar-and-pills.md), revised by [ADR-0012](../adr/0012-cpu-drawn-pills-and-headless-fast-path.md)):**
+> Pill rendering runs in-process inside `pengwm` (`pengwm-daemon/src/macos/hud.rs`)
+> in **UI mode** (`NSApplication.run()`, keeping `NSScreen::screens()` fresh on
+> hotplug via `NSApplicationDidChangeScreenParametersNotification`), using a
+> plain non-layer-backed CPU-drawn `NSView` (`drawRect:` + `NSBezierPath` dark
+> translucent rounded capsule + subtle hairline border, avoiding `NSVisualEffectView`
+> and `AGXMetalG16X` GPU driver loading) with `setReleasedWhenClosed(false)` and
+> close-on-hide backing-store release via coalesced main-queue drains and a single
+> one-shot expiry `NSTimer`. When both `[menubar] enabled` and `pill_enabled` are
+> `false` at startup, `pengwm` runs in **Headless mode** (`CFRunLoopRunInMode`)
+> and enabling pills requires a daemon restart.
 
 The daemon determines workspace labels and the destination from the resulting
 workspace state, and renders click-through, non-activating pills in-process on

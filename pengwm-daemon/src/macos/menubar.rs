@@ -193,12 +193,20 @@ fn build_menubar_icon() -> Retained<NSImage> {
     image
 }
 
-struct MenubarController {
-    mtm: MainThreadMarker,
+struct ActiveMenubar {
     _target: Retained<MenuTarget>,
     menu: Retained<NSMenu>,
+    status_item: Retained<NSStatusItem>,
+}
+
+struct MenubarController {
+    mtm: MainThreadMarker,
+    state: Arc<Mutex<Option<BarState>>>,
     update: UpdateState,
-    status_item: Option<Retained<NSStatusItem>>,
+    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    wake_fn: fn(),
+    stop_fn: fn(),
+    active: Option<ActiveMenubar>,
 }
 
 thread_local! {
@@ -217,26 +225,47 @@ fn sync_enabled_on_main() {
             return;
         };
         if desired {
-            if ctrl.status_item.is_some() {
+            if ctrl.active.is_some() {
                 return;
             }
             update_check::ensure_started(Arc::clone(&ctrl.update));
+            let target = MenuTarget::new(
+                ctrl.mtm,
+                Arc::clone(&ctrl.state),
+                Arc::clone(&ctrl.update),
+                Arc::clone(&ctrl.event_tx),
+                ctrl.wake_fn,
+                ctrl.stop_fn,
+            );
+            let menu = NSMenu::new(ctrl.mtm);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+            menu.setAutoenablesItems(false);
+            rebuild_menu(&menu, &ctrl.state, &ctrl.update, &ctrl.event_tx, &target);
+
             let item =
                 NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-            item.setMenu(Some(&ctrl.menu));
+            item.setMenu(Some(&menu));
             if let Some(button) = item.button(ctrl.mtm) {
                 let image = build_menubar_icon();
                 button.setImage(Some(&image));
                 button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
             }
-            ctrl.status_item = Some(item);
-        } else if let Some(item) = ctrl.status_item.take() {
-            NSStatusBar::systemStatusBar().removeStatusItem(&item);
+            ctrl.active = Some(ActiveMenubar {
+                _target: target,
+                menu,
+                status_item: item,
+            });
+        } else if let Some(active) = ctrl.active.take() {
+            active.menu.setDelegate(None);
+            active.status_item.setMenu(None);
+            NSStatusBar::systemStatusBar().removeStatusItem(&active.status_item);
         }
     });
 }
 
 /// Initialize the in-process menubar controller on the main thread.
+/// Defers `NSMenu` / `MenuTarget` / `NSStatusItem` allocation until `enabled` is `true`
+/// so pill-only UI mode pays zero menu overhead.
 pub fn init(
     mtm: MainThreadMarker,
     state: Arc<Mutex<Option<BarState>>>,
@@ -246,27 +275,15 @@ pub fn init(
     wake_fn: fn(),
     stop_fn: fn(),
 ) {
-    let target = MenuTarget::new(
-        mtm,
-        Arc::clone(&state),
-        Arc::clone(&update),
-        Arc::clone(&event_tx),
-        wake_fn,
-        stop_fn,
-    );
-
-    let menu = NSMenu::new(mtm);
-    menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-    menu.setAutoenablesItems(false);
-    rebuild_menu(&menu, &state, &update, &event_tx, &target);
-
     MENUBAR.with(|cell| {
         *cell.borrow_mut() = Some(MenubarController {
             mtm,
-            _target: target,
-            menu,
+            state,
             update,
-            status_item: None,
+            event_tx,
+            wake_fn,
+            stop_fn,
+            active: None,
         });
     });
 

@@ -1,7 +1,7 @@
 # ADR-0011: Single-process menubar and workspace pills
 
 Date: 2026-12-04
-Status: Accepted
+Status: Accepted (revised by [ADR-0012](0012-cpu-drawn-pills-and-headless-fast-path.md))
 Revises: [ADR-0001](0001-bare-binary-distribution.md) (two executables -> one bare binary `pengwm`) and supersedes commit `882877b`'s separate-process pill renderer.
 
 ## Context

@@ -29,7 +29,7 @@ pub type UpdateState = Arc<Mutex<Option<String>>>;
 static STARTED: Once = Once::new();
 
 /// Start the background 6-hour release check thread at most once.
-/// Called lazily only when `menubar.enabled` is `true`, so headless
+/// Called lazily only when `menubar.enabled` is `true`, so menubar-disabled
 /// (`menubar.enabled = false`) users pay zero threads and zero network.
 pub fn ensure_started(latest: UpdateState) {
     STARTED.call_once(|| {

@@ -52,9 +52,8 @@ mod imp {
     use objc2::runtime::NSObjectProtocol;
     use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor, NSFont,
-        NSScreen, NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-        NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior,
+        NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSBezierPath,
+        NSColor, NSFont, NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
         NSWindowStyleMask,
     };
     use objc2_foundation::{
@@ -65,7 +64,7 @@ mod imp {
 
     use super::{HudSlot, HudSlotRef};
 
-    /// Fixed pill geometry (points). Monospaced, dark translucent vibrancy, centered.
+    /// Fixed pill geometry (points). Monospaced, CPU-drawn dark translucent capsule, centered.
     const PADDING_X: f64 = 14.0;
     const PADDING_Y: f64 = 7.0;
     const CORNER_RADIUS: f64 = 9.0;
@@ -115,6 +114,7 @@ mod imp {
 
     struct HudPanel {
         window: Retained<HudWindow>,
+        pill_view: Retained<HudPillView>,
         label: Retained<NSTextField>,
     }
 
@@ -124,6 +124,59 @@ mod imp {
             self.window.close();
         }
     }
+
+    define_class!(
+        /// Plain, non-layer-backed `NSView` that CPU-draws the pill's dark
+        /// translucent capsule and subtle hairline border via `NSBezierPath`,
+        /// avoiding `NSVisualEffectView` / `setWantsLayer(true)` so flashing a
+        /// pill never loads `AGXMetalG16X` or SwiftUI/CoreUI vibrancy state.
+        #[unsafe(super = NSView)]
+        #[thread_kind = MainThreadOnly]
+        #[name = "PengwmHudPillView"]
+        struct HudPillView;
+
+        // SAFETY: NSObjectProtocol imposes no runtime requirements.
+        unsafe impl NSObjectProtocol for HudPillView {}
+
+        impl HudPillView {
+            // SAFETY: matches `drawRect:` — AppKit calls this on the main thread
+            // whenever the view needs repainting.
+            #[unsafe(method(drawRect:))]
+            unsafe fn draw_rect(&self, _dirty_rect: NSRect) {
+                let bounds = self.bounds();
+                let fill = NSColor::colorWithSRGBRed_green_blue_alpha(
+                    28.0 / 255.0,
+                    28.0 / 255.0,
+                    30.0 / 255.0,
+                    0.88,
+                );
+                fill.setFill();
+                let capsule = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    bounds,
+                    CORNER_RADIUS,
+                    CORNER_RADIUS,
+                );
+                capsule.fill();
+
+                if bounds.size.width > 1.0 && bounds.size.height > 1.0 {
+                    let stroke_rect = NSRect::new(
+                        NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
+                        NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0),
+                    );
+                    let border_radius = (CORNER_RADIUS - 0.5).max(0.0);
+                    let border = NSColor::colorWithWhite_alpha(1.0, 0.14);
+                    border.setStroke();
+                    let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        stroke_rect,
+                        border_radius,
+                        border_radius,
+                    );
+                    outline.setLineWidth(1.0);
+                    outline.stroke();
+                }
+            }
+        }
+    );
 
     define_class!(
         /// An `NSWindow` that refuses AppKit's frame-sanity clamp. With real
@@ -193,8 +246,8 @@ mod imp {
             }
         }
 
-        /// Order out, close, and clear every pill window so WindowServer /
-        /// vibrancy backing stores are released while idle. Idempotent.
+        /// Order out, close, and clear every pill window so WindowServer
+        /// backing stores are released while idle. Idempotent.
         pub fn hide(&mut self) {
             if self.panels.is_empty() {
                 return;
@@ -227,12 +280,18 @@ mod imp {
             };
             let Some(panel) = self.panels.get_mut(&card.display_id) else {
                 let label = build_label(mtm, &card.label(), card.focused);
-                let Some((window, label)) = build_panel(mtm, label, center) else {
+                let Some((window, pill_view, label)) = build_panel(mtm, label, center) else {
                     log::warn!("hud panel creation failed for display {}", card.display_id);
                     return;
                 };
-                self.panels
-                    .insert(card.display_id, HudPanel { window, label });
+                self.panels.insert(
+                    card.display_id,
+                    HudPanel {
+                        window,
+                        pill_view,
+                        label,
+                    },
+                );
                 return;
             };
             refit_panel(panel, &card.label(), card.focused, center);
@@ -291,46 +350,41 @@ mod imp {
         panel
             .label
             .setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
-        // The window resizes its content view to fill on setFrame, so the
-        // effect view (and the rounded clipping) tracks the new capsule.
-        // No display flag: the next run-loop pass draws it — pills flash,
-        // they don't animate. Re-centered per size so a shorter text never
-        // leaves the pill off-center.
+        // Resize first so `HudPillView`'s bounds reflect the new dimensions,
+        // then mark the full new bounds dirty and display so `drawRect:`
+        // repaints the entire capsule and hairline border without stale corners.
+        // Re-centered per size so shorter/longer text never leaves the pill off-center.
         panel
             .window
             .setFrame_display(pill_frame(width, height, center), false);
+        panel.pill_view.setNeedsDisplay(true);
+        panel.window.displayIfNeeded();
     }
 
-    /// Create the borderless window and rounded `NSVisualEffectView` HUD backing for one pill.
+    /// Create the borderless window and plain CPU-drawn `HudPillView` backing for one pill.
     fn build_panel(
         mtm: MainThreadMarker,
         label: Retained<NSTextField>,
         center: (f64, f64),
-    ) -> Option<(Retained<HudWindow>, Retained<NSTextField>)> {
+    ) -> Option<(
+        Retained<HudWindow>,
+        Retained<HudPillView>,
+        Retained<NSTextField>,
+    )> {
         let text_size = label.frame().size;
         let width = text_size.width + PADDING_X * 2.0;
         let height = text_size.height + PADDING_Y * 2.0;
 
-        let effect = NSVisualEffectView::new(mtm);
-        effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
-        effect.setState(NSVisualEffectState::Active);
-        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        effect.setWantsLayer(true);
-        let layer: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![&effect, layer] };
-        if let Some(layer) = layer {
-            unsafe {
-                let _: () = msg_send![&layer, setCornerRadius: CORNER_RADIUS];
-                let _: () = msg_send![&layer, setMasksToBounds: true];
-            }
-        }
-        effect.setFrame(NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(width, height),
-        ));
+        let pill_view: Retained<HudPillView> = unsafe {
+            let allocated = HudPillView::alloc(mtm);
+            msg_send![
+                allocated,
+                initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height))
+            ]
+        };
 
         label.setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
-        effect.addSubview(&label);
+        pill_view.addSubview(&label);
 
         let frame = pill_frame(width, height, center);
         let window: Retained<HudWindow> = unsafe {
@@ -350,9 +404,9 @@ mod imp {
                 | NSWindowCollectionBehavior::Stationary,
         );
         window.setIgnoresMouseEvents(true);
-        window.setContentView(Some(&effect));
+        window.setContentView(Some(&pill_view));
         window.orderFrontRegardless();
-        Some((window, label.clone()))
+        Some((window, pill_view, label.clone()))
     }
 
     struct DrainState {

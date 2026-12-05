@@ -222,6 +222,7 @@ impl StateManager {
             }
         }
 
+        let pill_enabled = settings.pill_enabled && !ui.is_headless();
         let mut state = Self {
             workspaces,
             displays,
@@ -248,7 +249,7 @@ impl StateManager {
             cached_hidden_strategy: Some(settings.windows.hidden_strategy),
             cached_fullscreen_strategy: Some(settings.windows.fullscreen),
             focus_first_on_switch: settings.focus_first_on_switch,
-            pill_enabled: settings.pill_enabled,
+            pill_enabled,
             pill_duration_ms: settings.pill_duration_ms,
             // Force an immediate background sweep on the first tick: login-time
             // Firefox is often still transient (not manageable / not resizable)
@@ -333,14 +334,26 @@ impl StateManager {
     }
 
     fn reload_config(&mut self) {
+        self.reload_config_from(&crate::config::config_file_path());
+    }
+
+    pub(super) fn reload_config_from(&mut self, path: &std::path::Path) {
         log::info!("Reloading config...");
-        let (updated_settings, updated_keybinds) = match crate::config::loader::load() {
+        let (updated_settings, updated_keybinds) = match crate::config::loader::load_from(path) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("Failed to reload config: {}. Keeping previous config.", e);
                 return;
             }
         };
+        self.apply_reloaded_config(updated_settings, updated_keybinds);
+    }
+
+    pub(super) fn apply_reloaded_config(
+        &mut self,
+        updated_settings: Settings,
+        updated_keybinds: crate::config::keybinds::KeybindConfig,
+    ) {
         match self.dispatcher.lock() {
             Ok(mut dispatcher) => {
                 let count = dispatcher.reload(
@@ -354,12 +367,24 @@ impl StateManager {
             }
             Err(_) => log::warn!("Key dispatcher mutex poisoned during reload"),
         }
-        self.configure_pills(
-            updated_settings.pill_enabled,
-            updated_settings.pill_duration_ms,
-        );
-        self.ui
-            .set_menubar_enabled(updated_settings.menubar.enabled);
+        if self.ui.is_headless() {
+            if updated_settings.menubar.enabled || updated_settings.pill_enabled {
+                log::warn!(
+                    "PengWM started in Headless mode (menubar and workspace pills disabled); restart pengwm to enable UI surfaces"
+                );
+                eprintln!(
+                    "warning: PengWM started in Headless mode; restart pengwm to enable the menubar or workspace pills."
+                );
+            }
+            self.configure_pills(false, updated_settings.pill_duration_ms);
+        } else {
+            self.configure_pills(
+                updated_settings.pill_enabled,
+                updated_settings.pill_duration_ms,
+            );
+            self.ui
+                .set_menubar_enabled(updated_settings.menubar.enabled);
+        }
         self.gap_outer = updated_settings.gap_outer.max(0) as f64;
         self.gap_inner = updated_settings.gap_inner.max(0) as f64;
         self.main_ratio = pengwm_core::workspace::clamp_main_ratio(updated_settings.main_ratio);
@@ -607,6 +632,9 @@ impl StateManager {
     /// (`is_visible`, so two outputs → two markers); `active_workspace`
     /// is the focused one.
     fn publish_bar_state(&mut self) {
+        if self.ui.is_headless() {
+            return;
+        }
         let active_idx = self.active_workspace_idx();
         let split_direction = self.workspaces[active_idx].focused_split_direction();
 

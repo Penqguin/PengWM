@@ -536,3 +536,127 @@ fn workspace_switch_to_empty_focuses_nothing() {
         "empty destination must not issue a focus call"
     );
 }
+
+#[test]
+fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
+    let (tx, _) = mpsc::channel(64);
+    let mut settings = crate::config::Settings::default();
+    settings.menubar.enabled = false;
+    settings.pill_enabled = false;
+    let handle = crate::adapter_test::TestHandle::new(make_adapter(1));
+    let mut sm = super::super::StateManager::new(
+        tx,
+        settings,
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        UiHandle::headless(),
+        vec![],
+    );
+    assert!(!sm.pill_enabled);
+
+    let path = std::env::temp_dir().join(format!(
+        "pengwm-headless-reload-{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        "gap_outer = 24\ngap_inner = 12\nmain_ratio = 0.7\npill_enabled = true\npill_duration_ms = 900\n\n[menubar]\nenabled = true\n",
+    )
+    .unwrap();
+
+    sm.reload_config_from(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(sm.gap_outer, 24.0);
+    assert_eq!(sm.gap_inner, 12.0);
+    assert!((sm.main_ratio - 0.7).abs() < f64::EPSILON);
+    assert!(
+        !sm.pill_enabled,
+        "headless mode must keep pill_enabled suppressed after reload"
+    );
+
+    let (rtx, mut rx) = mpsc::channel(1);
+    sm.on_command(Command::ReloadConfig, Some(rtx));
+    assert!(matches!(rx.blocking_recv(), Some(DaemonResponse::Ack)));
+    assert!(!sm.pill_enabled);
+}
+
+#[test]
+fn ui_mode_reload_config_toggles_pills_and_menubar_live() {
+    use crate::ui::UiEvent;
+    use std::sync::{Arc, Mutex};
+
+    let events: Arc<Mutex<Vec<UiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let ui = UiHandle::from_callback(Arc::new(move |ev| {
+        events_sink.lock().unwrap().push(ev);
+    }));
+
+    let (tx, _) = mpsc::channel(64);
+    let handle = crate::adapter_test::TestHandle::new(make_adapter(1));
+    let mut sm = super::super::StateManager::new(
+        tx,
+        crate::config::Settings::default(),
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        ui,
+        vec![],
+    );
+    events.lock().unwrap().clear();
+
+    let path = std::env::temp_dir().join(format!("pengwm-ui-reload-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        "gap_outer = 18\npill_enabled = false\n\n[menubar]\nenabled = false\n",
+    )
+    .unwrap();
+    sm.reload_config_from(&path);
+
+    assert_eq!(sm.gap_outer, 18.0);
+    assert!(!sm.pill_enabled);
+    {
+        let recorded = events.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, UiEvent::Bar(BarMessage::PillHide))));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, UiEvent::SetMenubarEnabled(false))));
+    }
+    events.lock().unwrap().clear();
+    sm.on_command(Command::Workspace { id: 1 }, None);
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, UiEvent::Bar(BarMessage::Pill { .. }))),
+        "disabled pills must not emit Pill cards"
+    );
+
+    std::fs::write(
+        &path,
+        "gap_outer = 18\npill_enabled = true\npill_duration_ms = 750\n\n[menubar]\nenabled = true\n",
+    )
+    .unwrap();
+    sm.reload_config_from(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert!(sm.pill_enabled);
+    assert_eq!(sm.pill_duration_ms, 750);
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, UiEvent::SetMenubarEnabled(true))));
+
+    events.lock().unwrap().clear();
+    sm.on_command(Command::Workspace { id: 1 }, None);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        UiEvent::Bar(BarMessage::Pill {
+            duration_ms: 750,
+            ..
+        })
+    )));
+}
