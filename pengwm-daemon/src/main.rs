@@ -53,9 +53,12 @@ mod macos_main {
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+        NSApplication, NSApplicationActivationPolicy, NSApplicationDidFinishLaunchingNotification,
+        NSEvent, NSEventModifierFlags, NSEventType,
     };
-    use objc2_foundation::{NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+    use objc2_foundation::{
+        NSNotificationCenter, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer,
+    };
     use pengwm_core::command::{BarMessage, BarState, Command};
     use pengwm_daemon::config::Settings;
     use pengwm_daemon::event_loop::{DaemonEvent, EventLoop};
@@ -281,7 +284,126 @@ mod macos_main {
         });
     }
 
-    pub fn run(settings: Settings, dispatcher: Arc<Mutex<KeyDispatcher>>) {
+    fn install_signal_handler(
+        event_tx_slot: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+        quit_requested: Arc<AtomicBool>,
+        wake_fn: fn(),
+    ) {
+        // Ctrl-C / SIGTERM handler: route through Command::Quit when active so
+        // the session saves, or flip `quit_requested` while waiting on AX.
+        let _ = ctrlc::set_handler(move || {
+            log::info!("Signal received — requesting quit");
+            let tx_opt = {
+                let slot = event_tx_slot.lock().unwrap();
+                if let Some(tx) = slot.as_ref() {
+                    Some(tx.clone())
+                } else {
+                    quit_requested.store(true, Ordering::SeqCst);
+                    None
+                }
+            };
+            if let Some(tx) = tx_opt {
+                if tx
+                    .blocking_send(DaemonEvent::Command(Command::Quit, None))
+                    .is_err()
+                {
+                    quit_requested.store(true, Ordering::SeqCst);
+                }
+            }
+            wake_fn();
+        });
+    }
+
+    /// Run PengWM in Headless mode (`!menubar.enabled && !pill_enabled` at startup),
+    /// skipping `NSApplication.run()`, `menubar`, and `hud` to stay at the
+    /// `CFRunLoopRunInMode` memory floor (ADR-0012).
+    pub fn run_headless(settings: Settings, dispatcher: Arc<Mutex<KeyDispatcher>>) {
+        let mtm = MainThreadMarker::new().expect("daemon_main must run on the main thread");
+        objc2::rc::autoreleasepool(|_| {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            let center = NSNotificationCenter::defaultCenter();
+            unsafe {
+                center.postNotificationName_object(
+                    NSApplicationDidFinishLaunchingNotification,
+                    Some(&app),
+                );
+            }
+        });
+
+        macos::cf::install_main_run_loop_waker();
+        ui::set_wake_hook(macos::cf::wake_main_run_loop);
+
+        let event_tx_slot: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>> =
+            Arc::new(Mutex::new(None));
+        let quit_requested = Arc::new(AtomicBool::new(false));
+        install_signal_handler(
+            Arc::clone(&event_tx_slot),
+            Arc::clone(&quit_requested),
+            macos::cf::wake_main_run_loop,
+        );
+
+        if !macos::ax_element::is_process_trusted() {
+            eprintln!("PengWM needs Accessibility permissions to control windows.");
+            eprintln!("Opening System Settings…\n");
+            macos::ax_element::request_trusted_access();
+            eprintln!("Grant permission in: System Settings → Privacy & Security → Accessibility");
+            eprintln!("Waiting for Accessibility permission…");
+
+            let mut last_poll = Instant::now();
+            loop {
+                if quit_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                if last_poll.elapsed() >= Duration::from_secs(1) {
+                    last_poll = Instant::now();
+                    if macos::ax_element::is_process_trusted() {
+                        eprintln!("\n✓ Permission granted. Starting PengWM…");
+                        break;
+                    }
+                }
+                let remaining = Duration::from_secs(1).saturating_sub(last_poll.elapsed());
+                macos::cf::run_loop_pump(remaining.as_secs_f64().max(0.01));
+            }
+        }
+
+        if quit_requested.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // Bound every AX request before the first one is issued: a wedged
+        // app must never stall the run loop that serves keybinds.
+        macos::ax_element::set_global_messaging_timeout(macos::ax_element::MESSAGING_TIMEOUT_SECS);
+
+        eprintln!("Initializing event loop and state…");
+        let (mut event_loop, tx) =
+            EventLoop::new_with_ui(settings, Arc::clone(&dispatcher), UiHandle::headless());
+        *event_tx_slot.lock().unwrap() = Some(tx.clone());
+
+        if quit_requested.load(Ordering::SeqCst) {
+            return;
+        }
+
+        eprintln!("Starting global keybind tap…");
+        let _event_tap = macos::event_tap::start(tx.clone(), Arc::clone(&dispatcher));
+
+        eprintln!("Attaching app lifecycle observers…");
+        macos::ns_workspace::observe(tx.clone());
+
+        eprintln!("Registering display hotplug callback…");
+        macos::cg_display::register_hotplug_callback(tx.clone());
+
+        eprintln!("Starting IPC server…");
+        let ipc_tx = tx.clone();
+        thread::spawn(move || {
+            ipc_server::start_ipc_server(ipc_tx);
+        });
+
+        eprintln!("PengWM daemon ready (headless, pid {})", std::process::id());
+        while objc2::rc::autoreleasepool(|_| event_loop.pump()) {}
+    }
+
+    pub fn run_ui(settings: Settings, dispatcher: Arc<Mutex<KeyDispatcher>>) {
         let mtm = MainThreadMarker::new().expect("daemon_main must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -331,25 +453,11 @@ mod macos_main {
             }
         }));
 
-        // Ctrl-C / SIGTERM handler: route through Command::Quit when active so
-        // the session saves, or stop NSApplication immediately if waiting on AX.
-        {
-            let signal_tx_slot = Arc::clone(&event_tx_slot);
-            let signal_quit = Arc::clone(&quit_requested);
-            let _ = ctrlc::set_handler(move || {
-                log::info!("Signal received — requesting quit");
-                let sent = if let Some(tx) = signal_tx_slot.lock().unwrap().clone() {
-                    tx.blocking_send(DaemonEvent::Command(Command::Quit, None))
-                        .is_ok()
-                } else {
-                    false
-                };
-                if !sent {
-                    signal_quit.store(true, Ordering::SeqCst);
-                }
-                wake_main_loop();
-            });
-        }
+        install_signal_handler(
+            Arc::clone(&event_tx_slot),
+            Arc::clone(&quit_requested),
+            wake_main_loop,
+        );
 
         let mut rt = DaemonRuntime {
             event_loop: None,
@@ -436,7 +544,12 @@ fn daemon_main() {
 
     #[cfg(target_os = "macos")]
     {
-        macos_main::run(settings, dispatcher);
+        match pengwm_daemon::ui::RuntimeMode::from_settings(&settings) {
+            pengwm_daemon::ui::RuntimeMode::Ui => macos_main::run_ui(settings, dispatcher),
+            pengwm_daemon::ui::RuntimeMode::Headless => {
+                macos_main::run_headless(settings, dispatcher);
+            }
+        }
     }
 
     #[cfg(not(target_os = "macos"))]

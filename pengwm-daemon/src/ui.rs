@@ -3,6 +3,31 @@ use std::sync::{Arc, OnceLock};
 use pengwm_core::command::BarMessage;
 use tokio::sync::mpsc;
 
+use crate::config::Settings;
+
+/// Startup-selected daemon runtime mode (ADR-0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeMode {
+    /// At least one UI surface (`[menubar] enabled` or `pill_enabled`) is
+    /// enabled at startup; runs `NSApplication.run()`.
+    Ui,
+    /// Both `[menubar] enabled` and `pill_enabled` are `false` at startup;
+    /// skips `NSApplication.run()`, `menubar`, and `hud`, running directly on
+    /// `CFRunLoopRunInMode`.
+    Headless,
+}
+
+impl RuntimeMode {
+    /// Classify startup runtime mode from configuration.
+    pub fn from_settings(settings: &Settings) -> Self {
+        if !settings.menubar.enabled && !settings.pill_enabled {
+            Self::Headless
+        } else {
+            Self::Ui
+        }
+    }
+}
+
 /// Events emitted by the daemon state engine toward the in-process UI layer.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
@@ -19,6 +44,7 @@ pub struct UiHandle {
 #[derive(Clone)]
 enum UiSink {
     Noop,
+    Headless,
     Channel(mpsc::Sender<BarMessage>),
     Callback(Arc<dyn Fn(UiEvent) + Send + Sync>),
 }
@@ -27,6 +53,19 @@ impl UiHandle {
     /// Drop all UI updates (used by tests that do not inspect UI messages).
     pub fn noop() -> Self {
         Self { sink: UiSink::Noop }
+    }
+
+    /// Headless runtime handle: suppresses UI emission and marks `reload-config`
+    /// transitions to UI surfaces as requiring a daemon restart.
+    pub fn headless() -> Self {
+        Self {
+            sink: UiSink::Headless,
+        }
+    }
+
+    /// True only when the daemon started in Headless mode.
+    pub fn is_headless(&self) -> bool {
+        matches!(self.sink, UiSink::Headless)
     }
 
     /// Forward `BarMessage` payloads into a test channel.
@@ -46,7 +85,7 @@ impl UiHandle {
     /// Publish a `BarMessage` (`State`, `Pill`, `PillRetain`, `PillHide`).
     pub fn send(&self, msg: BarMessage) {
         match &self.sink {
-            UiSink::Noop => {}
+            UiSink::Noop | UiSink::Headless => {}
             UiSink::Channel(tx) => {
                 let _ = tx.try_send(msg);
             }
@@ -75,5 +114,40 @@ pub fn set_wake_hook(hook: fn()) {
 pub fn wake_main_loop() {
     if let Some(hook) = WAKE_HOOK.get() {
         hook();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_mode_classifies_all_four_ui_combinations() {
+        let mut settings = Settings::default();
+
+        settings.menubar.enabled = true;
+        settings.pill_enabled = true;
+        assert_eq!(RuntimeMode::from_settings(&settings), RuntimeMode::Ui);
+
+        settings.menubar.enabled = true;
+        settings.pill_enabled = false;
+        assert_eq!(RuntimeMode::from_settings(&settings), RuntimeMode::Ui);
+
+        settings.menubar.enabled = false;
+        settings.pill_enabled = true;
+        assert_eq!(RuntimeMode::from_settings(&settings), RuntimeMode::Ui);
+
+        settings.menubar.enabled = false;
+        settings.pill_enabled = false;
+        assert_eq!(RuntimeMode::from_settings(&settings), RuntimeMode::Headless);
+    }
+
+    #[test]
+    fn ui_handle_distinguishes_headless_from_noop_and_test_channels() {
+        assert!(UiHandle::headless().is_headless());
+        assert!(!UiHandle::noop().is_headless());
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(!UiHandle::from_channel(tx).is_headless());
+        assert!(!UiHandle::from_callback(Arc::new(|_| {})).is_headless());
     }
 }

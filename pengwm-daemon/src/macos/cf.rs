@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub use core_foundation::array::{
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
@@ -27,7 +27,11 @@ use core_foundation::number::{
     kCFNumberFloat64Type, kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
     CFNumberType,
 };
-use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode, CFRunLoopSourceRef};
+use core_foundation::runloop::{
+    kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent,
+    CFRunLoopRef, CFRunLoopRunInMode, CFRunLoopSourceContext, CFRunLoopSourceCreate,
+    CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
+};
 use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 pub use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef};
 
@@ -77,6 +81,7 @@ impl_cf_ptr!(AXUIElementRef);
 impl_cf_ptr!(AXObserverRef);
 impl_cf_ptr!(AXValueRef);
 impl_cf_ptr!(CFRunLoopSourceRef);
+impl_cf_ptr!(CFRunLoopRef);
 impl_cf_ptr!(CFMachPortRef);
 
 impl_cf_const_ptr!(CFArrayRef);
@@ -319,6 +324,79 @@ pub fn run_loop_pump(seconds: f64) {
     }
 }
 
+extern "C" fn waker_perform(_info: *const c_void) {}
+
+/// Thread-safe wakeup source for a `CFRunLoop` pumped via `run_loop_pump`.
+/// `CFRunLoopWakeUp` alone does not cause `CFRunLoopRunInMode(..., true)` to
+/// return early without a signaled source; pairing a version-0 `CFRunLoopSource`
+/// (`CFRunLoopSourceSignal` + `CFRunLoopWakeUp`) wakes the pump immediately
+/// even if signaled right before `run_loop_pump` is entered.
+pub struct RunLoopWaker {
+    run_loop: CFRef<CFRunLoopRef>,
+    source: CFRef<CFRunLoopSourceRef>,
+}
+
+// SAFETY: `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are documented
+// thread-safe in CoreFoundation, and both refs are retained for `Self`'s lifetime.
+unsafe impl Send for RunLoopWaker {}
+unsafe impl Sync for RunLoopWaker {}
+
+impl RunLoopWaker {
+    /// Attach a wakeup source to the current thread's `CFRunLoop`.
+    pub fn for_current_thread() -> Option<Self> {
+        unsafe {
+            let run_loop = CFRef::from_get(CFRunLoopGetCurrent())?;
+            let mut ctx = CFRunLoopSourceContext {
+                version: 0,
+                info: std::ptr::null_mut(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+                equal: None,
+                hash: None,
+                schedule: None,
+                cancel: None,
+                perform: waker_perform,
+            };
+            let source = CFRef::from_create(CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx))?;
+            CFRunLoopAddSource(run_loop.ptr(), source.ptr(), kCFRunLoopCommonModes);
+            Some(Self { run_loop, source })
+        }
+    }
+
+    /// Signal the run loop to wake immediately from any thread.
+    pub fn wake(&self) {
+        unsafe {
+            CFRunLoopSourceSignal(self.source.ptr());
+            CFRunLoopWakeUp(self.run_loop.ptr());
+        }
+    }
+}
+
+impl Drop for RunLoopWaker {
+    fn drop(&mut self) {
+        unsafe {
+            CFRunLoopSourceInvalidate(self.source.ptr());
+        }
+    }
+}
+
+static MAIN_RUN_LOOP_WAKER: OnceLock<RunLoopWaker> = OnceLock::new();
+
+/// Install the main thread's `CFRunLoop` wakeup source for Headless mode.
+pub fn install_main_run_loop_waker() {
+    let _ = MAIN_RUN_LOOP_WAKER.get_or_init(|| {
+        RunLoopWaker::for_current_thread().expect("main CFRunLoop waker initialization failed")
+    });
+}
+
+/// Wake the Headless mode main `CFRunLoop` immediately; safe from any thread.
+pub fn wake_main_run_loop() {
+    if let Some(waker) = MAIN_RUN_LOOP_WAKER.get() {
+        waker.wake();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +526,35 @@ mod tests {
             ));
             assert!(uuid_from_cf_string(std::ptr::null()).is_none());
         }
+    }
+
+    #[test]
+    fn run_loop_waker_wakes_pump_immediately() {
+        let waker = std::sync::Arc::new(RunLoopWaker::for_current_thread().expect("waker"));
+
+        // Pre-signaled before entering `run_loop_pump`: returns at once.
+        waker.wake();
+        let pre = std::time::Instant::now();
+        run_loop_pump(1.0);
+        assert!(
+            pre.elapsed() < std::time::Duration::from_millis(200),
+            "pre-signaled wake took {:?}",
+            pre.elapsed()
+        );
+
+        // Signaled from a background thread while sleeping in `run_loop_pump`.
+        let bg_waker = std::sync::Arc::clone(&waker);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bg_waker.wake();
+        });
+        let bg = std::time::Instant::now();
+        run_loop_pump(1.0);
+        assert!(
+            bg.elapsed() < std::time::Duration::from_millis(250),
+            "cross-thread wake took {:?}",
+            bg.elapsed()
+        );
+        handle.join().unwrap();
     }
 }
