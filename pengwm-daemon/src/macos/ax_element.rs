@@ -3,8 +3,7 @@ use std::ptr;
 
 use accessibility_sys::*;
 use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-use core_foundation::base::{CFEqual, CFTypeRef, TCFType};
-use core_foundation::boolean::kCFBooleanTrue;
+use core_foundation::base::{CFTypeRef, TCFType};
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
@@ -12,8 +11,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 
-use super::cf_intern::intern;
-use super::cf_ref::CFRef;
+use super::cf::{self, intern, CFRef};
 
 pub fn is_process_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
@@ -265,7 +263,7 @@ pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
     AXUIElementPerformAction(element, raise_name);
 
     let main_name = intern(kAXMainAttribute);
-    AXUIElementSetAttributeValue(element, main_name, kCFBooleanTrue as CFTypeRef);
+    AXUIElementSetAttributeValue(element, main_name, cf::cf_bool(true));
 
     let Some(app) = create_app_element(pid) else {
         return;
@@ -487,12 +485,7 @@ impl Drop for EnhancedUiGuard {
 /// `element` must be a valid, retained `AXUIElementRef`.
 unsafe fn set_bool_attribute(element: AXUIElementRef, attribute: &'static str, value: bool) {
     let name = intern(attribute);
-    let cf_value = if value {
-        kCFBooleanTrue
-    } else {
-        core_foundation::boolean::kCFBooleanFalse
-    };
-    let err = AXUIElementSetAttributeValue(element, name, cf_value as CFTypeRef);
+    let err = AXUIElementSetAttributeValue(element, name, cf::cf_bool(value));
     if err != kAXErrorSuccess {
         log::debug!("set {}={} failed: {}", attribute, value, error_string(err));
     }
@@ -552,5 +545,5 @@ pub unsafe fn bool_attribute(element: AXUIElementRef, attribute: &'static str) -
     let Some(value) = CFRef::from_create(value) else {
         return false;
     };
-    CFEqual(value.ptr(), kCFBooleanTrue as CFTypeRef) != 0
+    cf::is_cf_true(value.ptr())
 }

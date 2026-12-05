@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
 
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +13,7 @@ use pengwm_daemon::event_loop::EventLoop;
 use pengwm_daemon::key_dispatch::{KeyDispatcher, PrefixConfig};
 use pengwm_daemon::macos::ax_element;
 use pengwm_daemon::macos::ax_observer::WindowObservation;
+use pengwm_daemon::macos::cf::CFRef;
 use pengwm_daemon::macos::cg_display;
 
 fn test_dispatcher() -> Arc<Mutex<KeyDispatcher>> {
@@ -82,16 +82,14 @@ fn macos_ffi_integration() {
     }
 
     // 6. Check classification on application element
-    let app_elem = unsafe { accessibility_sys::AXUIElementCreateApplication(front_pid) };
-    if !app_elem.is_null() {
-        let class = unsafe { ax_element::classify(app_elem) };
+    if let Some(app_elem) =
+        unsafe { CFRef::from_create(accessibility_sys::AXUIElementCreateApplication(front_pid)) }
+    {
+        let class = unsafe { ax_element::classify(app_elem.ptr()) };
         assert!(
             !class.is_manageable(),
             "application elements should not classify as manageable windows"
         );
-        unsafe {
-            core_foundation::base::CFRelease(app_elem as *const c_void);
-        }
     }
 }
 

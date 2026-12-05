@@ -6,8 +6,8 @@
   — unit-testable on any platform. macOS FFI lives entirely in `pengwm-daemon`.
 - **IPC:** CLI commands are sent over a Unix Domain Socket at `/tmp/pengwm.sock`
   as JSON serialized `Command` enums.
-- **Single-threaded state:** The event loop (CFRunLoop + mpsc) dispatches all
-  macOS notifications, CLI commands, and keybinds on one thread.
+- **Single-threaded state:** The event loop (`macos::cf::run_loop_pump` + mpsc) dispatches all
+  macOS notifications, CLI commands, keybinds, and zero-thread config-file polls on one thread.
 
 ## Event Flow
 
@@ -91,12 +91,14 @@ forced into the popup fate by routing.
 Two implementations:
 
 - **MacOsAdapter** (prod) — owns a `WindowElementCache` (`HashMap<WindowId,
-  AXUIElementRef>`), routes geometry writes through `macos::window_writer`
+  CachedElement>` using `macos::cf::CFRef<AXUIElementRef>`), routes geometry writes through `macos::window_writer`
   (unified AX retry/wedge nudge, stale refresh, and CG grounding behind a
   narrow `WindowWriteBackend` seam), and owns per-instance
   `DisplayGeometryTracker` state for AppKit/top-band insets without process
-  globals. Observer callbacks populate the element cache on `WindowCreated`
-  (`CFRetain` + insert) and evict on `WindowDestroyed` (remove + `CFRelease`).
+  globals. `macos::cf` consolidates `CFRef<P>` RAII ownership, string interning,
+  zero-retain borrowed CF accessors, and `run_loop_pump`. Observer callbacks
+  populate the element cache on `WindowCreated` (`CFRef::from_get` + insert)
+  and evict on `WindowDestroyed` (`retire_window` → drop).
   Hot-path operations like `set_window_rect` are O(1) cache lookups instead
   of O(n) AX element scans. `with_callback` (taking
   `Box<dyn Fn(DaemonEvent) + Send>`) is an inherent constructor, not part of
@@ -247,11 +249,14 @@ StateManager: recv DaemonEvent
 
 Every command source feeds the same `Command` vocabulary. The CLI parses clap
 subcommands; the keybind surface parses action strings (`Command::parse_action`)
-for the TOML config. At startup, `config::loader::resolve()` runs once to yield
-resolved `Settings` and `KeybindConfig`, constructing a single shared
-`Arc<Mutex<KeyDispatcher>>` passed through `EventLoop` into `StateManager` and
-`macos::event_tap` (`StateManager::reload_config` updates it via atomic
-`reload`). `macos::event_tap` is kept to CGEventTap lifecycle and FFI
+for the TOML config. At startup, `config::loader::resolve()` runs once — reading
+and parsing the TOML in a single pass (`RawConfig`) to yield resolved `Settings`
+and `KeybindConfig`, constructing a single shared `Arc<Mutex<KeyDispatcher>>`
+passed through `EventLoop` into `StateManager` and `macos::event_tap`
+(`StateManager::reload_config` updates it via atomic `reload`). `ConfigWatcher`
+(`config::watcher`) polls `std::fs::metadata` stamps directly from `EventLoop::pump`
+(500ms idle cadence, 100ms settle window, zero background threads) to trigger live
+reloads. `macos::event_tap` is kept to CGEventTap lifecycle and FFI
 marshalling, delegating every keydown to `KeyDispatcher::on_keydown` (prefix
 arming/timeout, modifier masking, `SYSTEM_SAFE_SHORTCUTS` bypass, direct
 chords, and `!Command::is_repeatable()` autorepeat swallowing). The reply slot
@@ -284,9 +289,9 @@ window for unreadable elements.
 
 | Crate | Deps | Purpose |
 |-------|------|---------|
-| `pengwm-core` | serde, serde_json | Types, layout math, workspace logic |
-| `pengwm-daemon` | core, tokio, clap, accessibility-sys, objc2 | Single `pengwm` binary: daemon, CLI parser, UDS sender/server |
-| `pengwm-menubar` | core, objc2 (macOS) | Menu-bar icon: workspace/app list |
+| `pengwm-core` | log, serde, serde_json | Types, layout math, workspace logic |
+| `pengwm-daemon` | core, tokio (sync), clap, toml, anyhow, env_logger (no regex), accessibility-sys, core-foundation, objc2* (trimmed features, macOS) | Single `pengwm` binary: daemon, CLI parser, UDS sender/server |
+| `pengwm-menubar` | core, serde_json, env_logger (no regex), objc2* (trimmed features, macOS) | Menu-bar icon: workspace/app list, workspace pills |
 
 ## Menubar
 

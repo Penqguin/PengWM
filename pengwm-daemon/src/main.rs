@@ -139,8 +139,7 @@ fn daemon_main() {
         tap
     };
 
-    eprintln!("[7/7] Starting IPC server and config watcher…");
-    config::watcher::watch(tx.clone());
+    eprintln!("[7/7] Starting IPC server…");
 
     // Ctrl-C / SIGTERM handler: forward Quit through the same channel so
     // the session is saved before exit.

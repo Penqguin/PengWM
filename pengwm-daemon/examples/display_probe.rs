@@ -4,31 +4,23 @@
 //! per-display top insets the WM folds into tiling. Run from the repo root:
 //! `cargo run -p pengwm-daemon --example display_probe`
 
-use core_graphics::display::CGDisplay;
+use pengwm_daemon::macos::cg_display::{
+    active_displays, primary_display_id, raw_display_snapshots,
+};
 
 fn main() {
-    let ids = match CGDisplay::active_displays() {
-        Ok(ids) => ids,
-        Err(e) => {
-            println!("CGDisplay::active_displays() failed: {e:?}");
-            return;
-        }
-    };
-    println!("CGDisplay::active_displays() ids: {ids:?}");
-    let mut raw_map = Vec::new();
-    for &id in &ids {
-        let b = CGDisplay::new(id).bounds();
-        raw_map.push((id, (b.origin.x, b.origin.y), (b.size.width, b.size.height)));
+    let snapshots = raw_display_snapshots();
+    let ids: Vec<u32> = snapshots.iter().map(|s| s.id).collect();
+    println!("raw_display_snapshots() ids: {ids:?}");
+    for snap in &snapshots {
         println!(
-            "raw CG bounds id={}: origin=({:?}) size=({:?})",
-            id,
-            (b.origin.x, b.origin.y),
-            (b.size.width, b.size.height)
+            "raw CG bounds id={}: origin={:?} size={:?} appkit_inset={}px",
+            snap.id, snap.raw_origin, snap.raw_size, snap.appkit_inset
         );
     }
 
     println!("---- daemon view (inset-clamped AX space) ----");
-    for info in pengwm_daemon::macos::cg_display::active_displays() {
+    for info in active_displays() {
         println!(
             "active_display id={}: origin={:?} size={:?}",
             info.id, info.origin, info.size
@@ -44,9 +36,7 @@ fn main() {
     }
 
     println!("---- primary ----");
-    println!("CGMainDisplayID: {:?}", unsafe {
-        core_graphics::display::CGMainDisplayID()
-    });
+    println!("CGMainDisplayID: {:?}", primary_display_id());
 }
 
 fn crate_ns_screens() {

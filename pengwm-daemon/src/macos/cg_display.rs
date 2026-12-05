@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
-use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use pengwm_core::layout::Rect;
 use tokio::sync::mpsc;
 
@@ -257,14 +256,21 @@ impl DisplayGeometryTracker {
 
 /// Stateless FFI snapshot of active CoreGraphics displays and AppKit top insets.
 pub fn raw_display_snapshots() -> Vec<RawDisplaySnapshot> {
-    let ids = match CGDisplay::active_displays() {
-        Ok(ids) => ids,
-        Err(_) => return Vec::new(),
-    };
+    let mut count: u32 = 0;
+    if unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) } != 0 || count == 0 {
+        return Vec::new();
+    }
+    let mut ids = vec![0u32; count as usize];
+    let mut actual: u32 = 0;
+    if unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut actual) } != 0 {
+        return Vec::new();
+    }
+    ids.truncate(actual as usize);
+
     let insets = ns_workspace::screen_top_insets();
     ids.into_iter()
         .map(|id| {
-            let bounds = CGDisplay::new(id).bounds();
+            let bounds = unsafe { CGDisplayBounds(id) };
             let appkit_inset = insets
                 .iter()
                 .find(|(display_id, _)| *display_id == id)
@@ -285,10 +291,33 @@ pub fn active_displays() -> Vec<DisplayInfo> {
 }
 
 pub fn primary_display_id() -> u32 {
-    unsafe { core_graphics::display::CGMainDisplayID() }
+    unsafe { CGMainDisplayID() }
 }
 
+type CGDirectDisplayID = u32;
+type CGError = i32;
 type CGDisplayChangeFlags = u32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
 
 type CGDisplayReconfigurationCallBack = unsafe extern "C" fn(
     display: CGDirectDisplayID,
@@ -325,6 +354,13 @@ pub fn refresh_appkit_screen_list() {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> CGError;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayRegisterReconfigurationCallback(
         callback: Option<CGDisplayReconfigurationCallBack>,
         refcon: *mut c_void,

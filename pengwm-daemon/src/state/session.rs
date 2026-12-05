@@ -6,31 +6,86 @@ use serde::{Deserialize, Serialize};
 use pengwm_core::workspace::Workspace;
 
 mod string_key_map {
-    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{de, Deserializer, Serializer};
     use std::collections::BTreeMap;
+
+    fn format_u32(mut n: u32, buf: &mut [u8; 10]) -> &str {
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        std::str::from_utf8(&buf[i..]).expect("ASCII digits are valid UTF-8")
+    }
 
     pub fn serialize<S>(map: &BTreeMap<u32, usize>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let string_map: BTreeMap<String, usize> =
-            map.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        string_map.serialize(serializer)
+        use serde::ser::SerializeMap;
+        let mut ser = serializer.serialize_map(Some(map.len()))?;
+        let mut buf = [0u8; 10];
+        for (&k, &v) in map {
+            ser.serialize_entry(format_u32(k, &mut buf), &v)?;
+        }
+        ser.end()
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<u32, usize>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let string_map = BTreeMap::<String, usize>::deserialize(deserializer)?;
-        string_map
-            .into_iter()
-            .map(|(k, v)| {
-                k.parse::<u32>()
-                    .map(|nk| (nk, v))
-                    .map_err(de::Error::custom)
-            })
-            .collect()
+        struct U32Key(u32);
+
+        impl<'de> de::Deserialize<'de> for U32Key {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct KeyVisitor;
+
+                impl de::Visitor<'_> for KeyVisitor {
+                    type Value = U32Key;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a u32 integer encoded as a string key")
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        v.parse::<u32>().map(U32Key).map_err(E::custom)
+                    }
+                }
+
+                deserializer.deserialize_str(KeyVisitor)
+            }
+        }
+
+        struct MapVisitor;
+
+        impl<'de> de::Visitor<'de> for MapVisitor {
+            type Value = BTreeMap<u32, usize>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map with stringified u32 keys")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: de::MapAccess<'de>,
+            {
+                let mut map = BTreeMap::new();
+                while let Some((U32Key(k), v)) = access.next_entry()? {
+                    map.insert(k, v);
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor)
     }
 }
 
@@ -314,5 +369,19 @@ mod tests {
             loaded.placements[0].bundle.as_deref(),
             Some("org.mozilla.firefox")
         );
+    }
+
+    #[test]
+    fn string_key_map_roundtrips_edge_keys_and_rejects_non_u32() {
+        let ws = Workspace::new("Dev".into(), 1, (0, 0), (1920, 1080));
+        let active = BTreeMap::from([(0, 0), (42, 3), (u32::MAX, 7)]);
+        let sess = snapshot_from(&[ws], &active, vec![], 10.0, 5.0);
+        let toml_str = toml::to_string_pretty(&sess).unwrap();
+        let loaded: Session = toml::from_str(&toml_str).unwrap();
+        assert_eq!(loaded.active, active);
+
+        let bad_toml = toml_str.replace("42 = 3", "not-a-u32 = 3");
+        assert_ne!(bad_toml, toml_str);
+        assert!(toml::from_str::<Session>(&bad_toml).is_err());
     }
 }

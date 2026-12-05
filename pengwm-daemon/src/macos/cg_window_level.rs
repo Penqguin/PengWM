@@ -14,35 +14,32 @@
 
 use std::collections::HashMap;
 
-use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
-use core_foundation::base::{CFType, TCFType};
-use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
-use core_foundation::number::{CFNumber, CFNumberRef};
-use core_foundation::string::CFString;
-use core_graphics::window::{
-    copy_window_info, kCGNullWindowID, kCGWindowListOptionExcludeDesktopElements,
-    kCGWindowListOptionOnScreenOnly,
-};
-
 use pengwm_core::tree::WindowId;
 
-use super::cf_intern::intern;
+use super::cf::{
+    self, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFDictionaryRef, CFRef,
+};
 
 const LAYER_NORMAL: i32 = 0;
 
-pub fn is_overlay_level(level: i32) -> bool {
-    level != LAYER_NORMAL
+#[allow(non_upper_case_globals)]
+const kCGNullWindowID: u32 = 0;
+#[allow(non_upper_case_globals)]
+const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
+#[allow(non_upper_case_globals)]
+const kCGWindowListOptionExcludeDesktopElements: u32 = 1 << 4;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
 }
 
-/// The dictionary value for `key` as an i64 via `CFNumber` (get-rule
-/// borrow — the value belongs to the snapshot array).
-fn number_value(dict: CFDictionaryRef, key: &'static str) -> Option<i64> {
-    unsafe {
-        let typed: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(dict);
-        let item = typed.find(intern(key))?;
-        let raw = TCFType::as_concrete_TypeRef(&*item);
-        CFNumber::wrap_under_get_rule(raw as CFNumberRef).to_i64()
-    }
+fn copy_window_info(option: u32) -> Option<CFRef<CFArrayRef>> {
+    unsafe { CFRef::from_create(CGWindowListCopyWindowInfo(option, kCGNullWindowID)) }
+}
+
+pub fn is_overlay_level(level: i32) -> bool {
+    level != LAYER_NORMAL
 }
 
 /// On-screen window id → CG level, from one `CGWindowListCopyWindowInfo`
@@ -53,20 +50,19 @@ pub fn window_levels() -> HashMap<WindowId, i32> {
     let mut levels = HashMap::new();
     let Some(list) = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListOptionExcludeDesktopElements,
-        kCGNullWindowID,
     ) else {
         return levels;
     };
     unsafe {
-        let array_ref = list.as_concrete_TypeRef();
+        let array_ref = list.ptr();
         for i in 0..CFArrayGetCount(array_ref) {
             let dict_ref = CFArrayGetValueAtIndex(array_ref, i) as CFDictionaryRef;
             if dict_ref.is_null() {
                 continue;
             }
             let (Some(number), Some(layer)) = (
-                number_value(dict_ref, "kCGWindowNumber"),
-                number_value(dict_ref, "kCGWindowLayer"),
+                cf::dict_get_i64(dict_ref, "kCGWindowNumber"),
+                cf::dict_get_i64(dict_ref, "kCGWindowLayer"),
             ) else {
                 continue;
             };
@@ -86,50 +82,35 @@ pub fn window_levels() -> HashMap<WindowId, i32> {
 pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect> {
     let list = copy_window_info(
         kCGWindowListOptionExcludeDesktopElements, // 0 = all windows
-        kCGNullWindowID,
     )?;
     unsafe {
-        let array_ref = list.as_concrete_TypeRef();
+        let array_ref = list.ptr();
         for i in 0..CFArrayGetCount(array_ref) {
             let dict_ref = CFArrayGetValueAtIndex(array_ref, i) as CFDictionaryRef;
             if dict_ref.is_null() {
                 continue;
             }
-            let Some(number) = number_value(dict_ref, "kCGWindowNumber") else {
+            let Some(number) = cf::dict_get_i64(dict_ref, "kCGWindowNumber") else {
                 continue;
             };
             if number as WindowId != window_id {
                 continue;
             }
-            let Some(bounds_ref) = dict_value(dict_ref, "kCGWindowBounds") else {
+            let Some(bounds_ref) = cf::dict_get_dict(dict_ref, "kCGWindowBounds") else {
                 continue;
             };
             let (Some(x), Some(y), Some(w), Some(h)) = (
-                number_value(bounds_ref, "X"),
-                number_value(bounds_ref, "Y"),
-                number_value(bounds_ref, "Width"),
-                number_value(bounds_ref, "Height"),
+                cf::dict_get_f64(bounds_ref, "X"),
+                cf::dict_get_f64(bounds_ref, "Y"),
+                cf::dict_get_f64(bounds_ref, "Width"),
+                cf::dict_get_f64(bounds_ref, "Height"),
             ) else {
                 continue;
             };
-            return Some(pengwm_core::layout::Rect::new(
-                x as f64, y as f64, w as f64, h as f64,
-            ));
+            return Some(pengwm_core::layout::Rect::new(x, y, w, h));
         }
     }
     None
-}
-
-/// The dictionary value for `key` as a `CFDictionaryRef` (get-rule
-/// borrow — the value belongs to the snapshot array). The bounds
-/// sub-dictionary lives under `kCGWindowBounds`.
-fn dict_value(dict: CFDictionaryRef, key: &'static str) -> Option<CFDictionaryRef> {
-    unsafe {
-        let typed: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_get_rule(dict);
-        let item = typed.find(intern(key))?;
-        let raw = TCFType::as_concrete_TypeRef(&*item);
-        Some(raw as CFDictionaryRef)
-    }
 }
 
 /// Level of one window, from a fresh on-screen snapshot. `None` when the
@@ -146,8 +127,25 @@ fn dict_value(dict: CFDictionaryRef, key: &'static str) -> Option<CFDictionaryRe
 /// been on screen at snapshot time, but a first-time classification is
 /// by definition for a window that may not have been; absence-from-
 /// cache would then have to force a fresh snapshot anyway, which
-/// collapses the cache back to one snapshot per created window. The
-/// interned dict keys are the win that was actually available here.
+/// collapses the cache back to one snapshot per created window.
 pub fn window_level(window_id: WindowId) -> Option<i32> {
-    window_levels().get(&window_id).copied()
+    let list = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListOptionExcludeDesktopElements,
+    )?;
+    unsafe {
+        let array_ref = list.ptr();
+        for i in 0..CFArrayGetCount(array_ref) {
+            let dict_ref = CFArrayGetValueAtIndex(array_ref, i) as CFDictionaryRef;
+            if dict_ref.is_null() {
+                continue;
+            }
+            let Some(number) = cf::dict_get_i64(dict_ref, "kCGWindowNumber") else {
+                continue;
+            };
+            if number as WindowId == window_id {
+                return cf::dict_get_i64(dict_ref, "kCGWindowLayer").map(|layer| layer as i32);
+            }
+        }
+    }
+    None
 }

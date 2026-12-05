@@ -1,0 +1,452 @@
+//! CoreFoundation ownership, string interning, and zero-retain borrowed reads.
+//!
+//! Consolidates `CFRef<P>` RAII ownership, process-lifetime `&'static str`
+//! interning, borrowed dictionary/array/number/string/UUID accessors, and the
+//! run-loop pump behind one `macos::cf` seam.
+//!
+//! Every borrowed reader goes straight to CoreFoundation's C functions
+//! (`CFDictionaryGetValue`, `CFGetTypeID`, `CFNumberGetValue`, …) without
+//! `wrap_under_get_rule` retain/release churn or heap `String` conversions.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{LazyLock, Mutex};
+
+pub use core_foundation::array::{
+    CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+};
+pub use core_foundation::base::{
+    CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef, TCFType,
+};
+use core_foundation::boolean::{kCFBooleanFalse, kCFBooleanTrue};
+pub use core_foundation::dictionary::{
+    CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef,
+};
+use core_foundation::mach_port::CFMachPortRef;
+use core_foundation::number::{
+    kCFNumberFloat64Type, kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
+    CFNumberType,
+};
+use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopRunInMode, CFRunLoopSourceRef};
+use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+pub use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef};
+
+use accessibility_sys::{AXObserverRef, AXUIElementRef, AXValueRef};
+
+/// A raw CF pointer type `CFRef` can own. One impl per pointer kind the daemon
+/// holds; `release`/`retain` go through the `CFTypeRef` cast.
+pub trait CFPtr: Copy {
+    fn as_cf_type(self) -> CFTypeRef;
+    fn from_null() -> Self;
+    fn is_null(self) -> bool;
+}
+
+macro_rules! impl_cf_ptr {
+    ($ty:ty) => {
+        impl CFPtr for $ty {
+            fn as_cf_type(self) -> CFTypeRef {
+                self as CFTypeRef
+            }
+            fn from_null() -> Self {
+                std::ptr::null_mut()
+            }
+            fn is_null(self) -> bool {
+                self.is_null()
+            }
+        }
+    };
+}
+
+macro_rules! impl_cf_const_ptr {
+    ($ty:ty) => {
+        impl CFPtr for $ty {
+            fn as_cf_type(self) -> CFTypeRef {
+                self as CFTypeRef
+            }
+            fn from_null() -> Self {
+                std::ptr::null()
+            }
+            fn is_null(self) -> bool {
+                self.is_null()
+            }
+        }
+    };
+}
+
+impl_cf_ptr!(AXUIElementRef);
+impl_cf_ptr!(AXObserverRef);
+impl_cf_ptr!(AXValueRef);
+impl_cf_ptr!(CFRunLoopSourceRef);
+impl_cf_ptr!(CFMachPortRef);
+
+impl_cf_const_ptr!(CFArrayRef);
+impl_cf_const_ptr!(CFDictionaryRef);
+impl_cf_const_ptr!(CFStringRef);
+impl_cf_const_ptr!(CFUUIDRef);
+impl_cf_const_ptr!(CFTypeRef);
+
+/// Owns one +1 reference to a CoreFoundation object. `Drop` releases it;
+/// `Clone` takes a second reference (retain). Hand `&*`-style `cf.ptr()`
+/// to C APIs that only borrow for the call's duration.
+pub struct CFRef<P: CFPtr> {
+    ptr: P,
+}
+
+impl<P: CFPtr> CFRef<P> {
+    /// Take ownership of a +1 the caller just created (Create/Copy/Retain
+    /// result). `None` for null — a null has no reference to own, and the
+    /// caller's null-check and the ownership handoff are the same act.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid CF object the caller owns a +1 reference to,
+    /// or null.
+    pub unsafe fn from_create(ptr: P) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr })
+    }
+
+    /// Take ownership by retaining a reference the caller only borrowed
+    /// (Get-rule results, AX notification payloads). `None` for null.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid CF object or null; the call retains it.
+    pub unsafe fn from_get(ptr: P) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        CFRetain(ptr.as_cf_type());
+        Some(Self { ptr })
+    }
+
+    /// The raw pointer, valid while `self` lives (and for any borrowed
+    /// call that doesn't outlive it). Never null.
+    pub fn ptr(&self) -> P {
+        self.ptr
+    }
+
+    /// True when two refs point at the same CF object (`CFEqual` by
+    /// pointer is the identity AX elements are keyed by in caches).
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.ptr.as_cf_type() == other.ptr.as_cf_type()
+    }
+
+    /// Give up ownership without releasing — the object now belongs to
+    /// whatever consumes the raw pointer. Deliberate-leak escape hatch:
+    /// every use should come with a comment saying who releases instead.
+    pub fn into_raw(self) -> P {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+impl<P: CFPtr> Clone for CFRef<P> {
+    fn clone(&self) -> Self {
+        unsafe { CFRetain(self.ptr.as_cf_type()) };
+        Self { ptr: self.ptr }
+    }
+}
+
+impl<P: CFPtr> Drop for CFRef<P> {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.ptr.as_cf_type()) };
+    }
+}
+
+/// An interned `CFStringRef` shared across every FFI call. The wrapper
+/// exists only to make the raw pointer storable in the process-global
+/// table: CF string objects are immutable and thread-safe, and the
+/// interned entries never move.
+struct Interned(CFStringRef);
+unsafe impl Send for Interned {}
+unsafe impl Sync for Interned {}
+
+static TABLE: LazyLock<Mutex<HashMap<&'static str, Interned>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The `CFStringRef` for a string constant, interned for the process
+/// lifetime. The entry leaks the +1 reference by design — the object's
+/// lifetime matches the table's — for a string every future call reuses.
+pub fn intern(name: &'static str) -> CFStringRef {
+    let mut table = TABLE.lock().unwrap();
+    if let Some(entry) = table.get(name) {
+        return entry.0;
+    }
+    let s = CFString::new(name);
+    let raw = s.as_concrete_TypeRef();
+    std::mem::forget(s);
+    table.insert(name, Interned(raw));
+    raw
+}
+
+/// Compare a borrowed `CFStringRef` against an interned `&'static str`
+/// using `CFEqual`, without allocating or retaining. Returns `false` if
+/// `cf` is null.
+///
+/// # Safety
+/// `cf` must be null or a valid `CFTypeRef`/`CFStringRef`.
+pub unsafe fn cf_string_eq_interned(cf: CFStringRef, name: &'static str) -> bool {
+    if cf.is_null() {
+        return false;
+    }
+    CFEqual(cf as CFTypeRef, intern(name) as CFTypeRef) != 0
+}
+
+/// CoreFoundation boolean singleton as a borrowed `CFTypeRef`.
+pub fn cf_bool(value: bool) -> CFTypeRef {
+    unsafe {
+        if value {
+            kCFBooleanTrue as CFTypeRef
+        } else {
+            kCFBooleanFalse as CFTypeRef
+        }
+    }
+}
+
+/// Whether `value` equals `kCFBooleanTrue`. Returns `false` for null.
+///
+/// # Safety
+/// `value` must be null or a valid `CFTypeRef`.
+pub unsafe fn is_cf_true(value: CFTypeRef) -> bool {
+    !value.is_null() && CFEqual(value, kCFBooleanTrue as CFTypeRef) != 0
+}
+
+unsafe fn dict_get_typed(
+    dict: CFDictionaryRef,
+    key: &'static str,
+    expected_type: CFTypeID,
+) -> Option<CFTypeRef> {
+    if dict.is_null() {
+        return None;
+    }
+    let raw = CFDictionaryGetValue(dict, intern(key) as *const c_void);
+    if raw.is_null() || CFGetTypeID(raw) != expected_type {
+        return None;
+    }
+    Some(raw)
+}
+
+unsafe fn dict_get_number<T: Default>(
+    dict: CFDictionaryRef,
+    key: &'static str,
+    number_type: CFNumberType,
+) -> Option<T> {
+    let raw = dict_get_typed(dict, key, CFNumberGetTypeID())?;
+    let mut value = T::default();
+    if CFNumberGetValue(
+        raw as CFNumberRef,
+        number_type,
+        (&mut value as *mut T).cast(),
+    ) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Read an integer value from `dict` for `key` without retaining the
+/// `CFNumber`. Returns `None` if `dict` is null, the key is missing, or
+/// the value is not a `CFNumber`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`.
+pub unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &'static str) -> Option<i64> {
+    dict_get_number(dict, key, kCFNumberSInt64Type)
+}
+
+/// Read a floating-point value from `dict` for `key` without retaining the
+/// `CFNumber`. Returns `None` if `dict` is null, the key is missing, or
+/// the value is not a `CFNumber`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`.
+pub unsafe fn dict_get_f64(dict: CFDictionaryRef, key: &'static str) -> Option<f64> {
+    dict_get_number(dict, key, kCFNumberFloat64Type)
+}
+
+/// Borrow a nested `CFDictionaryRef` from `dict` for `key` without
+/// retaining. Returns `None` if `dict` is null, the key is missing, or
+/// the value is not a `CFDictionary`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`. The returned pointer
+/// is borrowed from `dict` and must not outlive it.
+pub unsafe fn dict_get_dict(dict: CFDictionaryRef, key: &'static str) -> Option<CFDictionaryRef> {
+    dict_get_typed(dict, key, CFDictionaryGetTypeID()).map(|raw| raw as CFDictionaryRef)
+}
+
+/// Borrow a nested `CFArrayRef` from `dict` for `key` without retaining.
+/// Returns `None` if `dict` is null, the key is missing, or the value is
+/// not a `CFArray`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`. The returned pointer
+/// is borrowed from `dict` and must not outlive it.
+pub unsafe fn dict_get_array(dict: CFDictionaryRef, key: &'static str) -> Option<CFArrayRef> {
+    dict_get_typed(dict, key, CFArrayGetTypeID()).map(|raw| raw as CFArrayRef)
+}
+
+/// Borrow a `CFStringRef` from `dict` for `key` without retaining or
+/// converting to a heap `String`. Returns `None` if `dict` is null, the
+/// key is missing, or the value is not a `CFString`.
+///
+/// # Safety
+/// `dict` must be null or a valid `CFDictionaryRef`. The returned pointer
+/// is borrowed from `dict` and must not outlive it.
+pub unsafe fn dict_get_cf_string(dict: CFDictionaryRef, key: &'static str) -> Option<CFStringRef> {
+    dict_get_typed(dict, key, CFStringGetTypeID()).map(|raw| raw as CFStringRef)
+}
+
+/// Create an owned `CFUUIDRef` directly from a borrowed `CFStringRef`,
+/// avoiding an intermediate Rust `String` allocation.
+///
+/// # Safety
+/// `s` must be null or a valid `CFStringRef`.
+pub unsafe fn uuid_from_cf_string(s: CFStringRef) -> Option<CFRef<CFUUIDRef>> {
+    if s.is_null() {
+        return None;
+    }
+    CFRef::from_create(CFUUIDCreateFromString(std::ptr::null(), s))
+}
+
+/// Run the current thread's `CFRunLoop` in `kCFRunLoopDefaultMode` for at
+/// most `seconds`, returning after a single source is handled.
+pub fn run_loop_pump(seconds: f64) {
+    unsafe {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_foundation::array::CFArray;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+
+    // A stand-in pointer type for tests: CFRef's logic over P is pointer
+    // plumbing, but the real types are opaque C objects with side effects.
+    // Asserting the plumbing needs a fake — this one does nothing.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct FakePtr(*mut u8);
+    impl CFPtr for FakePtr {
+        fn as_cf_type(self) -> CFTypeRef {
+            self.0 as CFTypeRef
+        }
+        fn from_null() -> Self {
+            FakePtr(std::ptr::null_mut())
+        }
+        fn is_null(self) -> bool {
+            self.0.is_null()
+        }
+    }
+
+    #[test]
+    fn null_create_yields_none() {
+        let r: Option<CFRef<FakePtr>> = unsafe { CFRef::from_create(FakePtr::from_null()) };
+        assert!(r.is_none());
+        let r: Option<CFRef<FakePtr>> = unsafe { CFRef::from_get(FakePtr::from_null()) };
+        assert!(r.is_none());
+    }
+
+    #[test]
+    fn create_owns_into_raw_escapes_the_release() {
+        let fake = FakePtr(0x1234 as *mut u8);
+        let r: CFRef<FakePtr> = unsafe { CFRef::from_create(fake) }.unwrap();
+        assert_eq!(r.ptr(), fake);
+        // Ownership escapes without a release — the caller took the +1 back.
+        assert_eq!(r.into_raw(), fake);
+    }
+
+    #[test]
+    fn intern_and_cf_string_eq_interned() {
+        let p1 = intern("AXWindowMoved");
+        let p2 = intern("AXWindowMoved");
+        assert_eq!(p1, p2);
+
+        let fresh = CFString::new("AXWindowMoved");
+        let other = CFString::new("AXWindowCreated");
+        unsafe {
+            assert!(cf_string_eq_interned(
+                fresh.as_concrete_TypeRef(),
+                "AXWindowMoved"
+            ));
+            assert!(!cf_string_eq_interned(
+                other.as_concrete_TypeRef(),
+                "AXWindowMoved"
+            ));
+            assert!(!cf_string_eq_interned(std::ptr::null(), "AXWindowMoved"));
+        }
+    }
+
+    #[test]
+    fn borrowed_dict_readers_handle_values_missing_and_mismatches() {
+        let nested = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("id64").as_CFType(),
+            CFNumber::from(77i64).as_CFType(),
+        )]);
+        let array = CFArray::from_CFTypes(&[CFNumber::from(1i64), CFNumber::from(2i64)]);
+        let dict = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("num").as_CFType(),
+                CFNumber::from(42i64).as_CFType(),
+            ),
+            (
+                CFString::new("frac").as_CFType(),
+                CFNumber::from(12.5f64).as_CFType(),
+            ),
+            (CFString::new("nested").as_CFType(), nested.as_CFType()),
+            (CFString::new("arr").as_CFType(), array.as_CFType()),
+            (
+                CFString::new("text").as_CFType(),
+                CFString::new("hello").as_CFType(),
+            ),
+        ]);
+        let raw = dict.as_concrete_TypeRef();
+
+        unsafe {
+            assert_eq!(dict_get_i64(raw, "num"), Some(42));
+            assert_eq!(dict_get_i64(raw, "missing"), None);
+            assert_eq!(dict_get_i64(raw, "text"), None);
+            assert_eq!(dict_get_i64(std::ptr::null(), "num"), None);
+
+            assert_eq!(dict_get_f64(raw, "num"), Some(42.0));
+            assert_eq!(dict_get_f64(raw, "frac"), Some(12.5));
+            assert_eq!(dict_get_f64(raw, "missing"), None);
+            assert_eq!(dict_get_f64(raw, "text"), None);
+            assert_eq!(dict_get_f64(std::ptr::null(), "num"), None);
+
+            let nested_ref = dict_get_dict(raw, "nested").expect("nested dict");
+            assert_eq!(dict_get_i64(nested_ref, "id64"), Some(77));
+            assert!(dict_get_dict(raw, "num").is_none());
+
+            let arr_ref = dict_get_array(raw, "arr").expect("nested array");
+            assert_eq!(CFArrayGetCount(arr_ref), 2);
+            assert!(dict_get_array(raw, "text").is_none());
+
+            let str_ref = dict_get_cf_string(raw, "text").expect("nested string");
+            assert!(cf_string_eq_interned(str_ref, "hello"));
+            assert!(dict_get_cf_string(raw, "num").is_none());
+        }
+    }
+
+    #[test]
+    fn uuid_from_cf_string_parses_valid_and_rejects_null() {
+        let valid = CFString::new("6B29FC40-CA47-1067-B31D-00DD010662DA");
+        unsafe {
+            let parsed = uuid_from_cf_string(valid.as_concrete_TypeRef()).expect("valid UUID");
+            let formatted = CFRef::from_create(core_foundation::uuid::CFUUIDCreateString(
+                std::ptr::null(),
+                parsed.ptr(),
+            ))
+            .expect("format UUID");
+            assert!(cf_string_eq_interned(
+                formatted.ptr(),
+                "6B29FC40-CA47-1067-B31D-00DD010662DA"
+            ));
+            assert!(uuid_from_cf_string(std::ptr::null()).is_none());
+        }
+    }
+}
