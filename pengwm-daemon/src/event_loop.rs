@@ -76,7 +76,9 @@ impl EventLoop {
         let event_tx = tx.clone();
         let os: Box<dyn OsAdapter> =
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
-                let _ = event_tx.try_send(event);
+                if event_tx.try_send(event).is_ok() {
+                    crate::ui::wake_main_loop();
+                }
             })));
         let watcher = Some(ConfigWatcher::new(crate::config::config_file_path()));
         Self::assemble(settings, dispatcher, os, rx, tx.clone(), ui, watcher)

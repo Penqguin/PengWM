@@ -393,6 +393,7 @@ unsafe extern "C" fn hotplug_callback(
     if reconfigured {
         refresh_appkit_screen_list();
         log::debug!("AppKit screen list refreshed after display reconfiguration");
+        crate::ui::wake_main_loop();
     }
 }
 
