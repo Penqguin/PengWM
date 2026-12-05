@@ -1,5 +1,4 @@
 mod connection;
-#[cfg(target_os = "macos")]
 mod hud;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -34,10 +33,6 @@ impl HudSlot {
     }
 }
 pub type HudSlotRef = Arc<Mutex<HudSlot>>;
-
-/// Whether this process holds Accessibility trust; polled on a background
-/// thread while the daemon is unreachable (macos.rs owns the poller).
-type TrustedState = Arc<Mutex<bool>>;
 
 /// Release tag of a strictly newer PengWM release, if the update check found
 /// one (update_check.rs owns the watcher).
@@ -78,7 +73,6 @@ fn main() {
     }
 
     let state: Arc<Mutex<Option<BarState>>> = Arc::new(Mutex::new(None));
-    let trusted: TrustedState = Arc::new(Mutex::new(false));
     let update: UpdateState = Arc::new(Mutex::new(None));
     let hud: HudSlotRef = Arc::new(Mutex::new(HudSlot::Hide));
     {
@@ -95,7 +89,7 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     {
-        macos::run(state, trusted, update, hud);
+        macos::run(state, update, hud);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -149,6 +143,22 @@ mod hud_tests {
         assert!(slot.visible_cards(deadline).is_none());
         slot.retain_displays(&[]);
         assert!(slot.visible_cards(now).is_none());
+    }
+
+    #[test]
+    fn hide_and_empty_cards_report_not_visible() {
+        let now = Instant::now();
+        assert!(HudSlot::Hide.visible_cards(now).is_none());
+        let empty = HudSlot::Show {
+            cards: vec![],
+            expires: now + Duration::from_millis(500),
+        };
+        assert!(empty.visible_cards(now).is_none());
+        let expired = HudSlot::Show {
+            cards: vec![card(1)],
+            expires: now,
+        };
+        assert!(expired.visible_cards(now).is_none());
     }
 }
 

@@ -1,23 +1,20 @@
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+    NSApplication, NSBezierPath, NSColor, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
     NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use pengwm_core::command::{BarState, Command};
 use pengwm_core::ipc::send_command;
 
-use crate::{HudSlotRef, TrustedState, UpdateState};
-
-/// How often the trust poller re-checks Accessibility trust while the daemon
-/// is unreachable. Cheap: a single FFI call, no UI work.
-const TRUST_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+use crate::{HudSlotRef, UpdateState};
 
 // SAFETY: `AXIsProcessTrusted` is HIServices' documented zero-arg function;
 // ApplicationServices (and so HIServices) is already linked transitively by
@@ -28,7 +25,6 @@ extern "C" {
 
 pub struct MenuTargetIvars {
     state: Arc<Mutex<Option<BarState>>>,
-    trusted: TrustedState,
     update: UpdateState,
 }
 
@@ -49,7 +45,7 @@ define_class!(
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
             let ivars = self.ivars();
-            rebuild_menu(menu, &ivars.state, &ivars.trusted, &ivars.update, self);
+            rebuild_menu(menu, &ivars.state, &ivars.update, self);
         }
     }
 
@@ -175,33 +171,44 @@ impl MenuTarget {
     fn new(
         mtm: MainThreadMarker,
         state: Arc<Mutex<Option<BarState>>>,
-        trusted: TrustedState,
         update: UpdateState,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars {
-            state,
-            trusted,
-            update,
-        });
+        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { state, update });
         unsafe { msg_send![super(this), init] }
     }
 }
 
+/// Draw a 14x14 template 2x2 grid icon via `NSBezierPath` so we do not pull in
+/// CoreSVG / SF Symbols just for the status bar glyph.
+fn build_menubar_icon() -> Retained<NSImage> {
+    let size = NSSize::new(14.0, 14.0);
+    let handler = RcBlock::new(|_rect: NSRect| -> objc2::runtime::Bool {
+        NSColor::blackColor().setFill();
+        let rects = [
+            NSRect::new(NSPoint::new(1.0, 8.0), NSSize::new(5.0, 5.0)),
+            NSRect::new(NSPoint::new(8.0, 8.0), NSSize::new(5.0, 5.0)),
+            NSRect::new(NSPoint::new(1.0, 1.0), NSSize::new(5.0, 5.0)),
+            NSRect::new(NSPoint::new(8.0, 1.0), NSSize::new(5.0, 5.0)),
+        ];
+        for rect in rects {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 1.0, 1.0).fill();
+        }
+        objc2::runtime::Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
+    image.setTemplate(true);
+    image.setAccessibilityDescription(Some(&NSString::from_str("PengWM workspaces")));
+    image
+}
+
 /// Enter the menubar app loop. Runs forever on the main thread.
-pub fn run(
-    state: Arc<Mutex<Option<BarState>>>,
-    trusted: TrustedState,
-    update: UpdateState,
-    hud: HudSlotRef,
-) {
+pub fn run(state: Arc<Mutex<Option<BarState>>>, update: UpdateState, hud: HudSlotRef) {
     let mtm = MainThreadMarker::new().expect("run() must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
     crate::hud::start_main_thread_drain(hud);
 
-    spawn_trust_watcher(Arc::clone(&state), Arc::clone(&trusted));
-
-    let target = MenuTarget::new(mtm, state, trusted, update);
+    let target = MenuTarget::new(mtm, state, update);
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
 
@@ -211,23 +218,14 @@ pub fn run(
     rebuild_menu(
         &menu,
         &target.ivars().state,
-        &target.ivars().trusted,
         &target.ivars().update,
         &target,
     );
     item.setMenu(Some(&menu));
 
     if let Some(button) = item.button(mtm) {
-        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("square.grid.2x2"),
-            Some(&NSString::from_str("PengWM workspaces")),
-        ) {
-            image.setTemplate(true);
-            button.setImage(Some(&image));
-        } else {
-            log::warn!("SF Symbol image unavailable; using text glyph");
-            button.setTitle(&NSString::from_str("\u{2638}"));
-        }
+        let image = build_menubar_icon();
+        button.setImage(Some(&image));
         button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
     }
 
@@ -237,7 +235,6 @@ pub fn run(
 fn rebuild_menu(
     menu: &NSMenu,
     state: &Mutex<Option<BarState>>,
-    trusted: &TrustedState,
     update: &UpdateState,
     target: &MenuTarget,
 ) {
@@ -247,7 +244,7 @@ fn rebuild_menu(
     add_update_items(menu, mtm, target, update);
 
     let Some(state) = state.lock().unwrap().clone() else {
-        add_disconnected_items(menu, mtm, target, trusted);
+        add_disconnected_items(menu, mtm, target);
         add_quit_item(menu, mtm, target);
         return;
     };
@@ -323,33 +320,12 @@ fn add_placeholder(menu: &NSMenu, mtm: MainThreadMarker, text: &str) {
     menu.addItem(&item);
 }
 
-/// Bottom of the trust poll in the v1 grant flow: while the daemon is
-/// unreachable, pulse Accessibility trust so the menu can flip between a
-/// "needs permission" row and a plain "still connecting" row on the next
-/// open. Polled ONLY while disconnected — once the daemon connects the poller
-/// pauses and connection.rs's snapshot drives the menu back to the normal
-/// state, so this degrades gracefully in both directions.
-fn spawn_trust_watcher(state: Arc<Mutex<Option<BarState>>>, trusted: TrustedState) {
-    std::thread::spawn(move || loop {
-        if state.lock().unwrap().is_none() {
-            let ok = unsafe { AXIsProcessTrusted() };
-            *trusted.lock().unwrap() = ok;
-        }
-        std::thread::sleep(TRUST_POLL);
-    });
-}
-
 /// The disconnected surface (replaces the old bare "Daemon not running"
 /// placeholder). The daemon is (re)started forever by launchd KeepAlive, so
 /// once trust is granted the system heals itself with no further user action;
 /// hence the enabled deep-link row plus the disabled "it's trying" row.
-fn add_disconnected_items(
-    menu: &NSMenu,
-    mtm: MainThreadMarker,
-    target: &MenuTarget,
-    trusted: &TrustedState,
-) {
-    if !*trusted.lock().unwrap() {
+fn add_disconnected_items(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
+    if !unsafe { AXIsProcessTrusted() } {
         let needs = NSMenuItem::new(mtm);
         needs.setTitle(&NSString::from_str("PengWM needs Accessibility \u{26A0}"));
         let sel = Sel::register(c"openAccessibility:");

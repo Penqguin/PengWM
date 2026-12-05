@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{HudSlot, HudSlotRef};
+use crate::{hud, HudSlot, HudSlotRef};
 use pengwm_core::command::{BarMessage, BarState};
 use pengwm_core::ipc::BAR_SOCKET_PATH;
 
@@ -32,7 +32,7 @@ pub fn subscribe(state: Arc<Mutex<Option<BarState>>>, hud: HudSlotRef) {
                 if let Err(e) = read_messages(stream, &state, &hud) {
                     log::debug!("menubar bar connection: {e}");
                     *state.lock().unwrap() = None;
-                    *hud.lock().unwrap() = HudSlot::Hide;
+                    clear_hud(&hud);
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
@@ -43,7 +43,7 @@ pub fn subscribe(state: Arc<Mutex<Option<BarState>>>, hud: HudSlotRef) {
                 // running" while the daemon is down instead of stale data.
                 // The bar server replays its cached state on reconnect.
                 *state.lock().unwrap() = None;
-                *hud.lock().unwrap() = HudSlot::Hide;
+                clear_hud(&hud);
                 let now = Instant::now();
                 let down = down_since.get_or_insert(now);
                 if now.duration_since(*down) >= SHUTDOWN_GRACE {
@@ -54,6 +54,14 @@ pub fn subscribe(state: Arc<Mutex<Option<BarState>>>, hud: HudSlotRef) {
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
+    }
+}
+
+fn clear_hud(hud: &HudSlotRef) {
+    let mut slot = hud.lock().unwrap();
+    if !matches!(*slot, HudSlot::Hide) {
+        *slot = HudSlot::Hide;
+        hud::notify_main_thread();
     }
 }
 
@@ -70,7 +78,7 @@ fn read_messages(
     struct ClearHudOnDisconnect<'a>(&'a HudSlotRef);
     impl Drop for ClearHudOnDisconnect<'_> {
         fn drop(&mut self) {
-            *self.0.lock().unwrap() = HudSlot::Hide;
+            clear_hud(self.0);
         }
     }
     let _clear_hud = ClearHudOnDisconnect(hud);
@@ -97,11 +105,16 @@ fn read_messages(
                     cards,
                     expires: Instant::now() + Duration::from_millis(duration_ms.max(1)),
                 };
+                hud::notify_main_thread();
             }
             Ok(BarMessage::PillRetain { display_ids }) => {
                 hud.lock().unwrap().retain_displays(&display_ids);
+                hud::notify_main_thread();
             }
-            Ok(BarMessage::PillHide) => *hud.lock().unwrap() = HudSlot::Hide,
+            Ok(BarMessage::PillHide) => {
+                *hud.lock().unwrap() = HudSlot::Hide;
+                hud::notify_main_thread();
+            }
             // Clean shutdown (`pengwm quit`): the daemon is going away on
             // purpose — exit immediately instead of waiting out the
             // disconnect grace, so no orphaned icon lingers.
