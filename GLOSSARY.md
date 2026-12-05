@@ -133,3 +133,13 @@ comes from the design skill, not this file.
   bypass, and `!Command::is_repeatable()` autorepeat swallowing behind
   one lock and atomic `reload`, keeping `macos::event_tap` to CGEventTap
   lifecycle and FFI marshalling.
+- **UI mode** — The daemon runtime mode active when `[menubar] enabled = true`
+  or `pill_enabled = true` at startup. Runs macOS `NSApplication.run()` so
+  the in-process menubar and CPU-drawn workspace pills stay active and
+  `NSScreen` display geometry stays fresh across hotplugs.
+- **Headless mode** — The daemon runtime mode active when both
+  `[menubar] enabled = false` and `pill_enabled = false` at startup. Skips
+  `NSApplication.run()` and runs on `CFRunLoopRunInMode` for minimum memory
+  footprint; switching to **UI mode** requires a daemon restart.
+  _Avoid_: calling `menubar.enabled = false` alone "headless" when workspace
+  pills remain enabled (use **menubar-disabled** instead).

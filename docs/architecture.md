@@ -301,11 +301,10 @@ window for unreadable elements.
 
 ## Menubar & Workspace Pills
 
-Per ADR-0011, the `NSStatusItem` menubar (`macos::menubar`) and transient
-workspace pills (`macos::hud`) run **in-process** inside `pengwm` on its
-`NSApplication.run()` main thread (gated on `[menubar].enabled`, hot-toggled
-live on `reload-config`; self-PID excluded in `EventLoop::assemble` so pill
-windows are never tiled):
+Per [ADR-0011](adr/0011-single-process-menubar-and-pills.md) and [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md), `pengwm` chooses between two startup-selected runtime modes on macOS:
+
+- **UI mode** (`[menubar] enabled = true` or `pill_enabled = true` at startup): the `NSStatusItem` menubar (`macos::menubar`) and transient workspace pills (`macos::hud`) run **in-process** on `pengwm`'s `NSApplication.run()` main thread (`[menubar].enabled` and `pill_enabled` hot-toggle live on `reload-config`; self-PID excluded in `EventLoop::assemble` so pill windows are never tiled).
+- **Headless mode** (`[menubar] enabled = false` and `pill_enabled = false` at startup): skips `NSApplication.run()`, `macos::menubar`, and `macos::hud`, pumping the daemon on `CFRunLoopRunInMode` (~7.2 MB `phys_footprint`). Enabling menubar or pills from Headless mode via `reload-config` logs a warning and requires restarting `pengwm`.
 
 ```
 StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + NSMenu rebuilt in menuWillOpen:)
@@ -313,17 +312,23 @@ StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + NSMenu reb
                    └────────▶ macos::hud (HudSlot + dispatch_async_f + one-shot expiry NSTimer)
 ```
 
-- **Menu responsiveness:** `AXObserver`, `CGEventTap`, and the daemon drain
-  timer run on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes`, so tiling,
+- **Menu responsiveness (UI mode):** `AXObserver`, `CGEventTap`, and the daemon
+  drain timer run on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes`, so tiling,
   keybinds, and IPC keep running even while the menu is open.
 - **Resident degraded Accessibility mode:** When untrusted at startup, `pengwm`
-  still enters `NSApplication.run()` with a `"PengWM needs Accessibility ⚠"`
-  item and polls trust every 1 s, activating automatically once granted.
+  stays resident and polls trust every 1 s in both modes, activating
+  automatically once granted (and showing `"PengWM needs Accessibility ⚠"` in
+  the menubar when enabled in UI mode).
 - **Icon & update check:** The status item draws a 14×14 template 2×2 grid via
   `NSBezierPath` (no SF Symbols/`CoreSVG`), and `update_check::ensure_started`
-  spawns its 6-hour check lazily only when `menubar.enabled` is `true`.
-- **Workspace pills:** `HudPanels` uses `NSVisualEffectView` (`HUDWindow`)
-  with `setReleasedWhenClosed(false)` and closes/orders out windows on hide so
-  no backing store lingers while idle; `NSScreen::screens()` stays fresh on
-  hotplug via `NSApplication.run()` + `NSApplicationDidChangeScreenParametersNotification`.
+  spawns its 6-hour check lazily only when `menubar.enabled` is `true`
+  (menubar-disabled setups pay zero threads and zero network checks).
+- **CPU-drawn workspace pills:** `HudPanels` uses a plain, non-layer-backed
+  `NSView` (`drawRect:` + `NSBezierPath` dark translucent rounded capsule +
+  subtle hairline border — no `NSVisualEffectView` or `setWantsLayer(true)`,
+  avoiding `AGXMetalG16X` Metal driver loading) with
+  `setReleasedWhenClosed(false)` and closes/orders out windows on hide so no
+  backing store lingers while idle; `NSScreen::screens()` stays fresh on
+  hotplug via `NSApplication.run()` +
+  `NSApplicationDidChangeScreenParametersNotification`.
 

@@ -127,25 +127,20 @@ skeleton metadata, plus verified live-window homes and pending overflow order.
 - `pengwm clear-session` deletes the saved state so the next launch is fresh.
 - `autostart` does **not** run when restoring a session.
 
-## Menubar
+## Menubar & Headless Mode
 
-`pengwm-menubar` is a menu-bar icon spawned by the daemon. It lists every
-workspace and the apps owning windows in it, with the active workspace marked;
-clicking a workspace switches to it. It subscribes to the daemon's push socket
-(state is refreshed each time the menu opens). The **Quit PengWM** menu item
-stops everything: the daemon shuts down — and deregisters its LaunchAgent job,
-so nothing respawns it — and the menubar exits. (`pengwm quit` does the same;
-restart with a fresh login, `launchctl kickstart gui/$(id -u)/com.pengwm.daemon`,
-or run `~/.pengwm/bin/pengwm` directly.)
+The menu-bar status item runs in-process inside `pengwm` (see [ADR-0011](adr/0011-single-process-menubar-and-pills.md) and [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md)). It lists every workspace and the apps owning windows in it, with the active workspace marked; clicking a workspace switches to it (the menu rebuilds lazily each time it opens). The **Quit PengWM** menu item stops the daemon cleanly and deregisters its LaunchAgent job so nothing respawns it. (`pengwm quit` does the same; restart with a fresh login, `launchctl kickstart gui/$(id -u)/com.pengwm.daemon`, or run `~/.pengwm/bin/pengwm` directly.)
 
-| Key       | Type | Default | Description                              |
-| --------- | ---- | ------- | ---------------------------------------- |
-| `enabled` | bool | `true`  | Whether the daemon spawns the menubar    |
+| Key       | Type | Default | Description                                        |
+| --------- | ---- | ------- | -------------------------------------------------- |
+| `enabled` | bool | `true`  | Whether `pengwm` displays the in-process menubar   |
 
 ```toml
 [menubar]
 enabled = true
 ```
+
+When **both** `[menubar] enabled = false` and `pill_enabled = false` at startup, `pengwm` runs in **Headless mode** (skipping `NSApplication.run()` to stay at the minimum memory footprint). Enabling `menubar.enabled` or `pill_enabled` after starting in Headless mode requires restarting `pengwm`; toggling either setting while already in **UI mode** applies live on reload.
 
 ## Windows
 
