@@ -3,10 +3,11 @@ set -euo pipefail
 
 # PengWM install / update script
 #
-# Default: download the prebuilt release tarball (two bare binaries +
-# LICENSE) and install them into $PENGWM_HOME/bin (default ~/.pengwm/bin),
-# with `pengwm`/`pengwm-menubar` symlinks on PATH and a launchd LaunchAgent
-# that runs the installed daemon. Re-running this script updates in place.
+# Default: download the prebuilt release tarball (single bare `pengwm`
+# binary + LICENSE, ADR-0011) and install it into $PENGWM_HOME/bin
+# (default ~/.pengwm/bin), with a `pengwm` CLI symlink on PATH and a
+# launchd LaunchAgent that runs the installed daemon. Re-running this
+# script updates in place.
 #
 # ---------------------------------------------------------------------------
 # Signing note (ADR-0001): releases are AD-HOC SIGNED — macOS may require
@@ -48,18 +49,18 @@ Options:
   --from-source        Build from source with cargo instead of downloading
                        a prebuilt tarball (developers; requires Rust).
   --repo OWNER/REPO    GitHub repo for releases (default: Penqguin/PengWM)
-  --home DIR          Install root override (binaries in DIR/bin, env
+  --home DIR          Install root override (binary in DIR/bin, env
                        PENGWM_HOME=DIR persisted to the LaunchAgent)
                        (default: ~/.pengwm)
-  --prefix DIR         Where to place the pengwm CLI symlinks
+  --prefix DIR         Where to place the pengwm CLI symlink
                        (default: /usr/local/bin, falls back to ~/.local/bin)
   --no-agent           Do not install/load the launchd LaunchAgent
-  --uninstall          Stop the daemon, remove the LaunchAgent, binaries, symlinks
+  --uninstall          Stop the daemon, remove the LaunchAgent, binary, symlink
   --help               Show this help
 
-The binaries install to \$PENGWM_HOME/bin (default ~/.pengwm/bin) and the
+The binary installs to \$PENGWM_HOME/bin (default ~/.pengwm/bin) and the
 daemon is configured to start at login via a launchd LaunchAgent
-($AGENT_LABEL). Re-running this script updates the binaries in place.
+($AGENT_LABEL). Re-running this script updates the binary in place.
 Releases are ad-hoc signed: macOS may require an Accessibility re-grant
 after an update (see docs/adr/0001-bare-binary-distribution.md).
 EOF
@@ -268,10 +269,10 @@ check_copies() {
   fi
 
   # Daemons running from outside the bin dir. `pgrep -f` + a `ps -o
-  # command=` cross-check on the exact daemon binary path filters out the
-  # menubar sibling and unrelated processes. A launchd parent (pid 1)
-  # means the daemon was started by the LaunchAgent and simply restarts on
-  # update; anything else is worth a line.
+  # command=` cross-check on the exact daemon binary path filters out
+  # unrelated processes (including any legacy `pengwm-menubar` process). A
+  # launchd parent (pid 1) means the daemon was started by the LaunchAgent
+  # and simply restarts on update; anything else is worth a line.
   if command -v pgrep >/dev/null 2>&1; then
     while read -r pid; do
       if [[ -z "$pid" ]]; then
@@ -283,8 +284,8 @@ check_copies() {
       fi
       # The daemon is a compiled binary that takes no arguments; match its
       # path end-anchored on the command line. That accepts interpreter
-      # prefixes but not the pengwm-menubar sibling (different file name)
-      # nor loose `pengwm focus left` invocations (they take arguments).
+      # prefixes but not loose `pengwm focus left` invocations (they take
+      # arguments) nor any legacy `pengwm-menubar` binary.
       case "$cmd" in
         "$BIN_DIR"/pengwm | "$BIN_DIR"/pengwm\ *) continue ;;
         */Cellar/pengwm/*/bin/pengwm | */Cellar/pengwm/*/bin/pengwm\ *) continue ;;
@@ -312,27 +313,44 @@ install_from_source() {
     echo "Use: git clone https://github.com/Penqguin/PengWM && cd PengWM && ./install.sh --from-source"
     exit 1
   fi
-  echo "Building release binaries from source (this may take a while)..."
+  echo "Building release binary from source (this may take a while)..."
   (cd "$SCRIPT_DIR" && cargo build --release)
   local bin_dir="$SCRIPT_DIR/target/release"
   install_binaries "$bin_dir"
 }
 
-# Install the two binaries into BIN_DIR and lay down the CLI symlinks so
+# Stop and remove legacy `pengwm-menubar` copies from earlier two-binary
+# releases (folded into `pengwm` by ADR-0011) so upgrades leave no orphan.
+retire_legacy_menubar() {
+  if command -v pkill >/dev/null 2>&1; then
+    if pkill -x pengwm-menubar 2>/dev/null; then
+      echo "Stopped legacy pengwm-menubar process (folded into pengwm in ADR-0011)"
+    fi
+  fi
+  if [[ -L "$BIN_DIR/pengwm-menubar" || -f "$BIN_DIR/pengwm-menubar" ]]; then
+    rm -f "$BIN_DIR/pengwm-menubar"
+    echo "Removed legacy $BIN_DIR/pengwm-menubar"
+  fi
+  if [[ -L "$PREFIX/pengwm-menubar" ]]; then
+    rm -f "$PREFIX/pengwm-menubar"
+    echo "Removed legacy symlink $PREFIX/pengwm-menubar"
+  fi
+}
+
+# Install the `pengwm` binary into BIN_DIR and lay down the CLI symlink so
 # `pengwm ...` works from a shell without adding the bin dir to PATH.
 install_binaries() {
   local source_dir="$1"
-  for bin in pengwm pengwm-menubar; do
-    if [[ ! -f "$source_dir/$bin" ]]; then
-      echo "error: $source_dir/$bin is missing (corrupt download/build?)"
-      exit 1
-    fi
-    # Hard gate: a broken/invalid signature must fail here, not ship.
-    if ! codesign --verify --verbose=1 "$source_dir/$bin" 2>/dev/null; then
-      echo "error: signature verification failed for $bin — refusing to install."
-      exit 1
-    fi
-  done
+  local bin="pengwm"
+  if [[ ! -f "$source_dir/$bin" ]]; then
+    echo "error: $source_dir/$bin is missing (corrupt download/build?)"
+    exit 1
+  fi
+  # Hard gate: a broken/invalid signature must fail here, not ship.
+  if ! codesign --verify --verbose=1 "$source_dir/$bin" 2>/dev/null; then
+    echo "error: signature verification failed for $bin — refusing to install."
+    exit 1
+  fi
   if spctl -a -t exec -vv "$source_dir/pengwm" 2>&1 | grep -q "rejected"; then
     echo "Warning: Gatekeeper does not trust this build (ad-hoc signed, not notarized)."
     echo "It will still run; macOS may require an Accessibility re-grant after an update."
@@ -340,19 +358,17 @@ install_binaries() {
   retire_old_bundle
   check_copies
   mkdir -p "$BIN_DIR"
-  for bin in pengwm pengwm-menubar; do
-    # cp, not ditto: loose binaries have no bundle to preserve; cp keeps
-    # the code signature (signature data lives inside the Mach-O). To a
-    # temp file in the target dir, then mv: overwriting the live inode
-    # (`cp -f` truncates it) leaves the kernel's already-mapped pages
-    # fighting the new ones — exec dies with SIGKILL (Code Signature
-    # Invalid). A rename lands a fresh inode; the old path stays valid for
-    # any process still running it until it exits.
-    cp -f "$source_dir/$bin" "$BIN_DIR/$bin.tmp"
-    mv -f "$BIN_DIR/$bin.tmp" "$BIN_DIR/$bin"
-    chmod 755 "$BIN_DIR/$bin"
-  done
-  echo "Installed binaries in $BIN_DIR"
+  # cp, not ditto: loose binaries have no bundle to preserve; cp keeps
+  # the code signature (signature data lives inside the Mach-O). To a
+  # temp file in the target dir, then mv: overwriting the live inode
+  # (`cp -f` truncates it) leaves the kernel's already-mapped pages
+  # fighting the new ones — exec dies with SIGKILL (Code Signature
+  # Invalid). A rename lands a fresh inode; the old path stays valid for
+  # any process still running it until it exits.
+  cp -f "$source_dir/$bin" "$BIN_DIR/$bin.tmp"
+  mv -f "$BIN_DIR/$bin.tmp" "$BIN_DIR/$bin"
+  chmod 755 "$BIN_DIR/$bin"
+  echo "Installed $BIN_DIR/$bin"
 
   if [[ ! -w "$PREFIX" ]]; then
     if [[ "$EXPLICIT_PREFIX" == "1" ]]; then
@@ -361,12 +377,11 @@ install_binaries() {
     fi
     PREFIX="$HOME/.local/bin"
     mkdir -p "$PREFIX"
-    echo "warning: '$PREFIX' not writable; installing CLI symlinks in '$PREFIX' instead."
+    echo "warning: '$PREFIX' not writable; installing CLI symlink in '$PREFIX' instead."
     echo "warning: make sure it is on your PATH:  export PATH=\"$PREFIX:\$PATH\""
   fi
-  for bin in pengwm pengwm-menubar; do
-    ln -sf "$BIN_DIR/$bin" "$PREFIX/$bin"
-  done
+  ln -sf "$BIN_DIR/$bin" "$PREFIX/$bin"
+  retire_legacy_menubar
   echo "CLI: $PREFIX/pengwm -> $BIN_DIR/pengwm"
 }
 
@@ -415,9 +430,8 @@ install_from_release() {
 }
 
 install_agent() {
-  # Launch the installed binary directly (not the $PREFIX symlink): keeps
-  # `current_exe()` sibling lookup honest so the daemon finds
-  # pengwm-menubar next to itself in the bin dir.
+  # Launch the installed binary directly (not the $PREFIX symlink) so the
+  # LaunchAgent ProgramArguments resolve directly to $BIN_DIR/pengwm.
   local program="$BIN_DIR/pengwm"
   if [[ ! -x "$program" ]]; then
     echo "error: $program missing — install before configuring the LaunchAgent."

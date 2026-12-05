@@ -6,16 +6,23 @@
   — unit-testable on any platform. macOS FFI lives entirely in `pengwm-daemon`.
 - **IPC:** CLI commands are sent over a Unix Domain Socket at `/tmp/pengwm.sock`
   as JSON serialized `Command` enums.
-- **Single-threaded state:** The event loop (`macos::cf::run_loop_pump` + mpsc) dispatches all
-  macOS notifications, CLI commands, keybinds, and zero-thread config-file polls on one thread.
+- **Single-threaded state:** On macOS, `NSApplication.run()` drives the
+  main thread with `AXObserver`, `CGEventTap`, and the 50 ms drain `NSTimer`
+  scheduled on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes`, calling
+  `EventLoop::drain_and_tick()` to dispatch all macOS notifications, CLI
+  commands, keybinds, and zero-thread config-file polls on one thread (with
+  immediate main-queue wakeups via `dispatch_async_f`). Non-macOS and test
+  targets use `EventLoop::run_sync()` / `macos::cf::run_loop_pump`.
 
 ## Event Flow
 
 ```
-macOS Events ─────────┐
-CLI Commands ─────────┼── mpsc::channel ──▶ StateManager ──▶ Workspace    ──▶ OsAdapter
-event_tap ─▶ KeyDispatcher ┘                               .layout()      .set_window_rect
-                                                            .all_windows() .hide_windows
+macOS Events (CommonModes) ──┐
+CLI Commands (mpsc + wake) ──┼──▶ NSApplication.run() ──▶ StateManager ──▶ Workspace    ──▶ OsAdapter
+event_tap ─▶ KeyDispatcher ──┘     (drain_and_tick)        │              .layout()      .set_window_rect
+                                                           │              .all_windows() .hide_windows
+                                                           ▼
+                                                       UiHandle ──▶ macos::menubar / macos::hud
 ```
 
 ## Layered Interface
@@ -290,31 +297,33 @@ window for unreadable elements.
 | Crate | Deps | Purpose |
 |-------|------|---------|
 | `pengwm-core` | log, serde, serde_json | Types, layout math, workspace logic |
-| `pengwm-daemon` | core, tokio (sync), clap, toml, anyhow, env_logger (no regex), accessibility-sys, core-foundation, objc2* (trimmed features, macOS) | Single `pengwm` binary: daemon, CLI parser, UDS sender/server |
-| `pengwm-menubar` | core, serde_json, env_logger (no regex), objc2* (trimmed features, macOS) | Menu-bar icon: workspace/app list, workspace pills |
+| `pengwm-daemon` | core, tokio (sync), clap, toml, anyhow, env_logger (no regex), block2, ctrlc, accessibility-sys, core-foundation, objc2* (trimmed features, macOS) | Single `pengwm` binary: daemon, CLI parser, UDS IPC, in-process menubar & workspace pills |
 
-## Menubar
+## Menubar & Workspace Pills
 
-`pengwm-menubar` is an NSStatusItem process that subscribes to a second UDS at
-`/tmp/pengwm-bar.sock` (legacy wire-format name). The daemon spawns it at
-startup (gated on `[menubar].enabled`, excluded from tiling by pid) and pushes
-newline-delimited JSON `BarMessage`s over that socket.
+Per ADR-0011, the `NSStatusItem` menubar (`macos::menubar`) and transient
+workspace pills (`macos::hud`) run **in-process** inside `pengwm` on its
+`NSApplication.run()` main thread (gated on `[menubar].enabled`, hot-toggled
+live on `reload-config`; self-PID excluded in `EventLoop::assemble` so pill
+windows are never tiled):
 
 ```
-pengwm-daemon                    pengwm-menubar
-  bar_server ── BarMessage ──▶ ─── subscribe() ──▶ NSMenu rebuild
-  (caches last State,             (reconnect w/ backoff,
-   replays on connect)             250ms → 2s, exits after
-                                   10s of daemon silence)
-   ── send_command(Command) ──▶ pengwm.sock
-                                  └─▶ daemon
+StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + NSMenu rebuilt in menuWillOpen:)
+                   │           └─ switchWorkspace / quitPengwm ──▶ DaemonEvent::Command ──▶ mpsc + wake
+                   └────────▶ macos::hud (HudSlot + dispatch_async_f + one-shot expiry NSTimer)
 ```
 
-- `BarMessage::Exit` makes the menubar exit immediately on a clean
-  `pengwm quit`; on a daemon crash it hangs around up to its 10s grace
-  (no icon lingers without a daemon), then exits.
-- `BarMessage::State` carries `workspaces`, `active_workspace`, and
-  `split_direction`; the menu, rebuilt on every open, lists each workspace and
-  its app names, and switches workspaces via `Command::Workspace` sent back
-  over the command socket.
+- **Menu responsiveness:** `AXObserver`, `CGEventTap`, and the daemon drain
+  timer run on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes`, so tiling,
+  keybinds, and IPC keep running even while the menu is open.
+- **Resident degraded Accessibility mode:** When untrusted at startup, `pengwm`
+  still enters `NSApplication.run()` with a `"PengWM needs Accessibility ⚠"`
+  item and polls trust every 1 s, activating automatically once granted.
+- **Icon & update check:** The status item draws a 14×14 template 2×2 grid via
+  `NSBezierPath` (no SF Symbols/`CoreSVG`), and `update_check::ensure_started`
+  spawns its 6-hour check lazily only when `menubar.enabled` is `true`.
+- **Workspace pills:** `HudPanels` uses `NSVisualEffectView` (`HUDWindow`)
+  with `setReleasedWhenClosed(false)` and closes/orders out windows on hide so
+  no backing store lingers while idle; `NSScreen::screens()` stays fresh on
+  hotplug via `NSApplication.run()` + `NSApplicationDidChangeScreenParametersNotification`.
 

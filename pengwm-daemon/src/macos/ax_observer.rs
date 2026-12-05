@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use accessibility_sys::*;
 use core_foundation::base::CFEqual;
 use core_foundation::runloop::{
-    kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
+    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
 };
 use core_foundation::string::CFStringRef;
 
@@ -161,7 +161,7 @@ impl AxObserverBackend for MacOsObserverBackend {
 
         unsafe {
             let run_loop = CFRunLoopGetCurrent();
-            CFRunLoopAddSource(run_loop, run_loop_source, kCFRunLoopDefaultMode);
+            CFRunLoopAddSource(run_loop, run_loop_source, kCFRunLoopCommonModes);
         }
 
         Some(MacOsObserver {
@@ -175,7 +175,7 @@ impl AxObserverBackend for MacOsObserverBackend {
         let run_loop_source = unsafe { AXObserverGetRunLoopSource(observer.observer.ptr()) };
         if !run_loop_source.is_null() {
             unsafe {
-                CFRunLoopRemoveSource(run_loop, run_loop_source, kCFRunLoopDefaultMode);
+                CFRunLoopRemoveSource(run_loop, run_loop_source, kCFRunLoopCommonModes);
             }
         }
         drop(observer);

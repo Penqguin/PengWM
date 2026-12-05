@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["pengwm-core", "pengwm-daemon", "pengwm-menubar"]
+members = ["pengwm-core", "pengwm-daemon"]
 
 # A 24/7 single-threaded FFI daemon: optimise the shipped binaries once,
 # not compile time. `codegen-units = 1` gives the optimizer the whole

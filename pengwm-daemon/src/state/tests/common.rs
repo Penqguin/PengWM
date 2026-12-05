@@ -4,10 +4,10 @@ use tokio::sync::mpsc;
 use super::super::StateManager;
 use crate::adapter::DisplayInfo;
 use crate::adapter_test::{TestAdapter, TestHandle};
-use crate::bar_server::BarSender;
 use crate::config::keybinds::KeybindConfig;
 use crate::config::Settings;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
+use crate::ui::UiHandle;
 
 pub(super) use crate::adapter_test::Fault;
 
@@ -64,14 +64,13 @@ pub(in crate::state) fn setup_with_handle(display_count: u32) -> (StateManager, 
     let adapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);
     let boxed: Box<dyn crate::adapter::OsAdapter> = Box::new(handle.shared());
-    let (bar_tx, _) = mpsc::channel(64);
     (
         StateManager::new(
             tx,
             Settings::default(),
             dispatcher,
             boxed,
-            BarSender::from_channel(bar_tx),
+            UiHandle::noop(),
             vec![],
         ),
         handle,
@@ -92,14 +91,13 @@ pub(in crate::state) fn setup_with_display_layout(
     adapter.running_apps.borrow_mut().push(42);
     let handle = TestHandle::new(adapter);
     let boxed: Box<dyn crate::adapter::OsAdapter> = Box::new(handle.shared());
-    let (bar_tx, _) = mpsc::channel(64);
     (
         StateManager::new(
             tx,
             Settings::default(),
             dispatcher,
             boxed,
-            BarSender::from_channel(bar_tx),
+            UiHandle::noop(),
             vec![],
         ),
         handle,

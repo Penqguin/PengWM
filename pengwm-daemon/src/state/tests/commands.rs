@@ -1,5 +1,5 @@
 use super::common::*;
-use crate::bar_server::BarSender;
+use crate::ui::UiHandle;
 use pengwm_core::command::{BarMessage, Command, DaemonResponse};
 use pengwm_core::tree::{Direction, SplitDirection};
 use pengwm_core::workspace::LayoutPreset;
@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 fn workspace_pills_identify_all_displays_and_latest_focus() {
     let mut sm = setup(2);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 2 }, None);
     let messages: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -43,7 +43,7 @@ fn workspace_pills_cover_three_displays_and_an_empty_destination() {
         .collect();
     let (mut sm, _) = setup_with_display_layout(displays);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 3 }, None);
     let cards = std::iter::from_fn(|| rx.try_recv().ok())
@@ -67,7 +67,7 @@ fn workspace_pills_exclude_gated_displays_and_refused_requests() {
     handle.set_first_desktop(2, false);
     sm.refresh_space_gate_for_test();
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 1 }, None);
     let cards = std::iter::from_fn(|| rx.try_recv().ok())
@@ -88,7 +88,7 @@ fn workspace_pills_exclude_gated_displays_and_refused_requests() {
 fn background_window_changes_do_not_flash_workspace_pills() {
     let mut sm = setup(2);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     sm.on_command(Command::MoveWindowToWorkspace { id: 2 }, None);
@@ -101,7 +101,7 @@ fn background_window_changes_do_not_flash_workspace_pills() {
 fn pill_configuration_updates_duration_and_dismisses_when_disabled() {
     let mut sm = setup(1);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
 
     // The shared settings application path is used by reload and reset.
     sm.configure_pills(true, 1200);
@@ -133,7 +133,7 @@ fn pill_configuration_updates_duration_and_dismisses_when_disabled() {
 fn space_exclusion_removes_only_the_affected_display_pill() {
     let (mut sm, handle) = setup_with_handle(2);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
     sm.on_command(Command::Workspace { id: 1 }, None);
     while rx.try_recv().is_ok() {}
 
@@ -157,7 +157,7 @@ fn space_exclusion_removes_only_the_affected_display_pill() {
 fn monitor_disconnect_preserves_other_pills_and_reconnect_does_not_flash() {
     let (mut sm, handle) = setup_with_handle(2);
     let (tx, mut rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(tx);
+    sm.ui = UiHandle::from_channel(tx);
     handle.set_displays(vec![crate::adapter::DisplayInfo {
         id: 1,
         origin: (0, 0),
@@ -382,21 +382,14 @@ fn on_command_select_layout_rearranges_and_resize_shifts() {
 }
 
 #[test]
-fn quit_command_requests_shutdown_and_exits_menubar() {
+fn quit_command_requests_shutdown() {
     let mut sm = setup(1);
-    let (bar_tx, mut bar_rx) = mpsc::channel(64);
-    sm.bar_sender = BarSender::from_channel(bar_tx);
     let (rtx, mut rx) = mpsc::channel(1);
 
     sm.on_command(Command::Quit, Some(rtx));
 
     assert!(sm.shutdown_requested());
     assert!(matches!(rx.blocking_recv(), Some(DaemonResponse::Ack)));
-    let msgs: Vec<_> = std::iter::from_fn(|| bar_rx.try_recv().ok()).collect();
-    assert!(
-        msgs.iter().any(|m| matches!(m, BarMessage::Exit)),
-        "quitting should tell the menubar to exit too"
-    );
 }
 
 // -----------------------------------------------------------------------

@@ -135,41 +135,18 @@ _Avoid_: splitting "element cache" and "observer registry" as separate owners, o
 
 **Workspace pill** — A transient, centered label identifying the workspace visible on each managed monitor after an explicit workspace request. The destination monitor's pill is highlighted.
 
-One definition, one consumer. The daemon spawns `pengwm-menubar` (NSStatusItem,
-excluded from tiling by pid) and pushes the UI state to it:
+One binary, in-process UI (ADR-0011). The `NSStatusItem` menubar and workspace pills run directly inside `pengwm` on its `NSApplication.run()` (`NSApplicationActivationPolicy::Accessory`) main thread; the former `pengwm-menubar` process, `bar_server.rs`, and `/tmp/pengwm-bar.sock` are removed:
 
-- **`ipc::send_command`** — one command-socket client shared by the `pengwm` CLI
-  and the menubar's workspace/quit menu items; `ipc::COMMAND_SOCKET_PATH` /
-  `ipc::BAR_SOCKET_PATH` are the single socket-path constants (the
-  `pengwm-bar.sock` name is legacy wire format). The daemon re-exports them
-  (`ipc_server::DEFAULT_SOCKET_PATH`, `bar_server::BAR_SOCKET_PATH`). The
-  client **bounds its wait for the daemon's reply (3s read timeout)** so a
-  wedged daemon cannot freeze the menubar's main thread mid-Quit; a stalled
-  reply surfaces as an `Err`, and the menubar's Quit falls back to
-  bootout + killall so the whole app still dies.
-- **`launchd.rs`** — LaunchAgent awareness on the daemon side. On current
-  macOS `KeepAlive { SuccessfulExit = false }` respawns the job even after a
-  clean exit 0 (observed live), so "quit stays quit" cannot live in the
-  plist: the daemon deregisters the job (`bootout`) on every clean shutdown
-  (`pengwm quit`, menubar Quit, SIGTERM via the ctrlc handler). `RunAtLoad`
-  re-registers at the next login. **Second daemon on a live daemon's
-  socket:** bind-first refuses (probe says "live daemon"), so a launch can
-  never steal the path — but two daemons still tile at once if a rogue
-  `rm` let the second bind, so stop the old one first (`pengwm quit` /
-  SIGTERM), then start. **Rogue `rm` while running is self-healing:**
-  each server's accept loop runs a per-tick socket-identity check
-  (`socket_guard.rs`) — it compares the bound path's inode against the
-  identity captured at bind time, and on a missing or foreign file logs
-  loudly (including whether a live peer answers on it) and rebinds, so
-  the CLI recovers within one poll instead of hitting `ECONNREFUSED`
-  forever against an unlinked vnode (the old ghost-daemon state).
-- **`BarMessage`** — `State(BarState)` (workspace names/window counts/active
-  marker + split direction), transient `Pill` / `PillHide` / `PillRetain`, and `Exit`.
-  The push server (`bar_server.rs`) caches and replays only the last `State`.
-  `Exit` tells the menubar to terminate on a clean `pengwm quit`.
-- The custom status bar remains removed. The menubar icon and transient
-  workspace pills are PengWM's UI surfaces; workspace layout uses display
-  bounds supplied by macOS and has no custom bar reservation.
+- **`UiHandle` (`pengwm-daemon/src/ui.rs`)** — the single in-process UI seam replacing `BarSender` / UDS push. `StateManager` emits `UiEvent::Bar(BarMessage)` (`State`, `Pill`, `PillRetain`, `PillHide`) and `UiEvent::SetMenubarEnabled(bool)`. Tests use `UiHandle::noop()` or `UiHandle::from_channel(...)`.
+- **`macos::menubar` & `macos::hud`** — `macos::menubar` draws a 14×14 template 2×2 grid icon via `NSBezierPath` (no SF Symbols / `CoreSVG`), rebuilds the workspace and update menu lazily in `menuWillOpen:`, and dispatches `Command::Workspace` / `Command::Quit` straight into the daemon's `mpsc` channel followed by `wake_main_loop()`. `macos::hud` renders transient `NSVisualEffectView` (`HUDWindow`) pills via coalesced main-queue `dispatch_async_f` drains and a single one-shot expiry `NSTimer` (0 Hz while idle), setting `setReleasedWhenClosed(false)` and closing/ordering out windows on hide so backing stores do not linger.
+- **`NSApplication.run()` + `kCFRunLoopCommonModes`** — `AXObserver` (`macos::ax_observer`), `CGEventTap` (`macos::event_tap`), and the 50 ms drain `NSTimer` (plus HUD expiry and trust poll timers) register on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes` so keybinds, AX events, and timers stay responsive even while `NSMenu` is tracking (`NSEventTrackingRunLoopMode`).
+- **Self-PID exclusion** — `EventLoop::assemble` passes `vec![std::process::id() as i32]` as `excluded_pids` so `StateManager` never observes, tracks, or tiles `pengwm`'s own transient pill `HudWindow`s.
+- **Resident degraded Accessibility mode** — if `is_process_trusted()` is false at startup, `pengwm` stays resident in `NSApplication.run()` with the `"PengWM needs Accessibility ⚠"` menu item (opening System Settings → Accessibility), polls trust every 1 s, and activates the full daemon runtime automatically when granted.
+- **Live `[menubar] enabled` toggle** — `reload-config` calls `ui.set_menubar_enabled(...)` → `macos::menubar::set_enabled(...)` to add or remove the `NSStatusItem` live (and lazily start `update_check::ensure_started` on first enable).
+- **`ipc::send_command`** — one command-socket client shared by the `pengwm` CLI; `ipc::COMMAND_SOCKET_PATH` is the single socket-path constant (`ipc_server::DEFAULT_SOCKET_PATH`). The client **bounds its wait for the daemon's reply (3s read timeout)**.
+- **`launchd.rs`** — LaunchAgent awareness on the daemon side. On current macOS `KeepAlive { SuccessfulExit = false }` respawns the job even after a clean exit 0 (observed live), so "quit stays quit" cannot live in the plist: the daemon deregisters the job (`bootout`) on every clean shutdown (`pengwm quit`, menubar Quit, SIGTERM via the ctrlc handler). `RunAtLoad` re-registers at the next login. **Second daemon on a live daemon's socket:** bind-first refuses (probe says "live daemon"), so a launch can never steal the path — but two daemons still tile at once if a rogue `rm` let the second bind, so stop the old one first (`pengwm quit` / SIGTERM), then start. **Rogue `rm` while running is self-healing:** the server's accept loop runs a per-tick socket-identity check (`socket_guard.rs`) — it compares the bound path's inode against the identity captured at bind time, and on a missing or foreign file logs loudly (including whether a live peer answers on it) and rebinds, so the CLI recovers within one poll instead of hitting `ECONNREFUSED` forever against an unlinked vnode (the old ghost-daemon state).
+- **`BarMessage`** — `State(BarState)` (workspace names/window counts/active marker + split direction) and transient `Pill` / `PillHide` / `PillRetain`, delivered in-process through `UiHandle`.
+- The custom status bar remains removed. The in-process menubar icon and transient workspace pills are PengWM's UI surfaces; workspace layout uses display bounds supplied by macOS and has no custom bar reservation.
 
 ## Command Vocabulary
 

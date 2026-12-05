@@ -4,6 +4,9 @@ pub mod cf;
 pub mod cg_display;
 pub mod cg_window_level;
 pub mod event_tap;
+pub mod hud;
+#[cfg(target_os = "macos")]
+pub mod menubar;
 pub mod ns_workspace;
 pub mod spaces;
 pub(crate) mod window_writer;

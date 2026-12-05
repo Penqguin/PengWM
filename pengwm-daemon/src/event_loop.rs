@@ -1,10 +1,10 @@
 use crate::adapter::OsAdapter;
 use crate::adapter_macos::MacOsAdapter;
-use crate::bar_server::{spawn_bar_server, BarSender};
 use crate::config::watcher::ConfigWatcher;
 use crate::config::Settings;
 use crate::key_dispatch::KeyDispatcher;
 use crate::state::StateManager;
+use crate::ui::UiHandle;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -64,24 +64,24 @@ impl EventLoop {
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
+        Self::new_with_ui(settings, dispatcher, UiHandle::noop())
+    }
+
+    pub fn new_with_ui(
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
+        ui: UiHandle,
+    ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let (tx, rx) = mpsc::channel(256);
         let event_tx = tx.clone();
-        // One state channel server for the menubar's workspace status.
-        let bar_sender = crate::bar_server::spawn_bar_server();
         let os: Box<dyn OsAdapter> =
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
-                let _ = event_tx.try_send(event);
+                if event_tx.try_send(event).is_ok() {
+                    crate::ui::wake_main_loop();
+                }
             })));
         let watcher = Some(ConfigWatcher::new(crate::config::config_file_path()));
-        Self::assemble(
-            settings,
-            dispatcher,
-            os,
-            rx,
-            tx.clone(),
-            bar_sender,
-            watcher,
-        )
+        Self::assemble(settings, dispatcher, os, rx, tx.clone(), ui, watcher)
     }
 
     /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
@@ -93,39 +93,23 @@ impl EventLoop {
         rx: mpsc::Receiver<DaemonEvent>,
         tx: mpsc::Sender<DaemonEvent>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
-        let bar_sender: BarSender = spawn_bar_server();
-        Self::assemble(settings, dispatcher, os, rx, tx, bar_sender, None)
+        Self::assemble(settings, dispatcher, os, rx, tx, UiHandle::noop(), None)
     }
 
-    /// The construction both entry points share. `bar_sender` arrives
-    /// from the caller so the daemon-side adapter and the state agree on
-    /// ONE server instance.
+    /// The construction both entry points share.
     fn assemble(
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         os: Box<dyn OsAdapter>,
         rx: mpsc::Receiver<DaemonEvent>,
         tx: mpsc::Sender<DaemonEvent>,
-        bar_sender: BarSender,
+        ui: UiHandle,
         config_watcher: Option<ConfigWatcher>,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
-        let menubar_pid = if settings.menubar.enabled && !cfg!(test) {
-            spawn_menubar_process()
-        } else {
-            log::info!("menubar.enabled=false — not spawning pengwm-menubar");
-            None
-        };
-        // The shared key dispatcher: the event tap queries/advances it per
-        // keystroke and `StateManager::reload_config` updates it atomically.
-        let excluded_pids = menubar_pid.into_iter().collect::<Vec<_>>();
-        let state = StateManager::new(
-            tx.clone(),
-            settings,
-            dispatcher,
-            os,
-            bar_sender,
-            excluded_pids,
-        );
+        // Exclude our own pid so StateManager never tries to manage, observe,
+        // or tile the daemon's own transient pill `HudWindow`s.
+        let excluded_pids = vec![std::process::id() as i32];
+        let state = StateManager::new(tx.clone(), settings, dispatcher, os, ui, excluded_pids);
         (
             Self {
                 rx,
@@ -136,11 +120,9 @@ impl EventLoop {
         )
     }
 
-    /// Run one iteration of the event loop: let the CFRunLoop process one source,
-    /// then drain all queued mpsc messages. Returns `false` if the channel is
-    /// disconnected or a shutdown was requested.
-    pub fn pump(&mut self) -> bool {
-        crate::macos::cf::run_loop_pump(0.05);
+    /// Drain all queued mpsc messages, run `on_tick()`, and poll `ConfigWatcher`.
+    /// Returns `false` if the channel is disconnected or a shutdown was requested.
+    pub fn drain_and_tick(&mut self) -> bool {
         loop {
             match self.rx.try_recv() {
                 Ok(event) => {
@@ -172,6 +154,14 @@ impl EventLoop {
         }
     }
 
+    /// Run one iteration of the event loop: let the CFRunLoop process one source,
+    /// then drain all queued mpsc messages. Returns `false` if the channel is
+    /// disconnected or a shutdown was requested.
+    pub fn pump(&mut self) -> bool {
+        crate::macos::cf::run_loop_pump(0.05);
+        self.drain_and_tick()
+    }
+
     /// Run the event loop synchronously on the current thread.
     ///
     /// Dispatches macOS events from the CFRunLoop (AXObserver, CGEventTap, NSWorkspace)
@@ -201,62 +191,4 @@ impl EventLoop {
             DaemonEvent::Command(cmd, rtx) => self.state.on_command(cmd, rtx),
         }
     }
-}
-
-fn candidate_paths(binary: &str, env_var: &str) -> Vec<std::path::PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            v.push(dir.join(binary));
-        }
-    }
-    if let Ok(path) = std::env::var(env_var) {
-        v.push(path.into());
-    }
-    v.push(binary.into());
-    v
-}
-
-/// The menubar is the daemon's only UI child process (the old egui bar was
-/// removed). Excluded so its status item is never tiled.
-fn spawn_menubar_process() -> Option<i32> {
-    spawn_child_process(
-        "pengwm-menubar",
-        &candidate_paths("pengwm-menubar", "PENGWM_MENUBAR_PATH"),
-    )
-}
-
-/// Try each candidate in order and spawn the first that runs, returning its
-/// pid. Reaps the child when the daemon exits so it doesn't linger.
-fn spawn_child_process(name: &str, candidates: &[std::path::PathBuf]) -> Option<i32> {
-    for candidate in candidates {
-        match std::process::Command::new(candidate).spawn() {
-            Ok(mut child) => {
-                let pid = child.id() as i32;
-                log::info!(
-                    "Spawned {} (pid {}) from {}",
-                    name,
-                    pid,
-                    candidate.display()
-                );
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Some(pid);
-            }
-            Err(e) => {
-                log::debug!(
-                    "Could not spawn {} from {}: {}",
-                    name,
-                    candidate.display(),
-                    e
-                );
-            }
-        }
-    }
-    log::warn!(
-        "{} not found. Install it next to pengwm or set its _PATH env var.",
-        name
-    );
-    None
 }

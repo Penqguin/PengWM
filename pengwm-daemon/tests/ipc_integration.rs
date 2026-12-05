@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use pengwm_core::command::{BarMessage, BarState, BarWorkspace, Command, DaemonResponse};
+use pengwm_core::command::{Command, DaemonResponse};
 use pengwm_core::tree::SplitDirection;
 use pengwm_daemon::event_loop::DaemonEvent;
 use pengwm_daemon::ipc_server;
@@ -14,11 +14,9 @@ use pengwm_daemon::ipc_server;
 const TEST_SOCKET: &str = "/tmp/pengwm_test.sock";
 const TEST_SOCKET_2: &str = "/tmp/pengwm_test2.sock";
 const TEST_SOCKET_PROBE: &str = "/tmp/pengwm_test_probe.sock";
-const TEST_BAR_SOCKET: &str = "/tmp/pengwm_test_bar.sock";
 const TEST_SOCKET_HEAL: &str = "/tmp/pengwm_test_heal.sock";
 const TEST_SOCKET_FOREIGN: &str = "/tmp/pengwm_test_foreign.sock";
 const TEST_SOCKET_STALE: &str = "/tmp/pengwm_test_stale.sock";
-const TEST_BAR_SOCKET_HEAL: &str = "/tmp/pengwm_test_bar_heal.sock";
 
 fn connect_with_retry(path: &str, timeout: Duration) -> std::io::Result<UnixStream> {
     let start = Instant::now();
@@ -338,156 +336,4 @@ fn ipc_server_reclaims_a_stolen_socket() {
     );
 
     let _ = std::fs::remove_file(TEST_SOCKET_FOREIGN);
-}
-
-#[test]
-fn bar_socket_self_heals_after_a_rogue_rm() {
-    // Same ghost-daemon state on the push socket: after a rogue rm the
-    // menubar reconnects to a missing path forever. The identity check
-    // rebinds; a reconnecting client gets the cached State replayed.
-    let _ = std::fs::remove_file(TEST_BAR_SOCKET_HEAL);
-    let sender = pengwm_daemon::bar_server::spawn_bar_server_with_path(TEST_BAR_SOCKET_HEAL);
-    wait_for_socket(TEST_BAR_SOCKET_HEAL, Duration::from_secs(5));
-
-    let state = BarState {
-        workspaces: vec![BarWorkspace {
-            name: "healed".into(),
-            monitor_id: 1,
-            window_count: 0,
-            active: true,
-            windows: vec![],
-        }],
-        active_workspace: 0,
-        split_direction: None,
-    };
-    sender.send(BarMessage::State(state));
-
-    // The rogue rm.
-    std::fs::remove_file(TEST_BAR_SOCKET_HEAL).unwrap();
-
-    // The server rebinds (file reappears and accepts connections).
-    wait_until_alive(TEST_BAR_SOCKET_HEAL, Duration::from_secs(5));
-
-    let mut stream = connect_with_retry(TEST_BAR_SOCKET_HEAL, Duration::from_secs(2))
-        .expect("connect to rebound bar socket");
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).expect("read replayed state");
-    let msg: BarMessage =
-        serde_json::from_str(String::from_utf8_lossy(&buf[..n]).trim()).expect("valid JSON");
-    assert!(
-        matches!(&msg, BarMessage::State(s) if s.workspaces[0].name == "healed"),
-        "the rebound bar socket must replay cached state, got {:?}",
-        msg
-    );
-
-    let _ = std::fs::remove_file(TEST_BAR_SOCKET_HEAL);
-}
-
-#[test]
-fn bar_socket_receives_cached_state_on_connect() {
-    let _ = std::fs::remove_file(TEST_BAR_SOCKET);
-
-    let sender = pengwm_daemon::bar_server::spawn_bar_server_with_path(TEST_BAR_SOCKET);
-    wait_for_socket(TEST_BAR_SOCKET, Duration::from_secs(5));
-
-    let state = BarState {
-        workspaces: vec![BarWorkspace {
-            name: "ws-1".into(),
-            monitor_id: 1,
-            window_count: 2,
-            active: true,
-            windows: vec!["Safari".into(), "Terminal".into()],
-        }],
-        active_workspace: 0,
-        split_direction: Some(SplitDirection::Vertical),
-    };
-    sender.send(BarMessage::State(state));
-
-    let mut stream =
-        connect_with_retry(TEST_BAR_SOCKET, Duration::from_secs(2)).expect("connect to bar socket");
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).expect("read cached message");
-    let line = String::from_utf8_lossy(&buf[..n]);
-    let msg: BarMessage = serde_json::from_str(line.trim()).expect("valid JSON message");
-    assert!(
-        matches!(&msg, BarMessage::State(s) if s.workspaces[0].name == "ws-1"),
-        "bar should receive the last broadcast State on connect, got {:?}",
-        msg
-    );
-
-    // Broadcast a follow-up and read it on the live connection.
-    sender.send(BarMessage::Exit);
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).expect("read follow-up message");
-    let line = String::from_utf8_lossy(&buf[..n]);
-    let msg: BarMessage = serde_json::from_str(line.trim()).expect("valid JSON message");
-    assert!(
-        matches!(msg, BarMessage::Exit),
-        "menubar should receive live broadcasts, got {:?}",
-        msg
-    );
-
-    let _ = std::fs::remove_file(TEST_BAR_SOCKET);
-}
-
-#[test]
-fn bar_reconnect_replays_state_without_transient_pills() {
-    use std::io::{BufRead, BufReader};
-    let path = format!("/tmp/pengwm-pill-replay-{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&path);
-    let sender = pengwm_daemon::bar_server::spawn_bar_server_with_path(&path);
-    wait_for_socket(&path, Duration::from_secs(5));
-    sender.send(BarMessage::State(BarState {
-        workspaces: vec![],
-        active_workspace: 0,
-        split_direction: None,
-    }));
-    let stream = connect_with_retry(&path, Duration::from_secs(2)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<BarMessage>(&line).unwrap(),
-        BarMessage::State(_)
-    ));
-    sender.send(BarMessage::Pill {
-        cards: vec![],
-        duration_ms: 500,
-    });
-    line.clear();
-    reader.read_line(&mut line).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<BarMessage>(&line).unwrap(),
-        BarMessage::Pill { .. }
-    ));
-    drop(reader);
-    let stream = connect_with_retry(&path, Duration::from_secs(2)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
-    let mut reader = BufReader::new(stream);
-    line.clear();
-    reader.read_line(&mut line).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<BarMessage>(&line).unwrap(),
-        BarMessage::State(_)
-    ));
-    line.clear();
-    let error = reader
-        .read_line(&mut line)
-        .expect_err("a reconnect must not replay the flash");
-    assert!(matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    ));
-    let _ = std::fs::remove_file(&path);
 }

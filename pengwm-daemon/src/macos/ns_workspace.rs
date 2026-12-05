@@ -146,7 +146,9 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
                 };
                 log::debug!("NSWorkspace notification: pid={}", pid);
                 let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
-                let _ = tx.try_send(event);
+                if tx.try_send(event).is_ok() {
+                    crate::ui::wake_main_loop();
+                }
             }
         });
     });
@@ -162,7 +164,9 @@ fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSS
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         log::info!("NSWorkspace wake notification — resyncing");
         let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
-        let _ = tx.try_send(DaemonEvent::SystemWoke);
+        if tx.try_send(DaemonEvent::SystemWoke).is_ok() {
+            crate::ui::wake_main_loop();
+        }
     });
 
     let token = unsafe {
@@ -176,7 +180,9 @@ fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSS
 fn add_space_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
-        let _ = tx.try_send(DaemonEvent::SpaceChanged);
+        if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
+            crate::ui::wake_main_loop();
+        }
     });
 
     let token = unsafe {

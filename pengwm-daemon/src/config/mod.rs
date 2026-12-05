@@ -357,7 +357,7 @@ pub fn default_workspaces() -> Vec<WorkspaceEntry> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenubarConfig {
-    /// Whether the daemon spawns `pengwm-menubar` (the status-bar icon whose
+    /// Whether the daemon displays the in-process status-bar icon (whose
     /// menu lists workspaces and the app names inside them).
     #[serde(default = "default_true")]
     pub enabled: bool,

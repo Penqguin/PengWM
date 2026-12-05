@@ -48,12 +48,11 @@ jobs:
           toolchain: stable
           target: ${{ matrix.target }}
 
-      - name: Build release binaries
+      - name: Build release binary
         run: |
           cargo build --release --target "$TARGET"
           mkdir -p "dist/$TARGET"
           cp "target/$TARGET/release/pengwm" "dist/$TARGET/"
-          cp "target/$TARGET/release/pengwm-menubar" "dist/$TARGET/"
           cp LICENSE "dist/$TARGET/" 2>/dev/null || true
           ls -la "dist/$TARGET/"
 
@@ -72,44 +71,38 @@ jobs:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
-      - name: Codesign binaries
+      - name: Codesign binary
         env:
           IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
         run: |
           set -euo pipefail
-          DIR="dist/$TARGET"
-          sign_all() {
-            for bin in pengwm pengwm-menubar; do
-              "$@" "$DIR/$bin"
-            done
-          }
+          BIN="dist/$TARGET/pengwm"
           if [[ -n "${IDENTITY:-}" ]]; then
             echo "Signing with Developer ID: $IDENTITY"
-            sign_all codesign --force --options runtime --timestamp -s "$IDENTITY"
+            codesign --force --options runtime --timestamp -s "$IDENTITY" "$BIN"
           else
             # Impossible to miss: ad-hoc means every update re-prompts.
             echo '⚠ Release is ad-hoc signed. Users will re-prompt Accessibility every update. Set APPLE_* secrets — see docs/distribution.md "Signing".'
-            sign_all codesign --force -s -
+            codesign --force -s - "$BIN"
           fi
           # Hard gate: a broken/invalid signature must fail the build here,
           # not ship.
-          sign_all codesign --verify --strict --verbose=2
+          codesign --verify --strict --verbose=2 "$BIN"
           if [[ -n "${IDENTITY:-}" ]]; then
             # With a Developer ID configured the result must actually be a
             # Developer ID signature (guards a silent ad-hoc fallback).
-            if ! codesign -dvv "$DIR/pengwm" 2>&1 | grep -q "Developer ID Application"; then
-              echo "::error::Expected Developer ID signature on $DIR/pengwm but none found"
+            if ! codesign -dvv "$BIN" 2>&1 | grep -q "Developer ID Application"; then
+              echo "::error::Expected Developer ID signature on $BIN but none found"
               exit 1
             fi
           fi
-          codesign -dv --verbose=4 "$DIR/pengwm" 2>&1 | head -20 || true
+          codesign -dv --verbose=4 "$BIN" 2>&1 | head -20 || true
 
       - name: Package artifacts
         run: |
           set -euo pipefail
-          # Flat tarball: the one install artifact (install.sh, formula).
-          # -C dist/$TARGET + `.` keeps the archive root at the binaries,
-          # which is what install.sh unpacks.
+          # Flat tarball: the one install artifact (single bare binary `pengwm`
+          # + LICENSE per ADR-0011; install.sh unpacks it to $PENGWM_HOME/bin).
           tar czf "pengwm-${TAG}-${TARGET}.tar.gz" -C "dist/$TARGET" .
           shasum -a 256 "pengwm-${TAG}-${TARGET}.tar.gz" > "pengwm-${TAG}-${TARGET}.tar.gz.sha256"
           ls -la pengwm-*

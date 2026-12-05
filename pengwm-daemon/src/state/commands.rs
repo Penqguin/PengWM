@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use pengwm_core::command::{BarMessage, Command, DaemonResponse};
+use pengwm_core::command::{Command, DaemonResponse};
 use pengwm_core::tree::{Direction, WindowId};
 use tokio::sync::mpsc;
 
@@ -10,7 +10,7 @@ use super::StateManager;
 /// keybinds, config watcher) feeds into `StateManager::on_command`.
 /// Per-monitor switch, overflow carry and cross-display moves live here;
 /// the focus module owns switch protection. `StateManager` retains the
-/// workspace tree, `DisplaySet`, layout application and `BarSender` — this module only
+/// workspace tree, `DisplaySet`, layout application and `UiHandle` — this module only
 /// orchestrates them. The three helpers exercised directly by
 /// `state::tests` are `pub(super)`; the rest is private to the module.
 impl StateManager {
@@ -221,15 +221,12 @@ impl StateManager {
                 return;
             }
             Command::Quit => {
-                // Ack the caller (menubar / `pengwm quit`), then tell the
-                // menubar to exit so quitting stops everything together. A
-                // short sleep lets the push-server and IPC threads flush
-                // their writes before the event loop returns and the
-                // process exits.
+                // Ack the caller (`pengwm quit`), then flush the IPC response
+                // before the main loop shuts down and exits.
                 if let Some(tx) = tx {
                     let _ = tx.try_send(DaemonResponse::Ack);
                 }
-                log::info!("Quit requested — shutting down daemon and menubar");
+                log::info!("Quit requested — shutting down daemon");
                 // Persist session (topology + active + placements + gaps)
                 // atomically before exit. The persistence module owns the
                 // target path (real file in prod, harness tempdir in tests),
@@ -238,7 +235,6 @@ impl StateManager {
                 if let Err(e) = self.save_default_session() {
                     log::warn!("Failed to save session on quit: {}", e);
                 }
-                self.bar_sender.send(BarMessage::Exit);
                 std::thread::sleep(Duration::from_millis(150));
                 self.shutdown_requested = true;
                 return;

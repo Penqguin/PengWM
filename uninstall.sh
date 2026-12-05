@@ -16,8 +16,8 @@ Usage:
   ./uninstall.sh [options]
 
 Options:
-  --home DIR        Remove binaries from DIR/bin (default: \$PENGWM_HOME,
-                    i.e. ~/.pengwm/bin)
+  --home DIR        Remove the pengwm binary (and any legacy binaries) from
+                    DIR/bin (default: \$PENGWM_HOME, i.e. ~/.pengwm/bin)
   --prefix DIR      Remove CLI symlinks from DIR (default: /usr/local/bin)
   --keep-config     Do not remove ~/.config/pengwm
   --yes             Skip all confirmation prompts
@@ -93,6 +93,7 @@ fi
 
 REMOVED_SOMETHING=0
 
+# Remove single-binary `pengwm` and any legacy `pengwm-menubar` (retired by ADR-0011).
 if [[ -d "$BIN_DIR" ]]; then
   for bin in pengwm pengwm-menubar; do
     if [[ -f "$BIN_DIR/$bin" ]] && confirm "Remove $BIN_DIR/$bin?"; then
@@ -110,6 +111,7 @@ if [[ -d "$BIN_DIR" ]]; then
   fi
 fi
 
+# Remove `pengwm` symlink and any legacy `pengwm-menubar` / `pengwm-bar` symlinks.
 for bin in pengwm pengwm-menubar pengwm-bar; do
   # Only symlinks we made (pointing into the install root or a Cellar) are
   # ours to remove; a plain file could be someone's own copy.

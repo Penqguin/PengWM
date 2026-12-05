@@ -5,8 +5,6 @@ use std::time::Duration;
 
 /// Command socket: one JSON `Command` per connection, one `DaemonResponse` back.
 pub const COMMAND_SOCKET_PATH: &str = "/tmp/pengwm.sock";
-/// Bar socket: newline-delimited `BarMessage` push stream, no response.
-pub const BAR_SOCKET_PATH: &str = "/tmp/pengwm-bar.sock";
 
 /// The socket path a *client* connects to. `PENGWM_COMMAND_SOCKET` overrides
 /// the default — a client-only escape hatch (the cli_binary test spawns the

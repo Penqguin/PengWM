@@ -1,8 +1,8 @@
 use crate::adapter::OsAdapter;
-use crate::bar_server::BarSender;
 use crate::config::Settings;
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
+use crate::ui::UiHandle;
 use pengwm_core::command::{BarMessage, BarState, BarWorkspace};
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
@@ -62,9 +62,9 @@ pub struct StateManager {
     /// Share of the split the first window takes in the `main-*` presets.
     main_ratio: f64,
     restricted_apps: Vec<String>,
-    bar_sender: BarSender,
-    /// Pids whose windows are never managed by the WM — the spawned
-    /// `pengwm-menubar` child process, whose status item must not be tiled.
+    pub(crate) ui: UiHandle,
+    /// Pids whose windows are never managed by the WM — notably our own
+    /// daemon pid, whose transient HUD pill windows must not be tiled.
     excluded_pids: Vec<i32>,
     /// Bundles whose windows are untracked — never tiled, never parked, on
     /// top across workspace switches (ADR-0002). Matched like
@@ -158,7 +158,7 @@ impl StateManager {
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         mut os: Box<dyn OsAdapter>,
-        bar_sender: BarSender,
+        ui: UiHandle,
         excluded_pids: Vec<i32>,
     ) -> Self {
         let display_infos = os.active_displays();
@@ -234,7 +234,7 @@ impl StateManager {
             dispatcher,
             main_ratio: pengwm_core::workspace::clamp_main_ratio(settings.main_ratio),
             restricted_apps: settings.restricted_apps,
-            bar_sender,
+            ui,
             excluded_pids,
             float_apps: settings.windows.float_apps.clone(),
             float_level_overlays: settings.windows.float_level_overlays,
@@ -358,6 +358,8 @@ impl StateManager {
             updated_settings.pill_enabled,
             updated_settings.pill_duration_ms,
         );
+        self.ui
+            .set_menubar_enabled(updated_settings.menubar.enabled);
         self.gap_outer = updated_settings.gap_outer.max(0) as f64;
         self.gap_inner = updated_settings.gap_inner.max(0) as f64;
         self.main_ratio = pengwm_core::workspace::clamp_main_ratio(updated_settings.main_ratio);
@@ -664,7 +666,7 @@ impl StateManager {
             })
             .collect();
 
-        self.bar_sender.send(BarMessage::State(BarState {
+        self.ui.send(BarMessage::State(BarState {
             workspaces,
             active_workspace: active_idx,
             split_direction,

@@ -156,6 +156,7 @@ fn handle_client(
     {
         return;
     }
+    crate::ui::wake_main_loop();
 
     if let Some(response) = resp_rx.blocking_recv() {
         let json = serde_json::to_string(&response).unwrap_or_default();
