@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-PengWM is a Rust workspace with three crates: `pengwm-core/` contains platform independent models and layout logic; `pengwm-daemon/` contains the daemon, CLI, and macOS Accessibility/Core Graphics integration; `pengwm-menubar/` contains the menu bar app. Unit tests live beside modules or in `tests/` integration suites. `docs/` holds user guides, architecture notes, and ADRs. `edge/` is the TypeScript Cloudflare distribution site and installer support.
+PengWM is a Rust workspace with two crates: `pengwm-core/` contains platform independent models and layout logic; `pengwm-daemon/` contains the daemon, CLI, in-process menubar/workspace pills, and macOS Accessibility/Core Graphics integration. Unit tests live beside modules or in `tests/` integration suites. `docs/` holds user guides, architecture notes, and ADRs. `edge/` is the TypeScript Cloudflare distribution site and installer support.
 
 ## Build, Test, and Development
 

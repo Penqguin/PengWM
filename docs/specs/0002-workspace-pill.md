@@ -27,9 +27,18 @@ Status: Implemented, 2026-11-04; interactive macOS validation pending.
 
 ## Rendering and lifecycle
 
+> **Note ([ADR-0011](../adr/0011-single-process-menubar-and-pills.md)):**
+> Pill rendering was folded back in-process into `pengwm`
+> (`pengwm-daemon/src/macos/hud.rs`) running on `NSApplication.run()`
+> (keeping `NSScreen::screens()` fresh on hotplug via
+> `NSApplicationDidChangeScreenParametersNotification`), preserving the
+> `NSVisualEffectView` (`HUDWindow`) frosted-glass appearance with
+> `setReleasedWhenClosed(false)` and close-on-hide backing-store release via
+> coalesced main-queue drains and a single one-shot expiry `NSTimer`.
+
 The daemon determines workspace labels and the destination from the resulting
-workspace state. The menubar process renders click-through, non-activating pills
-on its AppKit main thread using its normal application run loop.
+workspace state, and renders click-through, non-activating pills in-process on
+its AppKit main thread using `NSApplication.run()`.
 
 `DisplaySet::plan_switch` returns `None` for an already-active workspace, so
 the command path must distinguish a valid confirmation request from an invalid
@@ -40,7 +49,7 @@ Never replay a flash after a client reconnects. The renderer owns local expiry
 so losing the daemon connection cannot leave pills stuck. A newer flash replaces
 the previous labels and deadline; old expiry work must not hide a newer flash.
 
-Disconnecting a monitor removes its pill. Reconnecting a monitor or the menubar
+Disconnecting a monitor removes its pill. Reconnecting a monitor
 does not trigger a flash; wait for the next explicit workspace request. Unaffected
 displays keep their existing pills and deadlines. A display
 entering an excluded native desktop loses its pill without flashing other
@@ -60,7 +69,7 @@ on replugged monitors, mixed scaling, and monitors above or left of the primary.
 - Run `cargo test` and `cargo fmt --check` after Rust changes.
 - Interactive macOS validation: rapid switching, empty workspaces, monitor
   unplug/replug, mixed scaling and monitor arrangement, native-Space exclusion,
-  menubar reconnect, correct centering, dismissal, and preserved keyboard focus.
+  correct centering, dismissal, and preserved keyboard focus.
   Build success alone does not establish correct window behavior.
 
 ## Evidence

@@ -116,10 +116,12 @@ comes from the design skill, not this file.
   app answers or a 20 s deadline commits, then run unified topology healing
   (preserving workspace pills and batched `App identity` discovery) and open
   the post-commit settle window before unreadable elements count as dead.
-- **Skip** — The menubar's persisted "Not now" verdict for one release
-  tag, recorded in `$PENGWM_HOME/skip-update`. Silences the update ask
-  for that tag only; a different, newer tag re-arms it. Explicit commands
-  (`pengwm update`) never consult it.
+- **Skip** — The persisted "Not now" verdict for one release tag, recorded
+  in `$PENGWM_HOME/skip-update` and owned by `pengwm-daemon/src/update_check.rs`
+  (lazily started via `update_check::ensure_started` only when
+  `menubar.enabled = true`). Silences the update ask for that tag only; a
+  different, newer tag re-arms it. Explicit commands (`pengwm update`)
+  never consult it.
 - **Top-band learning** — WindowServer-grounded top-row tile clamp
   evidence owned per adapter instance in `DisplayGeometryTracker`,
   promoting an extra per-display top inset after consistent downward

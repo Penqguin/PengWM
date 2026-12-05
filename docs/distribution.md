@@ -1,9 +1,10 @@
-# Distribution (bare binaries + LaunchAgent)
+# Distribution (single bare binary + LaunchAgent)
 
-Prebuilt, checksummed artifacts: a **flat binary tarball** (primary — two
-executables installed to `~/.pengwm/bin`, `pengwm` CLI symlink on PATH,
-launchd LaunchAgent runs the daemon at login). No App Store, no
-auto-updater, no `.app` bundle, no Homebrew (ADR-0004).
+Prebuilt, checksummed artifacts: a **flat binary tarball** (primary — a
+single `pengwm` executable installed to `~/.pengwm/bin`, `pengwm` CLI
+symlink on PATH, launchd LaunchAgent runs the daemon and in-process menubar
+at login, per [ADR-0011](adr/0011-single-process-menubar-and-pills.md)). No App
+Store, no auto-updater, no `.app` bundle, no Homebrew (ADR-0004).
 
 > **Why no bundle:** the project is certificate-less, and under ad-hoc
 > signing a bundle buys nothing — TCC's designated requirement for an
@@ -25,14 +26,12 @@ opt in with `PENGWM_DEV=1`.
 ## The install layout
 
 ```
-$PENGWM_HOME/bin/pengwm           # daemon + CLI (PENGWM_HOME default ~/.pengwm)
-$PENGWM_HOME/bin/pengwm-menubar   # NSStatusItem, spawned by the daemon
-$PREFIX/pengwm -> $PENGWM_HOME/bin/pengwm       # CLI symlinks
-$PREFIX/pengwm-menubar -> ...                   # (default $PREFIX /usr/local/bin,
+$PENGWM_HOME/bin/pengwm           # daemon + CLI + in-process menubar/pills
+                                  # (PENGWM_HOME default ~/.pengwm)
+$PREFIX/pengwm -> $PENGWM_HOME/bin/pengwm       # CLI symlink
+                                                # (default $PREFIX /usr/local/bin,
                                                 #  falls back to ~/.local/bin)
-~/Library/LaunchAgents/com.pengwm.daemon.plist  # ProgramArguments = the bin-dir
-                                                # daemon directly (sibling lookup
-                                                # finds the menubar next to it)
+~/Library/LaunchAgents/com.pengwm.daemon.plist  # ProgramArguments = $BIN_DIR/pengwm
 ~/Library/Logs/pengwm.log                       # agent stdout/stderr
 ```
 
@@ -45,17 +44,17 @@ they can no longer be *installed* — see ADR-0004.
 
 ## What CI produces
 
-On every `v*` tag, `.github/workflows/release.yml` builds both binaries for
-each architecture and uploads, per arch:
+On every `v*` tag, `.github/workflows/release.yml` builds `pengwm` for each
+architecture and uploads, per arch:
 
 ```
 pengwm-<tag>-<target>.tar.gz      (+ .sha256)   # the one install artifact
 ```
 
 `<target>` is `aarch64-apple-darwin` or `x86_64-apple-darwin`. The tarball
-contains the two binaries + LICENSE at its root. install.sh verifies the
-sidecar, `codesign --verify` each binary (hard fail), and soft-warns when
-`spctl` rejects the build (the expected ad-hoc case).
+contains the single `pengwm` binary + `LICENSE` at its root (ADR-0011).
+`install.sh` verifies the sidecar, `codesign --verify`s `pengwm` (hard fail),
+and soft-warns when `spctl` rejects the build (the expected ad-hoc case).
 
 ## Signing modes
 
@@ -87,19 +86,23 @@ entitlements if a Developer ID is ever configured.)
 ## install.sh behavior
 
 ```
-./install.sh                    # latest release → $PENGWM_HOME/bin (+ CLI symlinks + agent)
+./install.sh                    # latest release → $PENGWM_HOME/bin (+ CLI symlink + agent)
 ./install.sh --version v0.6.0   # pinned version
-./install.sh --home DIR         # install root override (binaries in DIR/bin)
-./install.sh --prefix DIR       # where the CLI symlinks go
+./install.sh --home DIR         # install root override (binary in DIR/bin)
+./install.sh --prefix DIR       # where the CLI symlink goes
 ./install.sh --from-source      # (developers) cargo build → install from target/release
 ./install.sh --repo OWNER/REPO  # fork testing
 ```
 
-At install time it also **retires the old v0.5.x `.app` layout**: any
-`/Applications/PengWM.app` or `~/Applications/PengWM.app` is booted out and
-removed (skipped under `PENGWM_DEV=1`), and reports a daemon running from a
-non-target path (typically started by hand or an IDE from a checkout).
-`PENGWM_DEV=1` suppresses checkout warnings for developer rebuilds.
+At install time it also:
+- **Retires legacy `pengwm-menubar` copies (ADR-0011):** stops any running
+  `pengwm-menubar` process and removes `$PENGWM_HOME/bin/pengwm-menubar` and
+  `$PREFIX/pengwm-menubar` so upgrades from two-binary releases leave no orphan.
+- **Retires the old v0.5.x `.app` layout:** any `/Applications/PengWM.app` or
+  `~/Applications/PengWM.app` is booted out and removed (skipped under
+  `PENGWM_DEV=1`), and reports a daemon running from a non-target path
+  (typically started by hand or an IDE from a checkout). `PENGWM_DEV=1`
+  suppresses checkout warnings for developer rebuilds.
 
 Support-burden note: migrating from the bundle layout may require an
 Accessibility re-grant (the TCC entry is bound per layout: bundle id vs
