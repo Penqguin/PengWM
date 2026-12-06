@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::config::WorkspaceEntry;
 use pengwm_core::tree::{Direction, WindowId};
@@ -274,39 +274,13 @@ impl DisplaySet {
         self.visible_or_first(target_mon, workspaces)
     }
 
-    /// Heuristic for "which workspace is active": the workspace that contains a
-    /// window belonging to `frontmost_pid` when that workspace is visible;
-    /// else the visible workspace on `focused_output`; else an arbitrary
-    /// `active` entry. The explicit focus cell is the primary answer (#1/Q8);
-    /// the pid heuristic is fallback for external (mouse) focus changes.
-    pub fn active_workspace_idx(
-        &self,
-        workspaces: &[Workspace],
-        pid_to_windows: &HashMap<i32, Vec<WindowId>>,
-        frontmost_pid: Option<i32>,
-    ) -> usize {
-        // The explicit cell answers FIRST — the focus-truth memory our
-        // own keybinds, focus-display commands and settled click commits
-        // keep current (see `commit_settled_focus`). The pid-membership
-        // heuristic below is the documented FALLBACK: consulted first
-        // (drift) it watched a stale frontmost pid hijack "where am I"
-        // from freshly-clicked truth — the user's "clicking doesn't
-        // register" report, keybinds acting from the wrong monitor.
+    /// Active workspace for commands: the visible workspace on `focused_output`,
+    /// falling back to the first active seat in deterministic `BTreeMap` order.
+    pub fn active_workspace_idx(&self, workspaces: &[Workspace]) -> usize {
         if let Some(mon) = self.focused_output {
             if let Some(&idx) = self.active.get(&mon) {
                 if idx < workspaces.len() {
                     return idx;
-                }
-            }
-        }
-        if let Some(pid) = frontmost_pid {
-            if let Some(windows) = pid_to_windows.get(&pid) {
-                for &window_id in windows {
-                    for (idx, ws) in workspaces.iter().enumerate() {
-                        if ws.find_window(window_id).is_some() && self.is_visible(idx, workspaces) {
-                            return idx;
-                        }
-                    }
                 }
             }
         }
@@ -905,21 +879,18 @@ mod tests {
     }
 
     #[test]
-    fn active_idx_falls_back_when_frontmost_has_no_window() {
+    fn active_idx_prefers_focused_output_and_falls_back_to_first_active_seat() {
         let mut ds = DisplaySet::new(crate::config::default_workspaces());
         let mut wss = Vec::new();
-        ds.init_workspaces(
-            &mut wss,
-            &[DisplayInfo {
-                id: 1,
-                origin: (0, 0),
-                size: (1920, 1080),
-            }],
-            1,
-        );
-        let pid_to_windows: HashMap<i32, Vec<WindowId>> = HashMap::new();
-        let idx = ds.active_workspace_idx(&wss, &pid_to_windows, Some(99));
-        assert_eq!(idx, 0);
+        ds.init_workspaces(&mut wss, &test_displays_two(), 1);
+        assert_eq!(ds.active_workspace_idx(&wss), 0);
+
+        ds.set_focused_output(2);
+        assert_eq!(ds.active_workspace_idx(&wss), 1);
+
+        // Unresolvable focused_output falls back to the first active seat.
+        ds.set_focused_output(999);
+        assert_eq!(ds.active_workspace_idx(&wss), 0);
     }
 
     // -- move decisions --

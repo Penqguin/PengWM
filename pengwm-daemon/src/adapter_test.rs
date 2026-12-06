@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    AppIdentity, DisplayInfo, ObserverRegistry, OsAdapter, WindowClass, WindowListing,
+    AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry, OsAdapter, WindowClass, WindowListing,
 };
 use pengwm_core::layout::{HidePlacement, Rect, WriteOutcome};
 use pengwm_core::tree::WindowId;
@@ -95,6 +95,13 @@ pub struct TestAdapter {
     /// `Some(empty)` (the default) = detector answered, all displays
     /// allowed; `None` = detector unavailable (fail-open path).
     pub first_desktop: RefCell<Option<HashMap<u32, bool>>>,
+    /// Recorded `ensure_observer(pid)` calls in order.
+    pub ensure_observer_calls: RefCell<Vec<i32>>,
+    /// Target returned by `classify_click` in tests.
+    pub click_target: Cell<ClickTarget>,
+    /// When true, `focus_window` records `last_focused` without updating
+    /// `frontmost` or `focused_windows` yet (simulates async macOS activation).
+    pub defer_focus_window: Cell<bool>,
 }
 
 impl Default for TestAdapter {
@@ -131,6 +138,9 @@ impl Default for TestAdapter {
             fresh_window_classes: RefCell::new(HashMap::new()),
             app_identities_calls: Cell::new(0),
             first_desktop: RefCell::new(Some(HashMap::new())),
+            ensure_observer_calls: RefCell::new(Vec::new()),
+            click_target: Cell::new(ClickTarget::SystemUi),
+            defer_focus_window: Cell::new(false),
         }
     }
 }
@@ -149,6 +159,13 @@ impl TestAdapter {
         self.observer_age
             .borrow_mut()
             .insert(pid, std::time::Instant::now());
+    }
+
+    pub fn ensure_observer_impl(&self, pid: i32) {
+        self.ensure_observer_calls.borrow_mut().push(pid);
+        if !self.observers.borrow().contains(&pid) {
+            self.attach(pid);
+        }
     }
 
     pub fn detach(&self, pid: i32) {
@@ -476,6 +493,13 @@ impl TestHandle {
         self.0.inject_window(pid, window_id)
     }
 
+    pub fn inject_running_app(&self, pid: i32) {
+        let mut apps = self.0.running_apps.borrow_mut();
+        if !apps.contains(&pid) {
+            apps.push(pid);
+        }
+    }
+
     pub fn unlist_window(&self, pid: i32, window_id: WindowId) {
         self.0.unlist_window(pid, window_id)
     }
@@ -571,6 +595,10 @@ pub struct SharedTestAdapter(Rc<TestAdapter>);
 impl ObserverRegistry for SharedTestAdapter {
     fn attach_observer(&mut self, pid: i32) {
         self.0.attach(pid);
+    }
+
+    fn ensure_observer(&mut self, pid: i32) {
+        self.0.ensure_observer_impl(pid);
     }
 
     fn detach_observer(&mut self, pid: i32) {
@@ -695,11 +723,19 @@ impl OsAdapter for SharedTestAdapter {
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass> {
         self.0.window_class_fresh(window_id)
     }
+
+    fn classify_click(&self, x: f64, y: f64) -> ClickTarget {
+        self.0.classify_click(x, y)
+    }
 }
 
 impl ObserverRegistry for TestAdapter {
     fn attach_observer(&mut self, pid: i32) {
         self.attach(pid);
+    }
+
+    fn ensure_observer(&mut self, pid: i32) {
+        self.ensure_observer_impl(pid);
     }
 
     fn detach_observer(&mut self, pid: i32) {
@@ -831,7 +867,17 @@ impl OsAdapter for TestAdapter {
 
     fn focus_window(&self, window_id: WindowId) {
         self.last_focused.set(Some(window_id));
-        if let Some(pid) = self.window_pids.borrow().get(&window_id).copied() {
+        if self.defer_focus_window.get() {
+            return;
+        }
+        if let Some(pid) = self
+            .window_pids
+            .borrow()
+            .get(&window_id)
+            .copied()
+            .or_else(|| self.frontmost.get())
+        {
+            self.frontmost.set(Some(pid));
             self.focused_windows.borrow_mut().insert(pid, window_id);
         }
     }
@@ -960,9 +1006,25 @@ impl OsAdapter for TestAdapter {
         }
         self.window_classes.borrow().get(&window_id).copied()
     }
+
+    fn classify_click(&self, _x: f64, _y: f64) -> ClickTarget {
+        self.click_target.get()
+    }
 }
 
 impl TestHandle {
+    pub fn set_defer_focus_window(&self, defer: bool) {
+        self.0.defer_focus_window.set(defer);
+    }
+
+    pub fn set_click_target(&self, target: ClickTarget) {
+        self.0.click_target.set(target);
+    }
+
+    pub fn ensure_observer_calls(&self) -> Vec<i32> {
+        self.0.ensure_observer_calls.borrow().clone()
+    }
+
     pub fn app_identities_calls(&self) -> usize {
         self.0.app_identities_calls.get()
     }

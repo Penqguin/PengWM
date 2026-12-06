@@ -56,7 +56,10 @@ two — window/display query + actuation vs observer lifecycle:
 ```rust
 pub trait ObserverRegistry {
     fn attach_observer(&mut self, pid: i32);
+    fn ensure_observer(&mut self, pid: i32);
     fn detach_observer(&mut self, pid: i32);
+    fn observed_pids(&self) -> Vec<i32>;
+    fn refresh_aged_observers(&mut self, older_than: Duration);
 }
 pub trait OsAdapter: ObserverRegistry {
     fn running_app_pids(&self) -> Vec<i32>;
@@ -65,7 +68,7 @@ pub trait OsAdapter: ObserverRegistry {
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
     fn active_displays(&self) -> Vec<DisplayInfo>;
     fn primary_display_id(&self) -> u32;
-    fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> WriteOutcome;
+    fn set_window_rect(&self, window_id: WindowId, rect: Rect, top_edge_tile: bool) -> WriteOutcome;
     fn window_rect(&self, window_id: WindowId) -> Option<Rect>;
     fn window_kind(&self, window_id: WindowId) -> Option<WindowClass>;
     fn raise_window(&self, window_id: WindowId);
@@ -77,6 +80,7 @@ pub trait OsAdapter: ObserverRegistry {
     /// Batched + memoized identity ask: bundle/name per pid against one
     /// NSWorkspace snapshot (see GLOSSARY "App identity").
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity>;
+    fn classify_click(&self, x: f64, y: f64) -> ClickTarget;
 }
 ```
 
@@ -97,10 +101,16 @@ forced into the popup fate by routing.
 
 Two implementations:
 
-- **MacOsAdapter** (prod) — owns a `WindowElementCache` (`HashMap<WindowId,
-  CachedElement>` using `macos::cf::CFRef<AXUIElementRef>`), routes geometry writes through `macos::window_writer`
+- **MacOsAdapter** (prod) — owns unified `WindowObservation` (per-app
+  observers with per-notification app-level dedupe/retry across 5 app
+  notifications, idempotent missing-observer self-healing on activation and
+  periodic polls, uniform 4-notification per-window enrollment, cached
+  elements using `macos::cf::CFRef<AXUIElementRef>`, and `app_elements` memo
+  shared with `focused_window_for_pid` and evicted via `observed_pids`/`forget_pid`),
+  routes geometry writes through `macos::window_writer`
   (unified AX retry/wedge nudge, stale refresh, and CG grounding behind a
-  narrow `WindowWriteBackend` seam), and owns per-instance
+  narrow `WindowWriteBackend` seam), classifies passive click coordinates via
+  `cg_window_level::classify_click_at`, and owns per-instance
   `DisplayGeometryTracker` state for AppKit/top-band insets without process
   globals. `macos::cf` consolidates `CFRef<P>` RAII ownership, string interning,
   zero-retain borrowed CF accessors, and `run_loop_pump`. Observer callbacks
@@ -148,15 +158,26 @@ authority. Callers select intent/destinations and retain command-specific
 focus and menubar publication. Layout can still promote pending windows or
 trigger removal; no transition queue or second membership record is added.
 
-The focus module owns quiet work, switch protection, and settled focus memory
-in private FocusState. Its intent-based operations execute immediate/settled
+The focus module owns quiet work, switch protection, delta-gated OS focus
+reconciliation, passive click intent, and settled focus memory in private
+`FocusState` (ADR-0013). Its intent-based operations execute immediate/settled
 acceptance using one explicit instant per decision. Workspace retains its
-remembered window; DisplaySet retains focused output. A successful workspace
-selection installs 150 ms of output protection; external focus notifications
-arm a 250 ms quiet re-read. Settled memory records the OS observation before
-acceptance, including rejected candidates; only OS None uses the fallback.
-Wake judgment retains pending quiet work. Activation and wake still share
-frontmost_pid on StateManager. See [the focus design](specs/0005-focus-timing.md).
+remembered window; `DisplaySet` retains focused output (`active_workspace_idx`
+uses `focused_output` directly with deterministic fallback, and `StateManager`
+carries no `frontmost_pid` field). A successful workspace selection installs
+150 ms of output protection scoped against `switch_previous_windows`, while a
+genuine activation, OS delta, or mouse click on another visible window or
+desktop supersedes it. External focus notifications and activations arm a
+250 ms quiet re-read (preserved across overlapping switch protection until it
+expires). Window/workspace-acting commands reconcile live `(frontmost_pid,
+focused_window)` against `last_observed_os_focus` before Space-gate refusal,
+and the 2 s sweep runs the same delta-gated check; explicit empty-output and
+desktop selections snapshot OS focus as the baseline so unchanged OS focus
+elsewhere never steals focus back. Cross-workspace `Untracked`/popped-out
+overlays update `focused_output` via their containing display, and wake
+judgment retains pending quiet work while refreshing the baseline on commit.
+See [the focus timing spec](specs/0005-focus-timing.md) and
+[the multi-display focus spec](specs/0006-workspace-command-focus.md).
 
 ## Tree
 
@@ -263,8 +284,10 @@ passed through `EventLoop` into `StateManager` and `macos::event_tap`
 (`StateManager::reload_config` updates it via atomic `reload`). `ConfigWatcher`
 (`config::watcher`) polls `std::fs::metadata` stamps directly from `EventLoop::pump`
 (500ms idle cadence, 100ms settle window, zero background threads) to trigger live
-reloads. `macos::event_tap` is kept to CGEventTap lifecycle and FFI
-marshalling, delegating every keydown to `KeyDispatcher::on_keydown` (prefix
+reloads. `macos::event_tap` runs both the active keydown tap (`EventTap`) and
+the separate passive `ListenOnly` left mouse-down tap (`ClickTap`) on the
+shared `CFRunLoop` (zero new threads; `ClickTap` forwards raw `(x, y)`
+coordinates with no syscalls in its callback). It delegates every keydown to `KeyDispatcher::on_keydown` (prefix
 arming/timeout, modifier masking, `SYSTEM_SAFE_SHORTCUTS` bypass, direct
 chords, and `!Command::is_repeatable()` autorepeat swallowing). The reply slot
 is nullable — only the IPC client gets one; keybinds and the config watcher

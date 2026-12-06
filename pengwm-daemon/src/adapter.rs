@@ -114,8 +114,24 @@ pub struct AppIdentity {
     pub name: Option<String>,
 }
 
+/// Coarse OS hit-test target for a passive left mouse-down click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickTarget {
+    Window {
+        window_id: WindowId,
+        display_id: u32,
+    },
+    Desktop {
+        display_id: u32,
+    },
+    SystemUi,
+}
+
 pub trait ObserverRegistry {
     fn attach_observer(&mut self, pid: i32);
+    fn ensure_observer(&mut self, pid: i32) {
+        self.attach_observer(pid);
+    }
     fn detach_observer(&mut self, pid: i32);
     /// Pids with an attached observer — the dead-pid sweep's suspect set:
     /// an observer whose app died without a termination notification is a
@@ -284,6 +300,11 @@ pub trait OsAdapter: ObserverRegistry {
     /// `None` = the element could not be resolved (fall back to the
     /// cached class); the caller treats unknown as cached/current.
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass>;
+    /// Classify a passive left mouse-down coordinate `(x, y)` into a window,
+    /// desktop, or ignored system UI target.
+    fn classify_click(&self, _x: f64, _y: f64) -> ClickTarget {
+        ClickTarget::SystemUi
+    }
 }
 
 #[derive(Clone)]

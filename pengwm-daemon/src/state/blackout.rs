@@ -247,7 +247,7 @@ impl StateManager {
         log::info!("System woke — resyncing windows and displays");
         let _ = self.heal_topology(TopologyHealMode::WakeCommit, now);
         self.last_window_sweep = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
-        self.frontmost_pid = self.os.frontmost_pid();
+        self.refresh_os_focus_baseline();
         self.discover_listed_windows(&pids, polled, "wake resync");
 
         let visible: Vec<usize> = self.displays.active().values().copied().collect();

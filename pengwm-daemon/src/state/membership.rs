@@ -52,6 +52,7 @@ impl StateManager {
                 self.displays.set_focused_output(monitor);
                 self.workspaces[target].focus_window(id);
                 self.os.focus_window(id);
+                self.note_wm_focused_window(id, std::time::Instant::now());
             }
         } else {
             let Some(source) = self.find_workspace_of_any(id) else {

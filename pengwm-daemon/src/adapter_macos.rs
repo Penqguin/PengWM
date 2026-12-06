@@ -4,8 +4,8 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    AppIdentity, DisplayInfo, ObserverRegistry as AdapterObserverRegistry, OsAdapter, WindowClass,
-    WindowListing,
+    AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry as AdapterObserverRegistry, OsAdapter,
+    WindowClass, WindowListing,
 };
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
@@ -456,7 +456,8 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId> {
-        unsafe { ax_element::focused_window_for_pid(pid) }
+        let app = self.app_element_for(pid)?;
+        unsafe { ax_element::focused_window_for_app_element(app) }
     }
 
     fn active_displays(&self) -> Vec<DisplayInfo> {
@@ -789,6 +790,10 @@ impl OsAdapter for MacOsAdapter {
         let _ = pid;
         Some(gated)
     }
+
+    fn classify_click(&self, x: f64, y: f64) -> ClickTarget {
+        cg_window_level::classify_click_at(x, y, &self.active_displays(), std::process::id() as i32)
+    }
 }
 
 impl AdapterObserverRegistry for MacOsAdapter {
@@ -796,12 +801,20 @@ impl AdapterObserverRegistry for MacOsAdapter {
         self.observation.attach_app(pid);
     }
 
+    fn ensure_observer(&mut self, pid: i32) {
+        self.observation.ensure_app_observed(pid);
+    }
+
     fn detach_observer(&mut self, pid: i32) {
         self.observation.detach_app(pid);
     }
 
     fn observed_pids(&self) -> Vec<i32> {
-        self.observation.observed_pids()
+        let mut pids = self.observation.observed_pids();
+        pids.extend(self.app_elements.borrow().keys().copied());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 
     fn refresh_aged_observers(&mut self, older_than: std::time::Duration) {

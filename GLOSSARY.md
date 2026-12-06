@@ -5,12 +5,28 @@ behind them; code and docs should use these words exactly. Architecture
 vocabulary (module, interface, seam, adapter, depth, leverage, locality)
 comes from the design skill, not this file.
 
-- **Focus observation** — A report of a focused window, received from a
-  notification or an OS read. An observation is evidence to evaluate,
-  not a guarantee that the window is an eligible visible member.
+- **Focus observation** — A report of a focused window or app activation,
+  received from a notification (`AXObserver`, `NSWorkspace`) or an OS read.
+  An observation is evidence to evaluate, not a guarantee that the window is
+  an eligible visible member.
 - **Focus acceptance** — Applying an eligible focus observation to a
   Workspace's remembered window and, when switch protection permits,
-  DisplaySet's focused output. It does not reveal a hidden workspace.
+  DisplaySet's focused output. Activation and delta-gated reconciliation
+  supersede switch protection when OS focus moved to a different visible
+  window; store-tracked Untracked overlays update focused output via their
+  display without altering workspace focus. Acceptance never reveals a
+  hidden workspace.
+- **Focus reconciliation** — Delta-gated OS focus sync owned by
+  `state::focus` at command entry and on the periodic sweep: reads live OS
+  `(frontmost pid, focused window)` and runs focus acceptance only when OS
+  focus actually changed (or quiet settling is armed), closing event-tap
+  races and missed notifications while preserving explicit empty-output
+  selections.
+- **Click intent** — A passive, listen-only left mouse-down signal
+  classified through `OsAdapter` into a window, desktop, or ignored system
+  UI hit. Eligible window and desktop clicks clear switch protection and
+  select their display; visible managed window clicks also update workspace
+  focus immediately and arm quiet settling.
 - **Settled focus memory** — The most recent window reported by a settled
   OS focus read. It may name a window that focus acceptance rejects; it
   supplies a fallback candidate only when a later read reports no focus.

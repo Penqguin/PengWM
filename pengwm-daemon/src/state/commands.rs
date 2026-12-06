@@ -18,9 +18,13 @@ impl StateManager {
     /// `tx` is `None` for fire-and-forget sources; the reply is only sent when
     /// a caller is waiting on it.
     pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::Sender<DaemonResponse>>) {
+        let now = Instant::now();
         // Commands cannot afford the tick throttle: a swipe that just
         // landed on Desktop 2 must refuse the next keybind immediately.
-        self.refresh_space_gate(Instant::now(), true);
+        self.refresh_space_gate(now, true);
+        if Self::command_reconciles_focus(&cmd) {
+            self.reconcile_os_focus_for_command(now);
+        }
         if self.command_refused_by_space_gate(&cmd) {
             log::info!(
                 "command {:?} refused — the acting display shows a non-first native desktop",
@@ -32,11 +36,12 @@ impl StateManager {
             return;
         }
         match cmd {
-            Command::Focus { direction } => self.focus_command(direction),
+            Command::Focus { direction } => self.focus_command_at(direction, now),
             Command::CycleWindow { backward } => {
                 let idx = self.active_workspace_idx();
                 if let Some(id) = self.workspaces[idx].cycle_window(backward) {
                     self.os.focus_window(id);
+                    self.note_wm_focused_window(id, now);
                 }
             }
             Command::MoveWindow { direction } => self.swap_command(direction),
@@ -76,6 +81,9 @@ impl StateManager {
                                 &display_snapshot,
                                 focus_first,
                             ) {
+                                let previous_window = self.workspaces[current_idx]
+                                    .focused_window_id()
+                                    .or_else(|| self.observed_os_window());
                                 let retained_overlay = (!dec.focus_only)
                                     .then(|| {
                                         self.focused_cross_workspace_overlay_on(
@@ -113,6 +121,9 @@ impl StateManager {
                                 }
                                 if let Some(wid) = focus.filter(|_| retained_overlay.is_none()) {
                                     self.os.focus_window(wid);
+                                    self.note_wm_focused_window(wid, now);
+                                } else if focus.is_none() && retained_overlay.is_none() {
+                                    self.note_empty_output_selected();
                                 }
                                 // Stacking for every monitor whose visible
                                 // workspace changed: normally the focused
@@ -133,8 +144,9 @@ impl StateManager {
                                     // AXRaise restores stacking but doesn't guarantee
                                     // keyboard focus, especially with several overlays.
                                     self.os.focus_window(wid);
+                                    self.note_wm_focused_window(wid, now);
                                 }
-                                self.protect_workspace_switch(Instant::now());
+                                self.protect_workspace_switch_from(now, previous_window);
                                 self.flash_workspace_pills();
                             } else if target == current_idx {
                                 self.flash_workspace_pills();
@@ -158,7 +170,7 @@ impl StateManager {
                 }
             }
             Command::FocusDisplay { direction } => {
-                self.focus_display(direction);
+                self.focus_display(direction, now);
             }
             Command::MoveWindowToDisplay { direction } => {
                 self.move_window_to_display(direction);
@@ -250,7 +262,12 @@ impl StateManager {
         self.publish_bar_state();
     }
 
+    #[cfg(test)]
     pub(super) fn focus_command(&mut self, direction: Direction) {
+        self.focus_command_at(direction, Instant::now());
+    }
+
+    pub(super) fn focus_command_at(&mut self, direction: Direction, now: Instant) {
         if !self.active_display_may_act() {
             return;
         }
@@ -259,6 +276,7 @@ impl StateManager {
         ws.focus_neighbor(direction);
         if let Some(wid) = ws.focused_window_id() {
             self.os.focus_window(wid);
+            self.note_wm_focused_window(wid, now);
         }
     }
 
@@ -270,7 +288,7 @@ impl StateManager {
         // usable through the move commands), never a silent no-op.
         if let Some(wid) = self.workspaces[idx].focused_window_id() {
             if self.workspaces[idx].pending_window(wid).is_some() {
-                self.move_pending_overlay(idx, direction, wid);
+                self.move_pending_overlay(idx, direction, wid, Instant::now());
                 return;
             }
         }
@@ -303,7 +321,13 @@ impl StateManager {
 
     /// Move a focused pending overlay to the display in `direction`.
     /// Destination selection and command-specific focus stay with the command.
-    fn move_pending_overlay(&mut self, idx: usize, direction: Direction, id: WindowId) {
+    fn move_pending_overlay(
+        &mut self,
+        idx: usize,
+        direction: Direction,
+        id: WindowId,
+        now: Instant,
+    ) {
         let displays = self.os.active_displays();
         let Some(target) =
             self.displays
@@ -320,10 +344,11 @@ impl StateManager {
         self.workspaces[target].focus_window(id);
         if self.displays.is_visible(target, &self.workspaces) && self.workspace_may_act(target) {
             self.os.focus_window(id);
+            self.note_wm_focused_window(id, now);
         }
     }
 
-    fn focus_display(&mut self, direction: Direction) {
+    fn focus_display(&mut self, direction: Direction, now: Instant) {
         let current_idx = self.active_workspace_idx();
         if current_idx >= self.workspaces.len() {
             return;
@@ -366,12 +391,14 @@ impl StateManager {
                 wid
             );
             self.os.focus_window(wid);
+            self.note_wm_focused_window(wid, now);
         } else {
             log::debug!(
                 "focus_display {:?} target {} has no windows",
                 direction,
                 target_idx
             );
+            self.note_empty_output_selected();
             self.publish_bar_state();
         }
     }
@@ -420,6 +447,26 @@ impl StateManager {
         self.transfer_window(current_idx, target_idx, wid);
         self.workspaces[target_idx].focus_window(wid);
         self.publish_bar_state();
+    }
+
+    fn command_reconciles_focus(cmd: &Command) -> bool {
+        matches!(
+            cmd,
+            Command::Focus { .. }
+                | Command::CycleWindow { .. }
+                | Command::MoveWindow { .. }
+                | Command::Split { .. }
+                | Command::Workspace { .. }
+                | Command::MoveWindowToWorkspace { .. }
+                | Command::FocusDisplay { .. }
+                | Command::MoveWindowToDisplay { .. }
+                | Command::Close
+                | Command::CycleLayout
+                | Command::TogglePopout
+                | Command::ToggleMagnify
+                | Command::SelectLayout { .. }
+                | Command::ResizePane { .. }
+        )
     }
 
     /// Commands that act on the focused workspace are refused wholesale
