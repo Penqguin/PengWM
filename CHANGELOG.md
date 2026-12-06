@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.6.22 — Reliable focus watching, single-process UI, and low-memory runtime (2026-12-05)
+
+- **Fixed: click-focusing between applications and across displays (ADR-0013, Spec 0006).**
+  - Fixed `ns_workspace` PID extraction to read `NSWorkspaceApplicationKey`
+    (`NSRunningApplication::processIdentifier()`), restoring `AppActivated`
+    events that were previously dropped when reading the pre-10.6 key.
+  - Deepened `WindowObservation` with per-notification app-level dedupe/retry
+    (including `AXMainWindowChanged`), self-healing missing observers on
+    activation and the 2 s sweep, frontmost-PID gating on background
+    `AXMainWindowChanged`, and memoized `AXFocusedWindow` → `AXMainWindow`
+    fallback behind `MacOsAdapter`.
+  - Added delta-gated OS focus reconciliation at command entry (before
+    Native-Space gate refusal) and on the 2 s sweep, async focus/click
+    transition guards (`PendingFocusTransition`), cross-workspace `Untracked`
+    overlay output targeting, and a separate passive
+    (`kCGEventTapOptionListenOnly`) left-mouse-down click-intent observer
+    handling bare desktop clicks, full-display overlays, and switch-protection
+    supersession while preserving explicit empty-output selections.
+  - Retired `StateManager.frontmost_pid` and narrowed
+    `DisplaySet::active_workspace_idx`.
+- **Changed: single-process menubar, CPU-drawn workspace pills, and Headless mode (ADR-0011, ADR-0012).**
+  - Folded the menubar status item and workspace pills into the single
+    `pengwm` binary with immediate main-loop wakeups, replacing vibrancy pill
+    views with CPU-drawn capsules and adding Headless mode
+    (`menubar.enabled = false` and `pill_enabled = false`) for minimum memory
+    footprint.
+- **Refactored: dependency pruning and zero-thread config watching.**
+  - Replaced `notify` with a zero-thread `ConfigWatcher`, deepened `macos::cf`
+    and `config::loader` (upgrading to `toml` 1.2), and pruned unused crates
+    and `objc2` features.
+
 ## v0.6.21 — Unified macOS window observation lifecycle (2026-12-04)
 
 - **Refactored: unified `WindowObservation` lifecycle.** Consolidated per-app
