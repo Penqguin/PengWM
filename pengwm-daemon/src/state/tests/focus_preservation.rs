@@ -12,28 +12,37 @@ fn settle(sm: &mut StateManager) {
 }
 
 #[test]
-fn activation_accepts_immediate_focus_without_arming_settled_work() {
+fn activation_accepts_immediate_focus_and_arms_settled_reconcile() {
     for activated_focus in [Some(100), None] {
         let (mut sm, handle) = setup_with_handle(1);
         sm.on_window_created(100, 42);
         sm.on_window_created(200, 42);
         sm.on_window_focused(200);
+        handle.set_frontmost(Some(42));
         handle.set_focused_window(42, activated_focus);
 
         sm.on_app_activated(42);
 
-        let expected = activated_focus.unwrap_or(200);
-        assert_eq!(sm.frontmost_pid, Some(42));
-        assert_eq!(sm.workspaces[0].focused_window_id(), Some(expected));
-        assert!(!sm.focus_settle_dirty());
+        let immediate_expected = activated_focus.unwrap_or(200);
+        assert!(handle.ensure_observer_calls().contains(&42));
+        assert_eq!(
+            sm.workspaces[0].focused_window_id(),
+            Some(immediate_expected)
+        );
+        assert!(
+            sm.focus_settle_dirty(),
+            "activation arms quiet settling in case AX focused window updates asynchronously"
+        );
 
-        handle.set_focused_window(42, Some(if expected == 100 { 200 } else { 100 }));
+        let settled = if immediate_expected == 100 { 200 } else { 100 };
+        handle.set_focused_window(42, Some(settled));
         settle(&mut sm);
         assert_eq!(
             sm.workspaces[0].focused_window_id(),
-            Some(expected),
-            "activation alone creates no later OS-focus correction"
+            Some(settled),
+            "settled drain commits OS truth after activation's quiet window"
         );
+        assert!(!sm.focus_settle_dirty());
     }
 }
 

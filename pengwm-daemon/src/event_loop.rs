@@ -31,6 +31,9 @@ pub enum DaemonEvent {
     AppTerminated(i32),
     AppActivated(i32),
 
+    /// Passive left mouse-down coordinate from `ClickTap`.
+    MouseClicked(f64, f64),
+
     MonitorAdded(u32),
     MonitorRemoved(u32),
     MonitorResized(u32),
@@ -60,6 +63,12 @@ pub struct EventLoop {
 }
 
 impl EventLoop {
+    /// Allocate the daemon event channel so callers can attach early observers
+    /// (such as `ns_workspace::observe`) before `StateManager::new` runs.
+    pub fn channel() -> (mpsc::Sender<DaemonEvent>, mpsc::Receiver<DaemonEvent>) {
+        mpsc::channel(256)
+    }
+
     pub fn new(
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
@@ -72,7 +81,17 @@ impl EventLoop {
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         ui: UiHandle,
     ) -> (Self, mpsc::Sender<DaemonEvent>) {
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = Self::channel();
+        Self::new_with_ui_channel(settings, dispatcher, ui, rx, tx)
+    }
+
+    pub fn new_with_ui_channel(
+        settings: Settings,
+        dispatcher: Arc<Mutex<KeyDispatcher>>,
+        ui: UiHandle,
+        rx: mpsc::Receiver<DaemonEvent>,
+        tx: mpsc::Sender<DaemonEvent>,
+    ) -> (Self, mpsc::Sender<DaemonEvent>) {
         let event_tx = tx.clone();
         let os: Box<dyn OsAdapter> =
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
@@ -81,7 +100,7 @@ impl EventLoop {
                 }
             })));
         let watcher = Some(ConfigWatcher::new(crate::config::config_file_path()));
-        Self::assemble(settings, dispatcher, os, rx, tx.clone(), ui, watcher)
+        Self::assemble(settings, dispatcher, os, rx, tx, ui, watcher)
     }
 
     /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
@@ -183,6 +202,7 @@ impl EventLoop {
             DaemonEvent::AppLaunched(pid) => self.state.on_app_launched(pid),
             DaemonEvent::AppTerminated(pid) => self.state.on_app_terminated(pid),
             DaemonEvent::AppActivated(pid) => self.state.on_app_activated(pid),
+            DaemonEvent::MouseClicked(x, y) => self.state.on_mouse_clicked(x, y),
             DaemonEvent::MonitorAdded(id) => self.state.on_monitor_added(id),
             DaemonEvent::MonitorRemoved(id) => self.state.on_monitor_removed(id),
             DaemonEvent::MonitorResized(id) => self.state.on_monitor_resized(id),

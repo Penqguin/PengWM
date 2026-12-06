@@ -20,6 +20,8 @@ type CGEventTapProxy = *mut c_void;
 type CGEventMask = u64;
 
 #[allow(non_upper_case_globals)]
+const kCGEventLeftMouseDown: u32 = 1;
+#[allow(non_upper_case_globals)]
 const kCGEventKeyDown: u32 = 10;
 #[allow(non_upper_case_globals)]
 const kCGSessionEventTap: u32 = 1;
@@ -27,6 +29,8 @@ const kCGSessionEventTap: u32 = 1;
 const kCGHeadInsertEventTap: u32 = 0;
 #[allow(non_upper_case_globals)]
 const kCGEventTapOptionDefault: u32 = 0;
+#[allow(non_upper_case_globals)]
+const kCGEventTapOptionListenOnly: u32 = 1;
 #[allow(non_upper_case_globals)]
 const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
 #[allow(non_upper_case_globals)]
@@ -37,16 +41,25 @@ const kCGKeyboardEventKeycode: u32 = 9;
 #[allow(non_upper_case_globals)]
 const kCGKeyboardEventAutorepeat: u32 = 8;
 
-/// Keeps the callback context alive until the source is detached. The raw
-/// pointers keep this guard on the thread that owns the run loop.
-pub struct EventTap {
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+trait TapContext {
+    fn set_tap(&mut self, tap: CFMachPortRef);
+}
+
+struct TapHandle<C> {
     tap: CFRef<CFMachPortRef>,
     source: CFRef<CFRunLoopSourceRef>,
     run_loop: CFRunLoopRef,
-    ctx: *mut Context,
+    ctx: *mut C,
 }
 
-impl Drop for EventTap {
+impl<C> Drop for TapHandle<C> {
     fn drop(&mut self) {
         // The callback runs only on this thread via this source. Detach and
         // invalidate it before reclaiming the box passed to Core Graphics.
@@ -58,75 +71,161 @@ impl Drop for EventTap {
     }
 }
 
+unsafe fn create_tap_handle<C: TapContext>(
+    options: u32,
+    event_mask: CGEventMask,
+    callback: unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef,
+    ctx_value: C,
+) -> Option<TapHandle<C>> {
+    let ctx = Box::into_raw(Box::new(ctx_value));
+    let Some(tap) = CFRef::from_create(CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGHeadInsertEventTap,
+        options,
+        event_mask,
+        Some(callback),
+        ctx.cast(),
+    )) else {
+        drop(Box::from_raw(ctx));
+        return None;
+    };
+
+    let Some(source) = CFRef::from_create(CFMachPortCreateRunLoopSource(
+        std::ptr::null(),
+        tap.ptr(),
+        0,
+    )) else {
+        CFMachPortInvalidate(tap.ptr());
+        drop(Box::from_raw(ctx));
+        log::error!("Failed to create CFRunLoopSource from event tap");
+        return None;
+    };
+
+    (*ctx).set_tap(tap.ptr());
+    let run_loop = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(run_loop, source.ptr(), kCFRunLoopCommonModes);
+
+    Some(TapHandle {
+        tap,
+        source,
+        run_loop,
+        ctx,
+    })
+}
+
+/// Keeps the callback context alive until the source is detached. The raw
+/// pointers keep this guard on the thread that owns the run loop.
+pub struct EventTap(#[allow(dead_code)] TapHandle<Context>);
+
+/// Passive listen-only left mouse-down tap on the main `CFRunLoop`.
+pub struct ClickTap(#[allow(dead_code)] TapHandle<ClickContext>);
+
 pub fn start(
     event_tx: mpsc::Sender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
 ) -> Option<EventTap> {
-    let ctx = Box::into_raw(Box::new(Context {
+    let ctx = Context {
         event_tx,
         dispatcher: Arc::clone(&dispatcher),
         tap: std::ptr::null_mut(),
-    }));
-
+    };
     let event_mask = CGEventMaskBit(kCGEventKeyDown);
-
-    unsafe {
-        let Some(tap) = CFRef::from_create(CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
+    let handle = unsafe {
+        create_tap_handle(
             kCGEventTapOptionDefault, // active filter: returning NULL swallows the event
             event_mask,
-            Some(event_tap_callback),
-            ctx.cast(),
-        )) else {
-            drop(Box::from_raw(ctx));
-            log::error!("Failed to create CGEventTap — check Accessibility permissions.");
-            eprintln!("✗ Failed to create global keybind tap (CGEventTap).");
-            eprintln!(
-                "  Keybind interception won't work. CLI commands via `pengwm` will still work."
-            );
-            eprintln!();
-            eprintln!("  To fix this, add pengwm to:");
-            eprintln!("    System Settings → Privacy & Security → Accessibility");
-            eprintln!();
-
-            // Show the system permission prompt so the user can add the daemon.
-            super::ax_element::request_trusted_access();
-
-            return None;
-        };
-
-        let Some(run_loop_source) = CFRef::from_create(CFMachPortCreateRunLoopSource(
-            std::ptr::null(),
-            tap.ptr(),
-            0,
-        )) else {
-            CFMachPortInvalidate(tap.ptr());
-            drop(Box::from_raw(ctx));
-            log::error!("Failed to create CFRunLoopSource from event tap");
-            return None;
-        };
-
-        (*ctx).tap = tap.ptr();
-        let run_loop = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(run_loop, run_loop_source.ptr(), kCFRunLoopCommonModes);
-
-        let guard = EventTap {
-            tap,
-            source: run_loop_source,
-            run_loop,
+            event_tap_callback,
             ctx,
-        };
-        eprintln!("✓ Global keybind tap active (Alt+h/j/k/l, arrows, etc.)");
-        log::info!("CGEventTap started successfully");
-        Some(guard)
+        )
+    };
+    let Some(handle) = handle else {
+        log::error!("Failed to create CGEventTap — check Accessibility permissions.");
+        eprintln!("✗ Failed to create global keybind tap (CGEventTap).");
+        eprintln!("  Keybind interception won't work. CLI commands via `pengwm` will still work.");
+        eprintln!();
+        eprintln!("  To fix this, add pengwm to:");
+        eprintln!("    System Settings → Privacy & Security → Accessibility");
+        eprintln!();
+
+        // Show the system permission prompt so the user can add the daemon.
+        super::ax_element::request_trusted_access();
+        return None;
+    };
+
+    eprintln!("✓ Global keybind tap active (Alt+h/j/k/l, arrows, etc.)");
+    log::info!("CGEventTap started successfully");
+    Some(EventTap(handle))
+}
+
+/// Start a passive `ListenOnly` tap for left mouse-down events on the current
+/// `CFRunLoop`. Zero new threads; callback performs no allocations or syscalls.
+pub fn start_click_observer(event_tx: mpsc::Sender<DaemonEvent>) -> Option<ClickTap> {
+    let ctx = ClickContext {
+        event_tx,
+        tap: std::ptr::null_mut(),
+    };
+    let event_mask = CGEventMaskBit(kCGEventLeftMouseDown);
+    let handle = unsafe {
+        create_tap_handle(
+            kCGEventTapOptionListenOnly,
+            event_mask,
+            click_tap_callback,
+            ctx,
+        )
+    };
+    if handle.is_none() {
+        log::warn!("Failed to create passive click-intent CGEventTap");
+        return None;
     }
+    log::info!("Passive click-intent CGEventTap started");
+    handle.map(ClickTap)
 }
 
 struct Context {
     event_tx: mpsc::Sender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
     tap: CFMachPortRef,
+}
+
+impl TapContext for Context {
+    fn set_tap(&mut self, tap: CFMachPortRef) {
+        self.tap = tap;
+    }
+}
+
+struct ClickContext {
+    event_tx: mpsc::Sender<DaemonEvent>,
+    tap: CFMachPortRef,
+}
+
+impl TapContext for ClickContext {
+    fn set_tap(&mut self, tap: CFMachPortRef) {
+        self.tap = tap;
+    }
+}
+
+unsafe extern "C" fn click_tap_callback(
+    _proxy: CGEventTapProxy,
+    etype: u32,
+    event: CGEventRef,
+    refcon: *mut c_void,
+) -> CGEventRef {
+    let ctx = &*refcon.cast::<ClickContext>();
+    if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
+        CGEventTapEnable(ctx.tap, true);
+        return event;
+    }
+    if etype == kCGEventLeftMouseDown {
+        let point = CGEventGetLocation(event);
+        if ctx
+            .event_tx
+            .try_send(DaemonEvent::MouseClicked(point.x, point.y))
+            .is_ok()
+        {
+            crate::ui::wake_main_loop();
+        }
+    }
+    event
 }
 
 unsafe extern "C" fn event_tap_callback(
@@ -206,6 +305,7 @@ extern "C" {
 
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
@@ -235,7 +335,7 @@ mod tests {
             ))),
         )
         .expect("create native event tap");
-        let port = tap.tap.clone();
+        let port = tap.0.tap.clone();
         unsafe {
             CGEventTapEnable(port.ptr(), false);
             assert!(!CGEventTapIsEnabled(port.ptr()));
@@ -244,7 +344,7 @@ mod tests {
                 std::ptr::null_mut(),
                 kCGEventTapDisabledByTimeout,
                 std::ptr::null_mut(),
-                tap.ctx.cast(),
+                tap.0.ctx.cast(),
             );
             assert!(CGEventTapIsEnabled(port.ptr()));
         }

@@ -1,6 +1,6 @@
 # Workspace command focus across displays
 
-Status: Inconsistent results; unresolved. Agreed behavior is not implemented.
+Status: Implemented in daemon focus reconciliation (`state::focus`, `ADR-0013`); interactive physical dual-display verification remains a macOS session check.
 
 ## Behavior
 

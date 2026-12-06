@@ -99,6 +99,7 @@ mod macos_main {
     struct DaemonRuntime {
         event_loop: Option<EventLoop>,
         event_tap: Option<macos::event_tap::EventTap>,
+        click_tap: Option<macos::event_tap::ClickTap>,
         drain_timer: Option<Retained<NSTimer>>,
         trust_timer: Option<Retained<NSTimer>>,
         pending: Option<PendingActivation>,
@@ -116,6 +117,7 @@ mod macos_main {
                 t.invalidate();
             }
             self.pending = None;
+            self.click_tap = None;
             self.event_tap = None;
             self.event_loop = None;
             stop_ns_application(mtm);
@@ -185,19 +187,24 @@ mod macos_main {
         // app must never stall the run loop that serves keybinds.
         macos::ax_element::set_global_messaging_timeout(macos::ax_element::MESSAGING_TIMEOUT_SECS);
 
-        eprintln!("Initializing event loop and state…");
-        let (event_loop, tx) = EventLoop::new_with_ui(
-            pending.settings,
-            Arc::clone(&pending.dispatcher),
-            pending.ui,
-        );
+        let (tx, rx) = EventLoop::channel();
         *pending.event_tx_slot.lock().unwrap() = Some(tx.clone());
-
-        eprintln!("Starting global keybind tap…");
-        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&pending.dispatcher));
 
         eprintln!("Attaching app lifecycle observers…");
         macos::ns_workspace::observe(tx.clone());
+
+        eprintln!("Initializing event loop and state…");
+        let (event_loop, tx) = EventLoop::new_with_ui_channel(
+            pending.settings,
+            Arc::clone(&pending.dispatcher),
+            pending.ui,
+            rx,
+            tx,
+        );
+
+        eprintln!("Starting global keybind tap…");
+        let tap = macos::event_tap::start(tx.clone(), Arc::clone(&pending.dispatcher));
+        let click_tap = macos::event_tap::start_click_observer(tx.clone());
 
         eprintln!("Registering display hotplug callback…");
         macos::cg_display::register_hotplug_callback(tx.clone());
@@ -210,6 +217,7 @@ mod macos_main {
 
         rt.event_loop = Some(event_loop);
         rt.event_tap = tap;
+        rt.click_tap = click_tap;
 
         let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
             step_daemon_loop();
@@ -375,10 +383,20 @@ mod macos_main {
         // app must never stall the run loop that serves keybinds.
         macos::ax_element::set_global_messaging_timeout(macos::ax_element::MESSAGING_TIMEOUT_SECS);
 
-        eprintln!("Initializing event loop and state…");
-        let (mut event_loop, tx) =
-            EventLoop::new_with_ui(settings, Arc::clone(&dispatcher), UiHandle::headless());
+        let (tx, rx) = EventLoop::channel();
         *event_tx_slot.lock().unwrap() = Some(tx.clone());
+
+        eprintln!("Attaching app lifecycle observers…");
+        macos::ns_workspace::observe(tx.clone());
+
+        eprintln!("Initializing event loop and state…");
+        let (mut event_loop, tx) = EventLoop::new_with_ui_channel(
+            settings,
+            Arc::clone(&dispatcher),
+            UiHandle::headless(),
+            rx,
+            tx,
+        );
 
         if quit_requested.load(Ordering::SeqCst) {
             return;
@@ -386,9 +404,7 @@ mod macos_main {
 
         eprintln!("Starting global keybind tap…");
         let _event_tap = macos::event_tap::start(tx.clone(), Arc::clone(&dispatcher));
-
-        eprintln!("Attaching app lifecycle observers…");
-        macos::ns_workspace::observe(tx.clone());
+        let _click_tap = macos::event_tap::start_click_observer(tx.clone());
 
         eprintln!("Registering display hotplug callback…");
         macos::cg_display::register_hotplug_callback(tx.clone());
@@ -462,6 +478,7 @@ mod macos_main {
         let mut rt = DaemonRuntime {
             event_loop: None,
             event_tap: None,
+            click_tap: None,
             drain_timer: None,
             trust_timer: None,
             pending: Some(PendingActivation {

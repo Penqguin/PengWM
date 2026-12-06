@@ -19,6 +19,18 @@ use crate::macos::cg_window_level;
 
 use pengwm_core::tree::WindowId;
 
+/// Uniform app-level AX notifications enrolled for every observed app.
+/// Tracked per-notification with `AddNotificationOutcome` so a single
+/// transient launch-time failure (e.g. `kAXErrorCannotComplete`) never
+/// discards the observer and retries cleanly on `ensure_app_observed`.
+pub(crate) const APP_NOTIFICATIONS: [&str; 5] = [
+    kAXWindowCreatedNotification,
+    kAXFocusedWindowChangedNotification,
+    kAXMainWindowChangedNotification,
+    kAXApplicationHiddenNotification,
+    kAXApplicationShownNotification,
+];
+
 /// Uniform per-window AX notifications enrolled for every observed window
 /// across all discovery, creation, refresh, and observer-renewal paths.
 pub(crate) const WINDOW_NOTIFICATIONS: [&str; 4] = [
@@ -69,6 +81,12 @@ pub(crate) trait AxObserverBackend {
 
     fn create_observer(&self, pid: i32, refcon: *mut c_void) -> Option<Self::Observer>;
     fn destroy_observer(&self, observer: Self::Observer);
+    fn add_app_notification(
+        &self,
+        observer: &Self::Observer,
+        notification: &'static str,
+        refcon: *mut c_void,
+    ) -> AddNotificationOutcome;
     fn add_window_notification(
         &self,
         observer: &Self::Observer,
@@ -82,10 +100,9 @@ pub(crate) trait AxObserverBackend {
 #[derive(Clone)]
 pub(crate) struct MacOsObserver {
     observer: CFRef<AXObserverRef>,
-    /// Held (never read) for its lifetime: our +1 keeps the app element
-    /// the registrations were made against alive for as long as the
-    /// observer lives. Released by the CFRef drop.
-    _app: CFRef<AXUIElementRef>,
+    /// Held for its lifetime: keeps the app element alive for as long as the
+    /// observer lives and serves app-level notification enrollment/retries.
+    app: CFRef<AXUIElementRef>,
 }
 
 pub(crate) struct MacOsObserverBackend;
@@ -94,7 +111,7 @@ impl AxObserverBackend for MacOsObserverBackend {
     type Observer = MacOsObserver;
     type Element = CFRef<AXUIElementRef>;
 
-    fn create_observer(&self, pid: i32, refcon: *mut c_void) -> Option<Self::Observer> {
+    fn create_observer(&self, pid: i32, _refcon: *mut c_void) -> Option<Self::Observer> {
         let app = unsafe { ax_element::create_app_element(pid) };
         let Some(app) = app else {
             log::warn!("AXUIElementCreateApplication returned null for pid {}", pid);
@@ -113,46 +130,6 @@ impl AxObserverBackend for MacOsObserverBackend {
         }
         let observer = unsafe { CFRef::from_create(observer) }.expect("non-null checked above");
 
-        // WindowCreated and FocusedWindowChanged are essential; app-level
-        // hide/show are best-effort (per-window state is reconciled
-        // periodically anyway).
-        let essential = [
-            kAXWindowCreatedNotification,
-            kAXFocusedWindowChangedNotification,
-        ];
-        let optional = [
-            kAXApplicationHiddenNotification,
-            kAXApplicationShownNotification,
-        ];
-
-        let mut all_succeeded = true;
-        for &notif_name in essential.iter().chain(optional.iter()) {
-            let name = cf::intern(notif_name);
-            let err = unsafe { AXObserverAddNotification(observer.ptr(), app.ptr(), name, refcon) };
-            if err != kAXErrorSuccess && err != kAXErrorNotificationAlreadyRegistered {
-                if optional.contains(&notif_name) {
-                    log::debug!(
-                        "AXObserverAddNotification optional notif {} skipped for pid {}: {}",
-                        notif_name,
-                        pid,
-                        error_string(err)
-                    );
-                    continue;
-                }
-                log::warn!(
-                    "AXObserverAddNotification failed for pid {} notif {}: {}",
-                    pid,
-                    notif_name,
-                    error_string(err)
-                );
-                all_succeeded = false;
-            }
-        }
-
-        if !all_succeeded {
-            return None;
-        }
-
         let run_loop_source = unsafe { AXObserverGetRunLoopSource(observer.ptr()) };
         if run_loop_source.is_null() {
             log::warn!("AXObserverGetRunLoopSource returned null for pid {}", pid);
@@ -164,10 +141,7 @@ impl AxObserverBackend for MacOsObserverBackend {
             CFRunLoopAddSource(run_loop, run_loop_source, kCFRunLoopCommonModes);
         }
 
-        Some(MacOsObserver {
-            observer,
-            _app: app,
-        })
+        Some(MacOsObserver { observer, app })
     }
 
     fn destroy_observer(&self, observer: Self::Observer) {
@@ -179,6 +153,19 @@ impl AxObserverBackend for MacOsObserverBackend {
             }
         }
         drop(observer);
+    }
+
+    fn add_app_notification(
+        &self,
+        observer: &Self::Observer,
+        notification: &'static str,
+        refcon: *mut c_void,
+    ) -> AddNotificationOutcome {
+        let name = cf::intern(notification);
+        let err = unsafe {
+            AXObserverAddNotification(observer.observer.ptr(), observer.app.ptr(), name, refcon)
+        };
+        AddNotificationOutcome::from_ax_error(err)
     }
 
     fn add_window_notification(
@@ -203,6 +190,7 @@ impl AxObserverBackend for MacOsObserverBackend {
 struct RegisteredObserver<O> {
     observer: O,
     attached_at: Instant,
+    app_registered: HashSet<&'static str>,
     registered: HashSet<(WindowId, &'static str)>,
     generation: u64,
 }
@@ -260,9 +248,10 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         self.attach_app_at(pid, Instant::now());
     }
 
-    /// Build a replacement observer first, then swap it in and destroy the old
-    /// one. Does not re-enroll pre-existing cached elements: wake resync calls
-    /// `attach_app` while cached refs are stale, then immediately polls.
+    /// Build a replacement observer first, then swap it in, destroy the old
+    /// one, and enroll app-level notifications. Does not re-enroll pre-existing
+    /// cached elements: wake resync calls `attach_app` while cached refs are
+    /// stale, then immediately polls.
     pub(crate) fn attach_app_at(&self, pid: i32, now: Instant) {
         let Some(new_obs) = self.backend.create_observer(pid, self.refcon()) else {
             return;
@@ -276,6 +265,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
                 RegisteredObserver {
                     observer: new_obs,
                     attached_at: now,
+                    app_registered: HashSet::new(),
                     registered: HashSet::new(),
                     generation,
                 },
@@ -284,6 +274,40 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         if let Some(old) = old_obs {
             self.backend.destroy_observer(old.observer);
             log::info!("Detached AXObserver for pid {}", pid);
+        }
+        self.enroll_app_notifications(pid);
+    }
+
+    /// Idempotent self-healing observer attach: if `pid` already has an
+    /// observer, retries only any unsettled app-level notifications (zero AX
+    /// calls once all 5 are settled); if `pid` has no observer yet (e.g. a
+    /// launch-time `AXObserverCreate` failure or startup race), attaches a new
+    /// observer and enrolls both app-level and cached-window notifications.
+    pub(crate) fn ensure_app_observed(&self, pid: i32) {
+        self.ensure_app_observed_at(pid, Instant::now());
+    }
+
+    pub(crate) fn ensure_app_observed_at(&self, pid: i32, now: Instant) {
+        let already_observed = self.state.borrow().observers.contains_key(&pid);
+        if already_observed {
+            self.enroll_app_notifications(pid);
+            return;
+        }
+        self.attach_app_at(pid, now);
+        let cached_windows: Vec<(WindowId, B::Element)> = {
+            let state = self.state.borrow();
+            if !state.observers.contains_key(&pid) {
+                return;
+            }
+            state
+                .elements
+                .iter()
+                .filter(|(_, (_, p, _))| *p == pid)
+                .map(|(&wid, (elem, _, _))| (wid, elem.clone()))
+                .collect()
+        };
+        for (wid, elem) in cached_windows {
+            self.enroll_notifications(pid, wid, &elem);
         }
     }
 
@@ -336,6 +360,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
                     RegisteredObserver {
                         observer: new_obs,
                         attached_at: now,
+                        app_registered: HashSet::new(),
                         registered: HashSet::new(),
                         generation,
                     },
@@ -351,6 +376,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             if let Some(old) = old_obs {
                 self.backend.destroy_observer(old.observer);
             }
+            self.enroll_app_notifications(pid);
             for (wid, elem) in cached_windows {
                 self.enroll_notifications(pid, wid, &elem);
             }
@@ -549,6 +575,62 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         count
     }
 
+    fn enroll_app_notifications(&self, pid: i32) {
+        let (observer, generation, pending): (B::Observer, u64, Vec<&'static str>) = {
+            let state = self.state.borrow();
+            let Some(obs) = state.observers.get(&pid) else {
+                return;
+            };
+            let pending: Vec<&'static str> = APP_NOTIFICATIONS
+                .iter()
+                .copied()
+                .filter(|&notif| !obs.app_registered.contains(notif))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            (obs.observer.clone(), obs.generation, pending)
+        };
+
+        let refcon = self.refcon();
+        let mut terminal = Vec::new();
+        for notif in pending {
+            let outcome = self.backend.add_app_notification(&observer, notif, refcon);
+            if outcome.is_terminal() {
+                terminal.push(notif);
+            } else if let AddNotificationOutcome::Retryable(err) = outcome {
+                if notif == kAXWindowCreatedNotification
+                    || notif == kAXFocusedWindowChangedNotification
+                {
+                    log::warn!(
+                        "AXObserverAddNotification retryable failure for pid {} notif {}: {}",
+                        pid,
+                        notif,
+                        error_string(err)
+                    );
+                } else {
+                    log::debug!(
+                        "AXObserverAddNotification retryable skip for pid {} notif {}: {}",
+                        pid,
+                        notif,
+                        error_string(err)
+                    );
+                }
+            }
+        }
+
+        if !terminal.is_empty() {
+            let mut state = self.state.borrow_mut();
+            if let Some(obs) = state.observers.get_mut(&pid) {
+                if obs.generation == generation {
+                    for notif in terminal {
+                        obs.app_registered.insert(notif);
+                    }
+                }
+            }
+        }
+    }
+
     fn enroll_notifications(&self, pid: i32, window_id: WindowId, element: &B::Element) {
         let (observer, generation, pending): (B::Observer, u64, Vec<&'static str>) = {
             let state = self.state.borrow();
@@ -657,6 +739,10 @@ impl WindowObservation {
 
     pub fn attach_app(&self, pid: i32) {
         self.core.attach_app(pid);
+    }
+
+    pub fn ensure_app_observed(&self, pid: i32) {
+        self.core.ensure_app_observed(pid);
     }
 
     pub fn detach_app(&self, pid: i32) {
@@ -787,6 +873,38 @@ unsafe extern "C" fn observer_callback(
         return;
     }
 
+    // Focused/main window change notifications can fire with a non-window
+    // element (or an element whose `_AXUIElementGetWindow` fails). Fall back
+    // to reading the app's focused/main window before giving up.
+    #[allow(non_upper_case_globals)]
+    let is_focused_notif =
+        cf::cf_string_eq_interned(notification, kAXFocusedWindowChangedNotification);
+    #[allow(non_upper_case_globals)]
+    let is_main_notif = cf::cf_string_eq_interned(notification, kAXMainWindowChangedNotification);
+    if is_focused_notif || is_main_notif {
+        if is_main_notif && ax_element::frontmost_pid() != Some(pid) {
+            log::debug!("AXMainWindowChanged ignored for background app pid={}", pid);
+            return;
+        }
+        let window_id = ax_element::ax_window_id_from_element(element).or_else(|| {
+            if pid > 0 {
+                ax_element::focused_window_for_pid(pid)
+            } else {
+                None
+            }
+        });
+        if let Some(window_id) = window_id {
+            log::debug!("WindowFocused: {} (pid={})", window_id, pid);
+            core.emit(DaemonEvent::WindowFocused(window_id));
+        } else {
+            log::debug!(
+                "AX focus callback could not resolve window ID for pid {}",
+                pid
+            );
+        }
+        return;
+    }
+
     let window_id = match ax_element::ax_window_id_from_element(element) {
         Some(id) => id,
         None => {
@@ -817,9 +935,6 @@ unsafe extern "C" fn observer_callback(
         } else {
             core.emit(DaemonEvent::WindowCreated(window_id, pid));
         }
-    } else if cf::cf_string_eq_interned(notification, kAXFocusedWindowChangedNotification) {
-        log::debug!("WindowFocused: {}", window_id);
-        core.emit(DaemonEvent::WindowFocused(window_id));
     } else if cf::cf_string_eq_interned(notification, kAXWindowMovedNotification) {
         if let Some(rect) = unsafe { ax_element::get_window_rect(element) } {
             core.emit(DaemonEvent::WindowMoved(window_id, rect));
@@ -849,9 +964,11 @@ mod tests {
     struct FakeBackendState {
         next_observer_id: u64,
         create_results: VecDeque<bool>,
+        app_add_results: HashMap<(u64, &'static str), VecDeque<AddNotificationOutcome>>,
         add_results: HashMap<(u64, u64, &'static str), VecDeque<AddNotificationOutcome>>,
         created_observers: Vec<(i32, u64)>,
         destroyed_observers: Vec<u64>,
+        app_add_calls: Vec<(u64, &'static str)>,
         add_calls: Vec<(u64, u64, &'static str)>,
     }
 
@@ -860,9 +977,11 @@ mod tests {
             Self {
                 next_observer_id: 1,
                 create_results: VecDeque::new(),
+                app_add_results: HashMap::new(),
                 add_results: HashMap::new(),
                 created_observers: Vec::new(),
                 destroyed_observers: Vec::new(),
+                app_add_calls: Vec::new(),
                 add_calls: Vec::new(),
             }
         }
@@ -907,6 +1026,20 @@ mod tests {
 
         fn destroy_observer(&self, observer: Self::Observer) {
             self.inner.borrow_mut().destroyed_observers.push(observer.0);
+        }
+
+        fn add_app_notification(
+            &self,
+            observer: &Self::Observer,
+            notification: &'static str,
+            _refcon: *mut c_void,
+        ) -> AddNotificationOutcome {
+            let mut st = self.inner.borrow_mut();
+            st.app_add_calls.push((observer.0, notification));
+            st.app_add_results
+                .get_mut(&(observer.0, notification))
+                .and_then(|q| q.pop_front())
+                .unwrap_or(AddNotificationOutcome::Settled)
         }
 
         fn add_window_notification(
@@ -1222,5 +1355,73 @@ mod tests {
         let mut destroyed = backend.state().destroyed_observers.clone();
         destroyed.sort_unstable();
         assert_eq!(destroyed, vec![1, 2]);
+    }
+
+    #[test]
+    fn ensure_app_observed_heals_failed_create_and_enrolls_cached_windows() {
+        let (core, backend, _events) = make_test_core();
+        backend.state_mut().create_results.push_back(false);
+
+        // Initial launch-time attach fails; a later poll still caches the window.
+        core.attach_app(42);
+        assert!(core.observed_pids().is_empty());
+        core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+        assert!(backend.state().add_calls.is_empty());
+
+        // Self-healing retry attaches observer, enrolls all 5 app notifications
+        // (including MainWindowChanged), and enrolls the cached window.
+        core.ensure_app_observed(42);
+        assert_eq!(core.observed_pids(), vec![42]);
+        assert_eq!(backend.state().app_add_calls.len(), APP_NOTIFICATIONS.len());
+        for notif in APP_NOTIFICATIONS {
+            assert!(
+                backend.state().app_add_calls.contains(&(1, notif)),
+                "expected app notification {notif}"
+            );
+        }
+        assert_eq!(backend.state().add_calls.len(), 4);
+
+        // Once settled, repeat ensure_app_observed makes zero additional AX calls.
+        core.ensure_app_observed(42);
+        assert_eq!(backend.state().app_add_calls.len(), APP_NOTIFICATIONS.len());
+        assert_eq!(backend.state().add_calls.len(), 4);
+    }
+
+    #[test]
+    fn app_notification_retryable_retries_while_unsupported_stays_settled() {
+        let (core, backend, _events) = make_test_core();
+        backend
+            .state_mut()
+            .app_add_results
+            .entry((1, kAXFocusedWindowChangedNotification))
+            .or_default()
+            .push_back(AddNotificationOutcome::Retryable(kAXErrorCannotComplete));
+        backend
+            .state_mut()
+            .app_add_results
+            .entry((1, kAXApplicationHiddenNotification))
+            .or_default()
+            .push_back(AddNotificationOutcome::Unsupported);
+
+        core.attach_app(42);
+        assert_eq!(backend.state().app_add_calls.len(), APP_NOTIFICATIONS.len());
+
+        // Healing retries ONLY the retryable FocusedWindowChanged notification.
+        core.ensure_app_observed(42);
+        assert_eq!(
+            backend.state().app_add_calls.len(),
+            APP_NOTIFICATIONS.len() + 1
+        );
+        assert_eq!(
+            backend.state().app_add_calls.last(),
+            Some(&(1, kAXFocusedWindowChangedNotification))
+        );
+
+        // Once settled, further calls make zero AX RPCs.
+        core.ensure_app_observed(42);
+        assert_eq!(
+            backend.state().app_add_calls.len(),
+            APP_NOTIFICATIONS.len() + 1
+        );
     }
 }

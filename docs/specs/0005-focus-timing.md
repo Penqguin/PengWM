@@ -1,6 +1,8 @@
 # Concentrate focus timing and acceptance
 
-Status: Implemented and validated; native click/observer-ordering gaps are recorded below.
+Status: Implemented and validated; partially superseded by [ADR-0013](../adr/0013-delta-gated-focus-reconciliation.md).
+
+> **Supersession note:** [ADR-0013](../adr/0013-delta-gated-focus-reconciliation.md) supersedes the preservation items below regarding shared `StateManager.frontmost_pid` (now private `FocusState.last_observed_os_focus`), `AppActivated` settle arming (now accepts/arms settle unless suppressed by desktop-click grace or pre-switch protection), and overlapped switch-protection settle retention / passive click intent.
 
 Research: [focus timing](../research/focus-timing.md).
 

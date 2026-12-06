@@ -52,7 +52,6 @@ fn set_magnify_ratio(workspaces: &mut [Workspace], ratio: f64) {
 pub struct StateManager {
     workspaces: Vec<Workspace>,
     displays: DisplaySet,
-    frontmost_pid: Option<i32>,
     store: WindowStore,
     os: Box<dyn OsAdapter>,
     event_tx: mpsc::Sender<DaemonEvent>,
@@ -195,8 +194,6 @@ impl StateManager {
             crate::state::bootstrap::maybe_autostart(&entries, use_session);
         }
 
-        let frontmost_pid = os.frontmost_pid();
-
         let mut boot_pids = os.running_app_pids();
         if let Some(session) = maybe_session.as_ref() {
             let running: HashSet<_> = os.running_pids_any_policy().into_iter().collect();
@@ -226,7 +223,6 @@ impl StateManager {
         let mut state = Self {
             workspaces,
             displays,
-            frontmost_pid,
             store,
             os,
             event_tx,
@@ -253,9 +249,9 @@ impl StateManager {
             pill_duration_ms: settings.pill_duration_ms,
             // Force an immediate background sweep on the first tick: login-time
             // Firefox is often still transient (not manageable / not resizable)
-            // during the bootstrap poll, and `ns_workspace::observe` registers
-            // after `new` returns — the first sweep + misplaced reconcile is
-            // the startup second pass.
+            // during the bootstrap poll, and apps launching concurrently may
+            // miss early notifications — the first sweep + misplaced reconcile
+            // is the startup second pass.
             last_window_sweep: Instant::now() - Duration::from_secs(5),
             wake: blackout::WakeState::default(),
             persistence: persistence::SessionPersistence::new(
@@ -293,16 +289,13 @@ impl StateManager {
             }
         }
 
+        state.init_focus_state();
         state.publish_bar_state();
         state
     }
 
     fn active_workspace_idx(&self) -> usize {
-        self.displays.active_workspace_idx(
-            &self.workspaces,
-            self.store.all_pids(),
-            self.frontmost_pid,
-        )
+        self.displays.active_workspace_idx(&self.workspaces)
     }
 
     /// The identity reads for one pid (see `AppIdentity`): one memoized

@@ -81,7 +81,7 @@ fn later_arrival_rearms_quiet_period_until_exactly_250_ms() {
 }
 
 #[test]
-fn newer_switch_consumes_older_due_work_but_same_time_switch_allows_settle() {
+fn switch_protection_defers_due_settle_until_protection_expires() {
     for switch_offset in [0, 200] {
         let (mut sm, handle) = setup_with_handle(1);
         sm.on_window_created(100, 42);
@@ -92,14 +92,23 @@ fn newer_switch_consumes_older_due_work_but_same_time_switch_allows_settle() {
         sm.protect_workspace_switch(start + ms(switch_offset));
         sm.commit_settled_focus(start + ms(250));
 
-        assert!(!sm.focus_settle_dirty());
-        let expected = if switch_offset == 0 { 200 } else { 100 };
-        assert_eq!(sm.workspaces[0].focused_window_id(), Some(expected));
+        if switch_offset == 0 {
+            assert!(!sm.focus_settle_dirty());
+            assert_eq!(sm.workspaces[0].focused_window_id(), Some(200));
+        } else {
+            assert!(
+                sm.focus_settle_dirty(),
+                "quiet settle overlapping active switch protection stays armed"
+            );
+            assert_eq!(sm.workspaces[0].focused_window_id(), Some(100));
+        }
+
         sm.commit_settled_focus(start + ms(500));
+        assert!(!sm.focus_settle_dirty());
         assert_eq!(
             sm.workspaces[0].focused_window_id(),
-            Some(expected),
-            "consumed work must not resume after the newer switch expires"
+            Some(200),
+            "deferred quiet work settles once switch protection expires"
         );
     }
 }

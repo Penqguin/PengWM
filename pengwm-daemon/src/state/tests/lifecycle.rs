@@ -63,10 +63,31 @@ fn on_app_terminated_detaches_observer_and_cleans_windows() {
 }
 
 #[test]
-fn on_app_activated_updates_frontmost_pid() {
-    let mut sm = setup(1);
+fn on_app_activated_ensures_observer_and_focuses_window() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_window(99, 300);
+    handle.set_focused_window(99, Some(300));
     sm.on_app_activated(99);
-    assert_eq!(sm.frontmost_pid, Some(99));
+    assert!(handle.ensure_observer_calls().contains(&99));
+    assert!(handle.observers().contains(&99));
+    assert_eq!(sm.workspaces[0].focused_window_id(), Some(300));
+}
+
+#[test]
+fn discovery_sweep_heals_observers_for_running_non_excluded_pids() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_running_app(88);
+    assert!(!handle.observers().contains(&88));
+    let excluded = 999;
+    sm.excluded_pids.push(excluded);
+    handle.inject_running_app(excluded);
+
+    sm.force_window_sweep_for_test();
+    sm.on_tick_at(std::time::Instant::now());
+
+    assert!(handle.ensure_observer_calls().contains(&88));
+    assert!(handle.observers().contains(&88));
+    assert!(!handle.ensure_observer_calls().contains(&excluded));
 }
 
 #[test]

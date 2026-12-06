@@ -165,6 +165,7 @@ impl StateManager {
             && self.workspace_may_act(preferred)
         {
             self.os.focus_window(window_id);
+            self.note_wm_focused_window(window_id, Instant::now());
         }
         // Discovery-time fast path: a window discovered already fullscreen
         // (daemon restart, or created straight into fullscreen) tiles for
@@ -459,6 +460,7 @@ impl StateManager {
     /// being recorded from unreadable class reads (a real popup routed as
     /// a tiled `Standard` sibling — a verdict a later re-read can't fix).
     /// The resync commit runs its own discovery pass from its own poll.
+    #[cfg(test)]
     pub(super) fn sync_untracked_windows(&mut self, pids: impl IntoIterator<Item = i32>) {
         self.sync_untracked_windows_at(pids, Instant::now());
     }
@@ -728,17 +730,6 @@ impl StateManager {
     }
 
     pub fn on_app_activated(&mut self, pid: i32) {
-        log::debug!("App activated: pid={}", pid);
-        self.frontmost_pid = Some(pid);
-        // Fast path for tear-offs / incognito: the new window usually takes
-        // focus, which fires AppActivated even when WindowCreated was missed.
-        // A single-pid poll here tiles it immediately instead of waiting for
-        // the 2s background sweep. Manageable-filtering still excludes PiP.
-        self.sync_untracked_windows([pid]);
-        if let Some(window_id) = self.os.focused_window_for_pid(pid) {
-            self.on_window_focused(window_id);
-        } else {
-            self.publish_bar_state();
-        }
+        self.on_app_activated_at(pid, Instant::now());
     }
 }

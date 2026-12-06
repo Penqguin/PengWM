@@ -78,6 +78,10 @@ impl StateManager {
             // here. Runs after the sweep so windows it just registered
             // keep their fresh elements.
             self.prune_untracked_elements();
+            // Periodic delta-gated OS focus reconciliation catches silent
+            // focus drift (including apps that omit AX focus notifications)
+            // without overwriting explicit empty-output or desktop intent.
+            self.reconcile_os_focus_periodic(now);
         }
 
         match self.drag.on_tick(
@@ -258,9 +262,21 @@ impl StateManager {
     /// Safety net for windows whose WindowCreated notification never
     /// arrived (Firefox tear-offs / incognito often don't fire it, or
     /// fire while transiently non-manageable so the observer drops it).
+    /// Also heals missing/unsettled observers on running non-excluded apps.
     /// Delegates to the shared discovery loop; see `sync_untracked_windows`.
     fn reconcile_new_windows_at(&mut self, now: Instant) {
-        let pids: Vec<i32> = self.os.running_app_pids();
+        if !self.may_judge("discovery sweep") {
+            return;
+        }
+        let pids: Vec<i32> = self
+            .os
+            .running_app_pids()
+            .into_iter()
+            .filter(|pid| !self.excluded_pids.contains(pid))
+            .collect();
+        for &pid in &pids {
+            self.os.ensure_observer(pid);
+        }
         self.sync_untracked_windows_at(pids, now);
     }
 

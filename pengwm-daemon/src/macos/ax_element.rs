@@ -282,23 +282,50 @@ pub unsafe fn classify(element: AXUIElementRef) -> crate::adapter::WindowClass {
     crate::adapter::WindowClass::classify_window(role.as_deref(), subrole.as_deref())
 }
 
+/// Read the focused (or, as fallback, main) window ID from an existing
+/// app-level `AXUIElementRef`. Reuses the caller's memoized app element when
+/// available; falls back from `kAXFocusedWindowAttribute` to
+/// `kAXMainWindowAttribute` because Gecko/Chromium/AppKit apps can omit
+/// `AXFocusedWindow` transiently during activation while `AXMainWindow` is valid.
+///
+/// # Safety
+///
+/// `app` must be a valid, retained application `AXUIElementRef` with
+/// Accessibility permissions.
+pub unsafe fn focused_window_for_app_element(app: AXUIElementRef) -> Option<WindowId> {
+    for attr_name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+        let attr = intern(attr_name);
+        let mut value: CFTypeRef = ptr::null();
+        let err = AXUIElementCopyAttributeValue(app, attr, &mut value);
+        if err != kAXErrorSuccess || value.is_null() {
+            log::debug!(
+                "focused_window_for_app_element: {} failed: {}",
+                attr_name,
+                error_string(err)
+            );
+            continue;
+        }
+        // The value is an AXUIElementRef for the window — resolve its
+        // window id rather than casting the pointer itself. The Copy handed us
+        // a +1: `CFRef::from_create` owns it and releases on scope exit.
+        let wid = CFRef::from_create(value as AXUIElementRef)
+            .and_then(|e| ax_window_id_from_element(e.ptr()));
+        // If `kAXFocusedWindowAttribute` succeeded with a non-null element
+        // whose window id is None (e.g., Finder's desktop scroll/group
+        // element), do not fall back to `kAXMainWindowAttribute`.
+        if wid.is_some() || attr_name == kAXFocusedWindowAttribute {
+            return wid;
+        }
+    }
+    None
+}
+
 /// # Safety
 ///
 /// `pid` must reference a valid running process with Accessibility permissions.
 pub unsafe fn focused_window_for_pid(pid: i32) -> Option<WindowId> {
     let app = create_app_element(pid)?;
-    let attr = intern(kAXFocusedWindowAttribute);
-    let mut value: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(app.ptr(), attr, &mut value);
-    // `app` drops here whether or not the copy succeeded.
-    if err != kAXErrorSuccess || value.is_null() {
-        return None;
-    }
-    // The value is an AXUIElementRef for the focused window — resolve its
-    // window id rather than casting the pointer itself. The Copy handed us
-    // a +1: `CFRef::from_create` owns it and releases on scope exit.
-    CFRef::from_create(value as AXUIElementRef)
-        .and_then(|elem| ax_window_id_from_element(elem.ptr()))
+    focused_window_for_app_element(app.ptr())
 }
 
 pub fn frontmost_pid() -> Option<i32> {
