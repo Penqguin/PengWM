@@ -238,7 +238,7 @@ impl SessionPersistence {
         sess: &Session,
         path: &Path,
         now: Instant,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), String> {
         let res = session::save_to(sess, path);
         if res.is_ok() {
             self.dirty = false;
@@ -443,11 +443,11 @@ impl StateManager {
         self.persistence.mark_dirty();
     }
 
-    pub fn save_session(&mut self, path: &Path) -> anyhow::Result<()> {
+    pub fn save_session(&mut self, path: &Path) -> Result<(), String> {
         self.save_session_at(path, Instant::now())
     }
 
-    pub(super) fn save_session_at(&mut self, path: &Path, now: Instant) -> anyhow::Result<()> {
+    pub(super) fn save_session_at(&mut self, path: &Path, now: Instant) -> Result<(), String> {
         let sess = build_session_snapshot(
             &self.workspaces,
             self.displays.active(),
@@ -459,7 +459,7 @@ impl StateManager {
         self.persistence.save_to(&sess, path, now)
     }
 
-    pub(super) fn save_default_session(&mut self) -> anyhow::Result<()> {
+    pub(super) fn save_default_session(&mut self) -> Result<(), String> {
         let path = self.persistence.path.clone();
         self.save_session_at(&path, Instant::now())
     }

@@ -1,15 +1,15 @@
 use std::ffi::c_void;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use core_foundation::mach_port::{
+use core_foundation_sys::mach_port::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef,
 };
-use core_foundation::runloop::{
+use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef,
     CFRunLoopRemoveSource, CFRunLoopSourceRef,
 };
-use tokio::sync::mpsc;
 
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDecision, KeyDispatcher};
@@ -121,7 +121,7 @@ pub struct EventTap(#[allow(dead_code)] TapHandle<Context>);
 pub struct ClickTap(#[allow(dead_code)] TapHandle<ClickContext>);
 
 pub fn start(
-    event_tx: mpsc::Sender<DaemonEvent>,
+    event_tx: mpsc::SyncSender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
 ) -> Option<EventTap> {
     let ctx = Context {
@@ -159,7 +159,7 @@ pub fn start(
 
 /// Start a passive `ListenOnly` tap for left mouse-down events on the current
 /// `CFRunLoop`. Zero new threads; callback performs no allocations or syscalls.
-pub fn start_click_observer(event_tx: mpsc::Sender<DaemonEvent>) -> Option<ClickTap> {
+pub fn start_click_observer(event_tx: mpsc::SyncSender<DaemonEvent>) -> Option<ClickTap> {
     let ctx = ClickContext {
         event_tx,
         tap: std::ptr::null_mut(),
@@ -182,7 +182,7 @@ pub fn start_click_observer(event_tx: mpsc::Sender<DaemonEvent>) -> Option<Click
 }
 
 struct Context {
-    event_tx: mpsc::Sender<DaemonEvent>,
+    event_tx: mpsc::SyncSender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
     tap: CFMachPortRef,
 }
@@ -194,7 +194,7 @@ impl TapContext for Context {
 }
 
 struct ClickContext {
-    event_tx: mpsc::Sender<DaemonEvent>,
+    event_tx: mpsc::SyncSender<DaemonEvent>,
     tap: CFMachPortRef,
 }
 
@@ -326,7 +326,7 @@ mod tests {
     #[ignore = "requires Accessibility permission and a GUI session"]
     fn native_tap_recovers_and_releases_callback_context() {
         assert!(crate::macos::ax_element::is_process_trusted());
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::sync_channel(1);
         let tap = start(
             tx,
             Arc::new(Mutex::new(KeyDispatcher::new(
@@ -350,9 +350,12 @@ mod tests {
         }
         drop(tap);
         assert_eq!(
-            unsafe { core_foundation::mach_port::CFMachPortIsValid(port.ptr()) },
+            unsafe { core_foundation_sys::mach_port::CFMachPortIsValid(port.ptr()) },
             0
         );
-        assert!(rx.is_closed(), "the tap context's sender was dropped");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "the tap context's sender was dropped"
+        );
     }
 }

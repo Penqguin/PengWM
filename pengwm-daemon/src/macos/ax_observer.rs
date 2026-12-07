@@ -5,11 +5,11 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use accessibility_sys::*;
-use core_foundation::base::CFEqual;
-use core_foundation::runloop::{
+use core_foundation_sys::base::CFEqual;
+use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
 };
-use core_foundation::string::CFStringRef;
+use core_foundation_sys::string::CFStringRef;
 
 use crate::adapter::WindowClass;
 use crate::event_loop::DaemonEvent;

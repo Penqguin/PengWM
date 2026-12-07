@@ -374,10 +374,10 @@ mod tests {
 
     #[test]
     fn wake_resync_retains_pills_and_batches_app_identity_across_discovered_windows() {
+        use std::sync::mpsc;
         use std::sync::{Arc, Mutex};
-        use tokio::sync::mpsc;
 
-        let (tx, _) = mpsc::channel(64);
+        let (tx, _) = mpsc::sync_channel(64);
         let dispatcher = Arc::new(Mutex::new(crate::key_dispatch::KeyDispatcher::new(
             crate::config::keybinds::KeybindConfig::default(),
             crate::key_dispatch::PrefixConfig::default(),
@@ -393,7 +393,7 @@ mod tests {
         adapter.windows.borrow_mut().insert(42, vec![100]);
         adapter.window_pids.borrow_mut().insert(100, 42);
         let handle = crate::adapter_test::TestHandle::new(adapter);
-        let (bar_tx, mut bar_rx) = mpsc::channel(64);
+        let (bar_tx, bar_rx) = mpsc::sync_channel(64);
         let mut sm = StateManager::new(
             tx,
             crate::config::Settings::default(),

@@ -8,9 +8,9 @@ use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::Workspace;
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 pub mod blackout;
 pub mod bootstrap;
@@ -54,7 +54,7 @@ pub struct StateManager {
     displays: DisplaySet,
     store: WindowStore,
     os: Box<dyn OsAdapter>,
-    event_tx: mpsc::Sender<DaemonEvent>,
+    event_tx: mpsc::SyncSender<DaemonEvent>,
     gap_outer: f64,
     gap_inner: f64,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
@@ -117,6 +117,9 @@ pub struct StateManager {
     persistence: persistence::SessionPersistence,
     /// Quiet work, switch protection, and settled observation memory.
     focus: focus::FocusState,
+    /// Spawned autostart child handles reaped non-blockingly via `try_wait` on
+    /// the 2 s sweep (zero reaper threads).
+    autostart_children: Vec<std::process::Child>,
 }
 
 use crate::adapter::AppIdentity;
@@ -153,7 +156,7 @@ fn test_session_path() -> std::path::PathBuf {
 
 impl StateManager {
     pub fn new(
-        event_tx: mpsc::Sender<DaemonEvent>,
+        event_tx: mpsc::SyncSender<DaemonEvent>,
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         mut os: Box<dyn OsAdapter>,
@@ -190,9 +193,11 @@ impl StateManager {
         set_popup_ratio(&mut workspaces, settings.windows.popup_ratio);
         set_magnify_ratio(&mut workspaces, settings.windows.magnify_ratio);
 
-        if !use_session && !cfg!(test) {
-            crate::state::bootstrap::maybe_autostart(&entries, use_session);
-        }
+        let autostart_children = if !use_session && !cfg!(test) {
+            crate::state::bootstrap::maybe_autostart(&entries, use_session)
+        } else {
+            Vec::new()
+        };
 
         let mut boot_pids = os.running_app_pids();
         if let Some(session) = maybe_session.as_ref() {
@@ -268,6 +273,7 @@ impl StateManager {
                 Instant::now(),
             ),
             focus: focus::FocusState::default(),
+            autostart_children,
         };
 
         // Arm the native-space gate before the first hide/layout: starting

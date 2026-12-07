@@ -1,4 +1,4 @@
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 use super::super::StateManager;
 use super::common::{make_adapter, setup_with_handle, test_dispatcher};
@@ -9,7 +9,7 @@ use crate::ui::UiHandle;
 /// Harness like `common::setup_with_handle`, with pids excluded from
 /// management (the menubar role).
 fn setup_with_excluded(display_count: u32, excluded: Vec<i32>) -> (StateManager, TestHandle) {
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let dispatcher = test_dispatcher();
     let adapter: TestAdapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);

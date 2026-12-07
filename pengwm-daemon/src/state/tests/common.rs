@@ -1,5 +1,5 @@
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 
 use super::super::StateManager;
 use crate::adapter::DisplayInfo;
@@ -59,7 +59,7 @@ pub(super) fn setup(display_count: u32) -> StateManager {
 }
 
 pub(in crate::state) fn setup_with_handle(display_count: u32) -> (StateManager, TestHandle) {
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let dispatcher = test_dispatcher();
     let adapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);
@@ -83,7 +83,7 @@ pub(in crate::state) fn setup_with_handle(display_count: u32) -> (StateManager, 
 pub(in crate::state) fn setup_with_display_layout(
     displays: Vec<DisplayInfo>,
 ) -> (StateManager, TestHandle) {
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let dispatcher = test_dispatcher();
     let mut adapter = TestAdapter::new();
     adapter.displays = displays;

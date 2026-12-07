@@ -1,8 +1,8 @@
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pengwm_core::command::{Command, DaemonResponse};
 use pengwm_core::tree::{Direction, WindowId};
-use tokio::sync::mpsc;
 
 use super::StateManager;
 
@@ -17,7 +17,7 @@ impl StateManager {
     /// Handle one `Command` from any surface (IPC, keybind, config watcher).
     /// `tx` is `None` for fire-and-forget sources; the reply is only sent when
     /// a caller is waiting on it.
-    pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::Sender<DaemonResponse>>) {
+    pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::SyncSender<DaemonResponse>>) {
         let now = Instant::now();
         // Commands cannot afford the tick throttle: a swipe that just
         // landed on Desktop 2 must refuse the next keybind immediately.

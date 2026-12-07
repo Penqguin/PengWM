@@ -12,28 +12,34 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-pub use core_foundation::array::{
+pub use core_foundation_sys::array::{
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
 };
-pub use core_foundation::base::{
-    CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef, TCFType,
+pub use core_foundation_sys::base::{
+    CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef,
 };
-use core_foundation::boolean::{kCFBooleanFalse, kCFBooleanTrue};
-pub use core_foundation::dictionary::{
+pub use core_foundation_sys::dictionary::{
+    kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
     CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef,
 };
-use core_foundation::mach_port::CFMachPortRef;
-use core_foundation::number::{
-    kCFNumberFloat64Type, kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
-    CFNumberType,
+use core_foundation_sys::mach_port::CFMachPortRef;
+use core_foundation_sys::number::{
+    kCFBooleanFalse, kCFBooleanTrue, kCFNumberFloat64Type, kCFNumberSInt64Type, CFNumberGetTypeID,
+    CFNumberGetValue, CFNumberRef, CFNumberType,
 };
-use core_foundation::runloop::{
+pub use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoopAddSource, CFRunLoopGetCurrent,
-    CFRunLoopRef, CFRunLoopRunInMode, CFRunLoopSourceContext, CFRunLoopSourceCreate,
-    CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
+    CFRunLoopRef, CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopSourceContext,
+    CFRunLoopSourceCreate, CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal,
+    CFRunLoopWakeUp,
 };
-use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
-pub use core_foundation::uuid::{CFUUIDCreateFromString, CFUUIDRef};
+pub use core_foundation_sys::socket::CFSocketRef;
+use core_foundation_sys::string::{
+    kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringGetCString, CFStringGetCStringPtr,
+    CFStringGetLength, CFStringGetMaximumSizeForEncoding,
+};
+pub use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
+pub use core_foundation_sys::uuid::{CFUUIDCreateFromString, CFUUIDRef};
 
 use accessibility_sys::{AXObserverRef, AXUIElementRef, AXValueRef};
 
@@ -83,9 +89,11 @@ impl_cf_ptr!(AXValueRef);
 impl_cf_ptr!(CFRunLoopSourceRef);
 impl_cf_ptr!(CFRunLoopRef);
 impl_cf_ptr!(CFMachPortRef);
+impl_cf_ptr!(CFSocketRef);
 
 impl_cf_const_ptr!(CFArrayRef);
 impl_cf_const_ptr!(CFDictionaryRef);
+impl_cf_const_ptr!(CFNumberRef);
 impl_cf_const_ptr!(CFStringRef);
 impl_cf_const_ptr!(CFUUIDRef);
 impl_cf_const_ptr!(CFTypeRef);
@@ -171,6 +179,51 @@ unsafe impl Sync for Interned {}
 static TABLE: LazyLock<Mutex<HashMap<&'static str, Interned>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Create an owned `CFStringRef` from a UTF-8 `&str`.
+pub fn cf_string_from_str(s: &str) -> Option<CFRef<CFStringRef>> {
+    let ptr = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            s.as_ptr(),
+            s.len() as core_foundation_sys::base::CFIndex,
+            kCFStringEncodingUTF8,
+            0,
+        )
+    };
+    unsafe { CFRef::from_create(ptr) }
+}
+
+/// Read a borrowed `CFStringRef` as an owned Rust `String`. Returns `None` if
+/// `s` is null or conversion fails.
+///
+/// # Safety
+/// `s` must be null or a valid `CFStringRef`.
+pub unsafe fn cf_string_to_string(s: CFStringRef) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    let c_ptr = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
+    if !c_ptr.is_null() {
+        return Some(
+            std::ffi::CStr::from_ptr(c_ptr)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let len = CFStringGetLength(s);
+    let max_size = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+    if max_size <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; max_size as usize];
+    if CFStringGetCString(s, buf.as_mut_ptr().cast(), max_size, kCFStringEncodingUTF8) != 0 {
+        let c_str = std::ffi::CStr::from_ptr(buf.as_ptr().cast());
+        Some(c_str.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 /// The `CFStringRef` for a string constant, interned for the process
 /// lifetime. The entry leaks the +1 reference by design — the object's
 /// lifetime matches the table's — for a string every future call reuses.
@@ -179,9 +232,9 @@ pub fn intern(name: &'static str) -> CFStringRef {
     if let Some(entry) = table.get(name) {
         return entry.0;
     }
-    let s = CFString::new(name);
-    let raw = s.as_concrete_TypeRef();
-    std::mem::forget(s);
+    let raw = cf_string_from_str(name)
+        .expect("CFStringCreateWithBytes failed")
+        .into_raw();
     table.insert(name, Interned(raw));
     raw
 }
@@ -397,12 +450,120 @@ pub fn wake_main_run_loop() {
     }
 }
 
+#[repr(C)]
+struct DispatchQueueS {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct DispatchSourceS {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct DispatchSourceTypeS {
+    _opaque: [u8; 0],
+}
+
+type DispatchSourceRef = *mut DispatchSourceS;
+
+extern "C" {
+    static _dispatch_main_q: DispatchQueueS;
+    static _dispatch_source_type_signal: DispatchSourceTypeS;
+    fn dispatch_async_f(
+        queue: *const DispatchQueueS,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_create(
+        type_: *const DispatchSourceTypeS,
+        handle: libc::uintptr_t,
+        mask: std::ffi::c_ulong,
+        queue: *const DispatchQueueS,
+    ) -> DispatchSourceRef;
+    fn dispatch_set_context(object: DispatchSourceRef, context: *mut c_void);
+    fn dispatch_source_set_event_handler_f(
+        source: DispatchSourceRef,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_set_cancel_handler_f(
+        source: DispatchSourceRef,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_resume(object: DispatchSourceRef);
+    fn dispatch_source_cancel(source: DispatchSourceRef);
+    fn dispatch_release(object: DispatchSourceRef);
+}
+
+/// Schedule `work` asynchronously on GCD's main queue (`_dispatch_main_q`).
+pub fn dispatch_main_async(work: extern "C" fn(*mut c_void)) {
+    unsafe {
+        dispatch_async_f(
+            core::ptr::addr_of!(_dispatch_main_q),
+            std::ptr::null_mut(),
+            work,
+        );
+    }
+}
+
+/// Zero-thread GCD signal source bound to `_dispatch_main_q`.
+/// Thread 0's `CFRunLoop` drains `_dispatch_main_q` in both UI mode and Headless mode.
+pub struct SignalSource {
+    source: DispatchSourceRef,
+}
+
+impl SignalSource {
+    /// Install a `DISPATCH_SOURCE_TYPE_SIGNAL` source for `sig` on `_dispatch_main_q`.
+    /// Sets `SIG_IGN` first so the default signal disposition never races GCD delivery.
+    pub fn new<F>(sig: libc::c_int, handler: F) -> Option<Self>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        extern "C" fn on_signal<F: FnMut() + Send + 'static>(ctx: *mut c_void) {
+            // Dispatched serially on `_dispatch_main_q` (thread 0).
+            let f = unsafe { &mut *(ctx as *mut F) };
+            f();
+        }
+        extern "C" fn on_cancel<F: FnMut() + Send + 'static>(ctx: *mut c_void) {
+            unsafe {
+                drop(Box::from_raw(ctx as *mut F));
+            }
+        }
+        unsafe {
+            libc::signal(sig, libc::SIG_IGN);
+            let source = dispatch_source_create(
+                core::ptr::addr_of!(_dispatch_source_type_signal),
+                sig as libc::uintptr_t,
+                0,
+                core::ptr::addr_of!(_dispatch_main_q),
+            );
+            if source.is_null() {
+                return None;
+            }
+            let ctx = Box::into_raw(Box::new(handler)) as *mut c_void;
+            dispatch_set_context(source, ctx);
+            dispatch_source_set_event_handler_f(source, on_signal::<F>);
+            dispatch_source_set_cancel_handler_f(source, on_cancel::<F>);
+            dispatch_resume(source);
+            Some(Self { source })
+        }
+    }
+}
+
+impl Drop for SignalSource {
+    fn drop(&mut self) {
+        unsafe {
+            dispatch_source_cancel(self.source);
+            dispatch_release(self.source);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_foundation::array::CFArray;
-    use core_foundation::dictionary::CFDictionary;
-    use core_foundation::number::CFNumber;
+    use core_foundation_sys::array::{kCFTypeArrayCallBacks, CFArrayCreate};
+    use core_foundation_sys::number::CFNumberCreate;
 
     // A stand-in pointer type for tests: CFRef's logic over P is pointer
     // plumbing, but the real types are opaque C objects with side effects.
@@ -439,52 +600,128 @@ mod tests {
     }
 
     #[test]
-    fn intern_and_cf_string_eq_interned() {
+    fn intern_and_cf_string_roundtrip_and_eq_interned() {
         let p1 = intern("AXWindowMoved");
         let p2 = intern("AXWindowMoved");
         assert_eq!(p1, p2);
 
-        let fresh = CFString::new("AXWindowMoved");
-        let other = CFString::new("AXWindowCreated");
+        let fresh = cf_string_from_str("AXWindowMoved").unwrap();
+        let other = cf_string_from_str("AXWindowCreated").unwrap();
+        let unicode = cf_string_from_str("PengWM — workspace 🐧").unwrap();
+        let empty = cf_string_from_str("").unwrap();
         unsafe {
-            assert!(cf_string_eq_interned(
-                fresh.as_concrete_TypeRef(),
-                "AXWindowMoved"
-            ));
-            assert!(!cf_string_eq_interned(
-                other.as_concrete_TypeRef(),
-                "AXWindowMoved"
-            ));
+            assert!(cf_string_eq_interned(fresh.ptr(), "AXWindowMoved"));
+            assert!(!cf_string_eq_interned(other.ptr(), "AXWindowMoved"));
             assert!(!cf_string_eq_interned(std::ptr::null(), "AXWindowMoved"));
+            assert_eq!(
+                cf_string_to_string(fresh.ptr()).as_deref(),
+                Some("AXWindowMoved")
+            );
+            assert_eq!(
+                cf_string_to_string(unicode.ptr()).as_deref(),
+                Some("PengWM — workspace 🐧")
+            );
+            assert_eq!(cf_string_to_string(empty.ptr()).as_deref(), Some(""));
+            assert_eq!(cf_string_to_string(std::ptr::null()), None);
         }
     }
 
     #[test]
     fn borrowed_dict_readers_handle_values_missing_and_mismatches() {
-        let nested = CFDictionary::from_CFType_pairs(&[(
-            CFString::new("id64").as_CFType(),
-            CFNumber::from(77i64).as_CFType(),
-        )]);
-        let array = CFArray::from_CFTypes(&[CFNumber::from(1i64), CFNumber::from(2i64)]);
-        let dict = CFDictionary::from_CFType_pairs(&[
-            (
-                CFString::new("num").as_CFType(),
-                CFNumber::from(42i64).as_CFType(),
-            ),
-            (
-                CFString::new("frac").as_CFType(),
-                CFNumber::from(12.5f64).as_CFType(),
-            ),
-            (CFString::new("nested").as_CFType(), nested.as_CFType()),
-            (CFString::new("arr").as_CFType(), array.as_CFType()),
-            (
-                CFString::new("text").as_CFType(),
-                CFString::new("hello").as_CFType(),
-            ),
-        ]);
-        let raw = dict.as_concrete_TypeRef();
-
         unsafe {
+            let n77 = 77i64;
+            let num77 = CFRef::from_create(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberSInt64Type,
+                (&n77 as *const i64).cast(),
+            ))
+            .unwrap();
+            let k_id64 = cf_string_from_str("id64").unwrap();
+            let nested_keys = [k_id64.ptr() as *const c_void];
+            let nested_vals = [num77.ptr() as *const c_void];
+            let nested = CFRef::from_create(CFDictionaryCreate(
+                std::ptr::null(),
+                nested_keys.as_ptr(),
+                nested_vals.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ))
+            .unwrap();
+
+            let a1 = 1i64;
+            let a2 = 2i64;
+            let arr_num1 = CFRef::from_create(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberSInt64Type,
+                (&a1 as *const i64).cast(),
+            ))
+            .unwrap();
+            let arr_num2 = CFRef::from_create(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberSInt64Type,
+                (&a2 as *const i64).cast(),
+            ))
+            .unwrap();
+            let arr_elems = [
+                arr_num1.ptr() as *const c_void,
+                arr_num2.ptr() as *const c_void,
+            ];
+            let array = CFRef::from_create(CFArrayCreate(
+                std::ptr::null(),
+                arr_elems.as_ptr(),
+                2,
+                &kCFTypeArrayCallBacks,
+            ))
+            .unwrap();
+
+            let n42 = 42i64;
+            let num42 = CFRef::from_create(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberSInt64Type,
+                (&n42 as *const i64).cast(),
+            ))
+            .unwrap();
+            let f12 = 12.5f64;
+            let frac12 = CFRef::from_create(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberFloat64Type,
+                (&f12 as *const f64).cast(),
+            ))
+            .unwrap();
+            let text_val = cf_string_from_str("hello").unwrap();
+
+            let k_num = cf_string_from_str("num").unwrap();
+            let k_frac = cf_string_from_str("frac").unwrap();
+            let k_nested = cf_string_from_str("nested").unwrap();
+            let k_arr = cf_string_from_str("arr").unwrap();
+            let k_text = cf_string_from_str("text").unwrap();
+
+            let keys = [
+                k_num.ptr() as *const c_void,
+                k_frac.ptr() as *const c_void,
+                k_nested.ptr() as *const c_void,
+                k_arr.ptr() as *const c_void,
+                k_text.ptr() as *const c_void,
+            ];
+            let vals = [
+                num42.ptr() as *const c_void,
+                frac12.ptr() as *const c_void,
+                nested.ptr() as *const c_void,
+                array.ptr() as *const c_void,
+                text_val.ptr() as *const c_void,
+            ];
+            let dict = CFRef::from_create(CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                keys.len() as core_foundation_sys::base::CFIndex,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ))
+            .unwrap();
+            let raw = dict.ptr();
+
             assert_eq!(dict_get_i64(raw, "num"), Some(42));
             assert_eq!(dict_get_i64(raw, "missing"), None);
             assert_eq!(dict_get_i64(raw, "text"), None);
@@ -512,10 +749,10 @@ mod tests {
 
     #[test]
     fn uuid_from_cf_string_parses_valid_and_rejects_null() {
-        let valid = CFString::new("6B29FC40-CA47-1067-B31D-00DD010662DA");
+        let valid = cf_string_from_str("6B29FC40-CA47-1067-B31D-00DD010662DA").unwrap();
         unsafe {
-            let parsed = uuid_from_cf_string(valid.as_concrete_TypeRef()).expect("valid UUID");
-            let formatted = CFRef::from_create(core_foundation::uuid::CFUUIDCreateString(
+            let parsed = uuid_from_cf_string(valid.ptr()).expect("valid UUID");
+            let formatted = CFRef::from_create(core_foundation_sys::uuid::CFUUIDCreateString(
                 std::ptr::null(),
                 parsed.ptr(),
             ))

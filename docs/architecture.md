@@ -260,19 +260,15 @@ CLI:  pengwm focus left
         ──▶ UnixStream::connect("/tmp/pengwm.sock")
         ──▶ write JSON bytes
 
-Daemon: UnixListener::accept
-        ──▶ thread::spawn
-        ──▶ read bytes
+Daemon: CFSocket (thread 0 CFRunLoop, non-blocking, 64 KiB cap)
+        ──▶ accept / read bytes (5 s idle timeout, max 32 clients)
         ──▶ serde_json::from_slice<Command>
-        ──▶ mpsc::Sender::blocking_send(DaemonEvent::Command(cmd, Some(resp_tx)))
-
-StateManager: recv DaemonEvent
-        ──▶ on_command(cmd, reply_slot)
+        ──▶ StateManager::on_command(cmd, reply_slot)
         ──▶ mutate Workspace tree
         ──▶ workspace.layout(gap_inner, gap_outer) → HashMap<WindowId, Rect>
         ──▶ LayoutWriter::apply (reads uncached actuals, calls os.set_window_rect)
         ──▶ handle fullscreen probes / expired gone untracks
-        ──▶ if let Some(tx) = reply_slot { tx.send(Ack) }
+        ──▶ write JSON DaemonResponse & close client fd
 ```
 
 Every command source feeds the same `Command` vocabulary. The CLI parses clap
@@ -320,7 +316,7 @@ window for unreadable elements.
 | Crate | Deps | Purpose |
 |-------|------|---------|
 | `pengwm-core` | log, serde, serde_json | Types, layout math, workspace logic |
-| `pengwm-daemon` | core, tokio (sync), clap, toml, anyhow, env_logger (no regex), block2, ctrlc, accessibility-sys, core-foundation, objc2* (trimmed features, macOS) | Single `pengwm` binary: daemon, CLI parser, UDS IPC, in-process menubar & workspace pills |
+| `pengwm-daemon` | core, clap (minimal), toml, env_logger (minimal), libc, accessibility-sys, block2 + objc2* (trimmed features, macOS) | Single `pengwm` binary: daemon, CLI parser, thread-0 UDS IPC, in-process menubar & workspace pills |
 
 ## Menubar & Workspace Pills
 
@@ -343,9 +339,10 @@ StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + NSMenu reb
   automatically once granted (and showing `"PengWM needs Accessibility ⚠"` in
   the menubar when enabled in UI mode).
 - **Icon & update check:** The status item draws a 14×14 template 2×2 grid via
-  `NSBezierPath` (no SF Symbols/`CoreSVG`), and `update_check::ensure_started`
-  spawns its 6-hour check lazily only when `menubar.enabled` is `true`
-  (menubar-disabled setups pay zero threads and zero network checks).
+  `NSBezierPath` (no SF Symbols/`CoreSVG`), and `update_check` schedules its
+  6-hour cadence on thread 0 only while `menubar.enabled` is `true`, spawning a
+  short-lived ephemeral worker for `/usr/bin/curl` when due (zero idle threads,
+  and disabling the menubar stops future checks).
 - **CPU-drawn workspace pills:** `HudPanels` uses a plain, non-layer-backed
   `NSView` (`drawRect:` + `NSBezierPath` dark translucent rounded capsule +
   subtle hairline border — no `NSVisualEffectView` or `setWantsLayer(true)`,

@@ -2,7 +2,7 @@ use super::common::*;
 use crate::state::store::RoutingVerdict;
 use pengwm_core::command::Command;
 use pengwm_core::layout::Rect;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 #[test]
 fn on_window_created_tracks_pid_and_adds_to_workspace() {
@@ -172,7 +172,7 @@ fn reveal_all_clears_tracker_and_retiles() {
     sm.on_window_hidden(100);
     assert!(sm.store.is_hidden(100));
     assert!(sm.workspaces[0].find_window(100).is_none());
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(Command::RevealAll, Some(rtx));
     assert!(
         !sm.store.is_hidden(100),
@@ -183,7 +183,7 @@ fn reveal_all_clears_tracker_and_retiles() {
         "window should be re-tiled"
     );
     // Second reveal is idempotent
-    let (rtx2, _) = mpsc::channel(1);
+    let (rtx2, _) = mpsc::sync_channel(1);
     sm.on_command(Command::RevealAll, Some(rtx2));
     assert!(!sm.store.is_hidden(100));
 }

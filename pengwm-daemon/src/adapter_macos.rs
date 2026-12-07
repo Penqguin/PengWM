@@ -195,11 +195,14 @@ impl MacOsAdapter {
     /// (plus the 3x verify loop in `set_window_rect`). Resolution, refresh,
     /// and eviction all run through the shared funnel — only the attempt op
     /// is position-only.
-    fn set_position_refreshed(&self, window_id: WindowId, x: f64, y: f64) -> anyhow::Result<()> {
+    fn set_position_refreshed(&self, window_id: WindowId, x: f64, y: f64) -> Result<(), String> {
         let (element, pid) = match self.resolve_element(window_id) {
             Some(v) => v,
             None => {
-                anyhow::bail!("element not found in cache for window {}", window_id)
+                return Err(format!(
+                    "element not found in cache for window {}",
+                    window_id
+                ));
             }
         };
         // Hiding animates under enhanced UI just like tiling does; see
@@ -207,7 +210,7 @@ impl MacOsAdapter {
         let _enhanced_ui = self.enhanced_ui_guard(pid);
         match unsafe { ax_element::set_window_position_raw(element.ptr(), x, y) } {
             Ok(()) => Ok(()),
-            Err(e) if window_writer::is_stale_element_message(&e.to_string()) => {
+            Err(e) if window_writer::is_stale_element_message(&e) => {
                 log::warn!("stale element for window {}, re-discovering", window_id);
                 match self.refresh_after_stale(window_id, pid) {
                     Some(new_elem) => unsafe {

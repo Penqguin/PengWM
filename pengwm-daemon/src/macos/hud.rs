@@ -63,6 +63,7 @@ mod imp {
     use pengwm_core::command::PillCard;
 
     use super::{HudSlot, HudSlotRef};
+    use crate::macos::cf;
 
     /// Fixed pill geometry (points). Monospaced, CPU-drawn dark translucent capsule, centered.
     const PADDING_X: f64 = 14.0;
@@ -76,20 +77,6 @@ mod imp {
     /// never cause a tight reschedule spin right around `expires`.
     const MIN_TIMER_INTERVAL_SECS: f64 = 0.005;
 
-    #[repr(C)]
-    struct DispatchQueueS {
-        _opaque: [u8; 0],
-    }
-
-    extern "C" {
-        static _dispatch_main_q: DispatchQueueS;
-        fn dispatch_async_f(
-            queue: *const DispatchQueueS,
-            context: *mut core::ffi::c_void,
-            work: extern "C" fn(*mut core::ffi::c_void),
-        );
-    }
-
     static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn drain_trampoline(_context: *mut core::ffi::c_void) {
@@ -102,13 +89,7 @@ mod imp {
     /// Wake the main thread to drain `HudSlot` (coalesced; safe from any thread).
     pub fn notify_main_thread() {
         if !DRAIN_PENDING.swap(true, Ordering::SeqCst) {
-            unsafe {
-                dispatch_async_f(
-                    core::ptr::addr_of!(_dispatch_main_q),
-                    core::ptr::null_mut(),
-                    drain_trampoline,
-                );
-            }
+            cf::dispatch_main_async(drain_trampoline);
         }
     }
 

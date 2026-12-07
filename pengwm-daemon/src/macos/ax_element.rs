@@ -2,11 +2,13 @@ use std::ffi::c_void;
 use std::ptr;
 
 use accessibility_sys::*;
-use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-use core_foundation::base::{CFTypeRef, TCFType};
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::string::{CFString, CFStringRef};
+use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
+use core_foundation_sys::base::{CFGetTypeID, CFTypeRef};
+use core_foundation_sys::dictionary::{
+    kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
+    CFDictionaryRef,
+};
+use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
 
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
@@ -20,10 +22,19 @@ pub fn is_process_trusted() -> bool {
 /// Show the system Accessibility permission prompt dialog.
 pub fn is_process_trusted_with_prompt() -> bool {
     unsafe {
-        let key = CFString::new("AXTrustedCheckOptionPrompt");
-        let val = CFNumber::from(1i32);
-        let dict = CFDictionary::from_CFType_pairs(&[(key, val)]);
-        AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef())
+        let keys = [intern("AXTrustedCheckOptionPrompt") as *const c_void];
+        let values = [cf::cf_bool(true)];
+        let Some(dict) = CFRef::from_create(CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )) else {
+            return false;
+        };
+        AXIsProcessTrustedWithOptions(dict.ptr() as CFDictionaryRef)
     }
 }
 
@@ -137,21 +148,21 @@ pub unsafe fn set_window_position_raw(
     element: AXUIElementRef,
     x: f64,
     y: f64,
-) -> anyhow::Result<()> {
+) -> Result<(), String> {
     let pos_name = intern(kAXPositionAttribute);
     let mut point = CGPoint { x, y };
     let Some(pos_value) = CFRef::from_create(AXValueCreate(
         kAXValueTypeCGPoint,
         &mut point as *mut _ as *mut c_void,
     )) else {
-        anyhow::bail!("AXValueCreate failed for position");
+        return Err("AXValueCreate failed for position".to_string());
     };
     let err = AXUIElementSetAttributeValue(element, pos_name, pos_value.ptr() as CFTypeRef);
     if err != kAXErrorSuccess {
-        anyhow::bail!(
+        return Err(format!(
             "AXUIElementSetAttributeValue position error: {}",
             error_string(err)
-        );
+        ));
     }
     Ok(())
 }
@@ -162,21 +173,21 @@ pub unsafe fn set_window_size_raw(
     element: AXUIElementRef,
     width: f64,
     height: f64,
-) -> anyhow::Result<()> {
+) -> Result<(), String> {
     let size_name = intern(kAXSizeAttribute);
     let mut size = CGSize { width, height };
     let Some(size_value) = CFRef::from_create(AXValueCreate(
         kAXValueTypeCGSize,
         &mut size as *mut _ as *mut c_void,
     )) else {
-        anyhow::bail!("AXValueCreate failed for size");
+        return Err("AXValueCreate failed for size".to_string());
     };
     let err = AXUIElementSetAttributeValue(element, size_name, size_value.ptr() as CFTypeRef);
     if err != kAXErrorSuccess {
-        anyhow::bail!(
+        return Err(format!(
             "AXUIElementSetAttributeValue size error: {}",
             error_string(err)
-        );
+        ));
     }
     Ok(())
 }
@@ -552,10 +563,14 @@ pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str)
     let name = intern(attribute);
     let mut value: CFTypeRef = ptr::null();
     let err = AXUIElementCopyAttributeValue(element, name, &mut value);
-    if err != kAXErrorSuccess || value.is_null() {
+    if err != kAXErrorSuccess {
         return None;
     }
-    Some(CFString::wrap_under_create_rule(value as CFStringRef).to_string())
+    let value = CFRef::from_create(value)?;
+    if CFGetTypeID(value.ptr()) != CFStringGetTypeID() {
+        return None;
+    }
+    cf::cf_string_to_string(value.ptr() as CFStringRef)
 }
 
 /// # Safety

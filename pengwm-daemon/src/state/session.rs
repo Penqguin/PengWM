@@ -214,18 +214,18 @@ pub fn snapshot_from(
 }
 
 /// Atomically write the session to `path` (tmp+rename+fsync parent).
-pub fn save_to(session: &Session, path: &Path) -> anyhow::Result<()> {
+pub fn save_to(session: &Session, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let toml_str = toml::to_string_pretty(session)?;
+    let toml_str = toml::to_string_pretty(session).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, toml_str)?;
+    std::fs::write(&tmp, toml_str).map_err(|e| e.to_string())?;
     // Best-effort fsync the tmp file before rename.
     if let Ok(f) = std::fs::File::open(&tmp) {
         let _ = f.sync_all();
     }
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     // Fsync parent directory for durability (best-effort).
     if let Some(parent) = path.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {

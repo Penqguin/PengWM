@@ -3,12 +3,12 @@ use crate::ui::UiHandle;
 use pengwm_core::command::{BarMessage, Command, DaemonResponse};
 use pengwm_core::tree::{Direction, SplitDirection};
 use pengwm_core::workspace::LayoutPreset;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 #[test]
 fn workspace_pills_identify_all_displays_and_latest_focus() {
     let mut sm = setup(2);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 2 }, None);
@@ -42,7 +42,7 @@ fn workspace_pills_cover_three_displays_and_an_empty_destination() {
         })
         .collect();
     let (mut sm, _) = setup_with_display_layout(displays);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 3 }, None);
@@ -66,7 +66,7 @@ fn workspace_pills_exclude_gated_displays_and_refused_requests() {
     let (mut sm, handle) = setup_with_handle(2);
     handle.set_first_desktop(2, false);
     sm.refresh_space_gate_for_test();
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
 
     sm.on_command(Command::Workspace { id: 1 }, None);
@@ -87,7 +87,7 @@ fn workspace_pills_exclude_gated_displays_and_refused_requests() {
 #[test]
 fn background_window_changes_do_not_flash_workspace_pills() {
     let mut sm = setup(2);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
@@ -100,7 +100,7 @@ fn background_window_changes_do_not_flash_workspace_pills() {
 #[test]
 fn pill_configuration_updates_duration_and_dismisses_when_disabled() {
     let mut sm = setup(1);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
 
     // The shared settings application path is used by reload and reset.
@@ -132,7 +132,7 @@ fn pill_configuration_updates_duration_and_dismisses_when_disabled() {
 #[test]
 fn space_exclusion_removes_only_the_affected_display_pill() {
     let (mut sm, handle) = setup_with_handle(2);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
     sm.on_command(Command::Workspace { id: 1 }, None);
     while rx.try_recv().is_ok() {}
@@ -156,7 +156,7 @@ fn space_exclusion_removes_only_the_affected_display_pill() {
 #[test]
 fn monitor_disconnect_preserves_other_pills_and_reconnect_does_not_flash() {
     let (mut sm, handle) = setup_with_handle(2);
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::sync_channel(64);
     sm.ui = UiHandle::from_channel(tx);
     handle.set_displays(vec![crate::adapter::DisplayInfo {
         id: 1,
@@ -229,7 +229,7 @@ fn cycle_layout_advances_preset() {
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     let before = sm.workspaces[0].preset_index;
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(Command::CycleLayout, Some(rtx));
     assert_eq!(
         sm.workspaces[0].preset_index,
@@ -243,7 +243,7 @@ fn toggle_magnify_pins_focused() {
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     let focused = sm.workspaces[0].focused_window_id().unwrap();
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(Command::ToggleMagnify, Some(rtx));
     assert_eq!(sm.workspaces[0].magnified, Some(focused));
 }
@@ -251,7 +251,7 @@ fn toggle_magnify_pins_focused() {
 #[test]
 fn set_gap_updates_values() {
     let mut sm = setup(1);
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(Command::SetGapOuter { pixels: 20 }, Some(rtx));
     assert_eq!(sm.gap_outer, 20.0);
 }
@@ -260,7 +260,7 @@ fn set_gap_updates_values() {
 fn split_command_pends_direction_for_next_window() {
     let mut sm = setup(1);
     sm.on_window_created(100, 42);
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(
         Command::Split {
             direction: SplitDirection::Horizontal,
@@ -279,9 +279,9 @@ fn split_command_pends_direction_for_next_window() {
 fn query_state_returns_workspace_info() {
     let mut sm = setup(1);
     sm.on_window_created(100, 42);
-    let (rtx, mut rx) = mpsc::channel(1);
+    let (rtx, rx) = mpsc::sync_channel(1);
     sm.on_command(Command::QueryState, Some(rtx));
-    let resp = rx.blocking_recv();
+    let resp = rx.recv().ok();
     assert!(resp.is_some());
 }
 
@@ -331,17 +331,14 @@ fn on_command_handles_every_variant_without_reply() {
 #[test]
 fn on_command_sends_ack_only_when_reply_slot_is_present() {
     let mut sm = setup(1);
-    let (rtx, mut rx) = mpsc::channel(1);
+    let (rtx, rx) = mpsc::sync_channel(1);
     sm.on_command(Command::CycleLayout, Some(rtx));
-    assert!(matches!(rx.blocking_recv(), Some(DaemonResponse::Ack)));
+    assert!(matches!(rx.recv(), Ok(DaemonResponse::Ack)));
 
     let mut sm = setup(1);
-    let (rtx, mut rx) = mpsc::channel(1);
+    let (rtx, rx) = mpsc::sync_channel(1);
     sm.on_command(Command::QueryState, Some(rtx));
-    assert!(matches!(
-        rx.blocking_recv(),
-        Some(DaemonResponse::State { .. })
-    ));
+    assert!(matches!(rx.recv(), Ok(DaemonResponse::State { .. })));
 }
 
 #[test]
@@ -384,12 +381,12 @@ fn on_command_select_layout_rearranges_and_resize_shifts() {
 #[test]
 fn quit_command_requests_shutdown() {
     let mut sm = setup(1);
-    let (rtx, mut rx) = mpsc::channel(1);
+    let (rtx, rx) = mpsc::sync_channel(1);
 
     sm.on_command(Command::Quit, Some(rtx));
 
     assert!(sm.shutdown_requested());
-    assert!(matches!(rx.blocking_recv(), Some(DaemonResponse::Ack)));
+    assert!(matches!(rx.recv(), Ok(DaemonResponse::Ack)));
 }
 
 // -----------------------------------------------------------------------
@@ -539,7 +536,7 @@ fn workspace_switch_to_empty_focuses_nothing() {
 
 #[test]
 fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let mut settings = crate::config::Settings::default();
     settings.menubar.enabled = false;
     settings.pill_enabled = false;
@@ -575,9 +572,9 @@ fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
         "headless mode must keep pill_enabled suppressed after reload"
     );
 
-    let (rtx, mut rx) = mpsc::channel(1);
+    let (rtx, rx) = mpsc::sync_channel(1);
     sm.on_command(Command::ReloadConfig, Some(rtx));
-    assert!(matches!(rx.blocking_recv(), Some(DaemonResponse::Ack)));
+    assert!(matches!(rx.recv(), Ok(DaemonResponse::Ack)));
     assert!(!sm.pill_enabled);
 }
 
@@ -592,7 +589,7 @@ fn ui_mode_reload_config_toggles_pills_and_menubar_live() {
         events_sink.lock().unwrap().push(ev);
     }));
 
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let handle = crate::adapter_test::TestHandle::new(make_adapter(1));
     let mut sm = super::super::StateManager::new(
         tx,

@@ -12,7 +12,7 @@ use pengwm_daemon::key_dispatch::KeyDispatcher;
 use pengwm_daemon::macos::ax_element;
 use pengwm_daemon::state::StateManager;
 use pengwm_daemon::ui::UiHandle;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 struct Fixture(Child);
 
@@ -101,7 +101,7 @@ app.run()
 }
 
 fn query(state: &mut StateManager) -> Vec<WorkspaceInfo> {
-    let (tx, mut rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::sync_channel(1);
     state.on_command(Command::QueryState, Some(tx));
     match rx.try_recv().unwrap() {
         DaemonResponse::State { workspaces } => workspaces,
@@ -319,7 +319,7 @@ name = "Fixture C"
     .unwrap();
     std::env::set_var("XDG_CONFIG_HOME", &root);
     std::env::set_var("XDG_STATE_HOME", &root);
-    let (events_tx, mut events_rx) = mpsc::channel(512);
+    let (events_tx, mut events_rx) = mpsc::sync_channel(512);
     let mut adapter = MacOsAdapter::with_callback(Box::new(move |event| {
         let _ = events_tx.try_send(event);
     }));
@@ -339,12 +339,12 @@ name = "Fixture C"
             Some(pengwm_daemon::adapter::WindowClass::Untracked)
         );
     }
-    let (tx, _rx) = mpsc::channel(512);
+    let (tx, _rx) = mpsc::sync_channel(512);
     let excluded: Vec<_> = pengwm_daemon::macos::ns_workspace::running_pids_any_policy()
         .into_iter()
         .filter(|other| *other != pid)
         .collect();
-    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(256);
     let mut bar_catcher = BarStateCatcher {
         rx: bar_rx,
         last: None,
@@ -479,8 +479,8 @@ name = "Fixture C"
         "restore_last_session = true",
     );
     std::fs::write(config_path, config).unwrap();
-    let (tx, _rx) = mpsc::channel(512);
-    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let (tx, _rx) = mpsc::sync_channel(512);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(256);
     let mut bar_catcher = BarStateCatcher {
         rx: bar_rx,
         last: None,

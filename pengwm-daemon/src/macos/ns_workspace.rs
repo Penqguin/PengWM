@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::mpsc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSString};
-use tokio::sync::mpsc;
 
 use crate::event_loop::DaemonEvent;
 
 #[allow(non_upper_case_globals)]
 static NSApplicationProcessIdentifier: &str = "NSApplicationProcessIdentifier";
 
-pub fn observe(event_tx: mpsc::Sender<DaemonEvent>) {
+pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) {
     // NSWorkspace notifications are posted to the workspace's own
     // notification center, NOT the default notification center.
     let ws = NSWorkspace::sharedWorkspace();
@@ -145,7 +145,7 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
                     _ => DaemonEvent::AppTerminated(pid),
                 };
                 log::debug!("NSWorkspace notification: {:?}", event);
-                let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+                let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
                 if tx.try_send(event).is_ok() {
                     crate::ui::wake_main_loop();
                 }
@@ -168,7 +168,7 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
 fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         log::info!("NSWorkspace wake notification — resyncing");
-        let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SystemWoke).is_ok() {
             crate::ui::wake_main_loop();
         }
@@ -184,7 +184,7 @@ fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSS
 /// detector refresh (ADR-0007) without waiting for the tick poll.
 fn add_space_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
             crate::ui::wake_main_loop();
         }
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn observe_function_signature() {
-        fn _type_check(_f: fn(mpsc::Sender<DaemonEvent>)) {}
+        fn _type_check(_f: fn(mpsc::SyncSender<DaemonEvent>)) {}
         _type_check(observe);
     }
 

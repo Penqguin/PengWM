@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::mpsc;
 
 use pengwm_core::layout::Rect;
-use tokio::sync::mpsc;
 
 use crate::adapter::DisplayInfo;
 use crate::event_loop::DaemonEvent;
@@ -332,7 +332,7 @@ const kCGDisplayRemoveFlag: CGDisplayChangeFlags = 1 << 1;
 #[allow(non_upper_case_globals)]
 const kCGDisplaySetModeFlag: CGDisplayChangeFlags = 1 << 3;
 
-pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
+pub fn register_hotplug_callback(event_tx: mpsc::SyncSender<DaemonEvent>) {
     let ctx = Box::into_raw(Box::new(event_tx)) as *mut c_void;
 
     unsafe {
@@ -343,13 +343,15 @@ pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
 /// Force AppKit's cached screen list to re-derive from the window server.
 pub fn refresh_appkit_screen_list() {
     use objc2_foundation::{NSNotificationCenter, NSString};
-    let center = NSNotificationCenter::defaultCenter();
-    unsafe {
-        center.postNotificationName_object(
-            &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
-            None,
-        );
-    }
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSNotificationCenter::defaultCenter();
+        unsafe {
+            center.postNotificationName_object(
+                &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
+                None,
+            );
+        }
+    });
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -372,7 +374,7 @@ unsafe extern "C" fn hotplug_callback(
     flags: CGDisplayChangeFlags,
     refcon: *mut c_void,
 ) {
-    let tx = &*(refcon as *const mpsc::Sender<DaemonEvent>);
+    let tx = &*(refcon as *const mpsc::SyncSender<DaemonEvent>);
 
     let mut reconfigured = false;
     if flags & kCGDisplayAddFlag != 0 {

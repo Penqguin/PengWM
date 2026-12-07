@@ -1,9 +1,8 @@
 #![cfg(target_os = "macos")]
 
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-use tokio::sync::mpsc;
 
 use pengwm_daemon::adapter::OsAdapter;
 use pengwm_daemon::adapter_macos::MacOsAdapter;
@@ -96,7 +95,7 @@ fn macos_ffi_integration() {
 #[test]
 #[ignore = "requires Accessibility permissions"]
 fn observer_registry_create_and_detach() {
-    let (tx, _rx) = mpsc::channel(64);
+    let (tx, _rx) = mpsc::sync_channel(64);
     let observation = WindowObservation::new(Box::new(move |event| {
         let _ = tx.try_send(event);
     }));
