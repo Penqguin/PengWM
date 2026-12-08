@@ -13,15 +13,39 @@ impl Workspace {
     /// members are emitted into the same map — tracked but never tiled, each
     /// a centered overlay above the tiling.
     pub fn layout(&self, gap_inner: f64, gap_outer: f64) -> HashMap<WindowId, Rect> {
+        let inset = self.usable_inset(gap_outer);
+        let mut output = self.layout_tree_local(inset, gap_inner);
+        let ratio = self.popup_ratio.clamp(POPUP_RATIO_MIN, 1.0);
+        for wid in self.overlay_iter() {
+            output.insert(wid, crate::layout::centered_overlay_rect(inset, ratio));
+        }
+        self.to_global_rects(&mut output);
+
+        output
+    }
+
+    /// Compute global-coordinate rects for tree windows only (preserving the
+    /// centered `magnified` overlay rect, excluding popups and pending
+    /// overlays) for drag hit-testing.
+    pub fn layout_tiled(&self, gap_inner: f64, gap_outer: f64) -> HashMap<WindowId, Rect> {
+        let inset = self.usable_inset(gap_outer);
+        let mut output = self.layout_tree_local(inset, gap_inner);
+        self.to_global_rects(&mut output);
+        output
+    }
+
+    fn usable_inset(&self, gap_outer: f64) -> Rect {
         let monitor_rect = Rect::new(
             0.0,
             0.0,
             self.monitor_size.0 as f64,
             self.monitor_size.1 as f64,
         );
-        let inset = crate::layout::inset_rect(monitor_rect, gap_outer);
-        let mut output = HashMap::new();
+        crate::layout::inset_rect(monitor_rect, gap_outer)
+    }
 
+    fn layout_tree_local(&self, inset: Rect, gap_inner: f64) -> HashMap<WindowId, Rect> {
+        let mut output = HashMap::new();
         if let Some(root) = self.root {
             crate::layout::calculate_layout(root, inset, &self.arena, &mut output, gap_inner);
         }
@@ -36,32 +60,32 @@ impl Workspace {
                 );
             }
         }
-        let ratio = self.popup_ratio.clamp(POPUP_RATIO_MIN, 1.0);
-        for wid in self.overlay_ids() {
-            output.insert(wid, crate::layout::centered_overlay_rect(inset, ratio));
-        }
+        output
+    }
+
+    fn to_global_rects(&self, output: &mut HashMap<WindowId, Rect>) {
         for rect in output.values_mut() {
             *rect = crate::layout::screen_local_to_global(*rect, self.monitor_origin);
         }
-
-        output
     }
 
     /// Tiled, non-magnified windows sitting along the workspace's top row.
     /// Top-band clamping checks only apply to these windows; magnified tiles,
     /// popups, and pending overlays are excluded.
     pub fn top_edge_tiles(&self, rects: &HashMap<WindowId, Rect>) -> HashSet<WindowId> {
-        let tiled_windows = self.all_windows();
-        let Some(top_y) = tiled_windows
-            .iter()
-            .filter(|wid| self.magnified != Some(**wid))
-            .filter_map(|wid| rects.get(wid).map(|rect| rect.y))
+        let Some(top_y) = self
+            .arena
+            .windows_iter()
+            .map(|(wid, _)| wid)
+            .filter(|wid| self.magnified != Some(*wid))
+            .filter_map(|wid| rects.get(&wid).map(|rect| rect.y))
             .min_by(f64::total_cmp)
         else {
             return HashSet::new();
         };
-        tiled_windows
-            .into_iter()
+        self.arena
+            .windows_iter()
+            .map(|(wid, _)| wid)
             .filter(|wid| self.magnified != Some(*wid))
             .filter(|wid| {
                 rects
@@ -78,9 +102,15 @@ impl Workspace {
         self.popups.contains(&window_id)
     }
 
-    /// The popup member ids. Callers exclude these from tree-only funnels
-    /// (drag hit-testing, capacity, the misplaced sweep) and raise them on
-    /// switch-back reveal.
+    /// Borrowed slice of popup member ids. Callers exclude these from tree-only
+    /// funnels (drag hit-testing, capacity, the misplaced sweep) and raise them
+    /// on switch-back reveal.
+    pub fn popups(&self) -> &[WindowId] {
+        &self.popups
+    }
+
+    /// The popup member ids.
+    #[cfg(test)]
     pub fn popup_ids(&self) -> Vec<WindowId> {
         self.popups.clone()
     }

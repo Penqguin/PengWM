@@ -484,7 +484,7 @@ impl WindowStore {
         workspaces: &[Workspace],
         hidden: &HashMap<WindowId, bool>,
     ) -> (Vec<WindowId>, Vec<WindowId>) {
-        let members: HashSet<WindowId> = workspaces.iter().flat_map(|ws| ws.all_owned()).collect();
+        let members: HashSet<WindowId> = workspaces.iter().flat_map(|ws| ws.owned_iter()).collect();
         let mut to_hide = Vec::new();
         let mut to_show = Vec::new();
         for &wid in self.window_pids.keys() {

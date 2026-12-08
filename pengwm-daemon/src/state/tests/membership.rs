@@ -148,3 +148,59 @@ fn layout_triggered_removal_promotes_pending_and_retires_the_gone_element() {
     );
     sm.assert_identity_invariant();
 }
+
+#[test]
+fn multi_monitor_apply_layout_on_monitor_2_preserves_drag_hit_testing_on_monitor_1() {
+    let (mut sm, handle) = setup_with_handle(2);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+
+    // Switch focus to monitor 2 and lay out two windows there.
+    sm.on_command(
+        Command::FocusDisplay {
+            direction: Direction::Right,
+        },
+        None,
+    );
+    for id in [300, 400] {
+        handle.inject_window(42, id);
+        sm.on_window_created(id, 42);
+    }
+    assert!(sm.workspaces[1].find_window(300).is_some());
+    assert!(sm.workspaces[1].find_window(400).is_some());
+
+    // Applying layout on monitor 2 must not clobber drag hit-testing on monitor 1.
+    sm.apply_layout(1);
+
+    let now = std::time::Instant::now();
+    let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
+    sm.on_window_moved_at(100, target_rect, now);
+    assert_eq!(sm.drag.drag_window(), Some(100));
+    assert_eq!(
+        sm.drag.overlap_target(),
+        Some(200),
+        "drag hit-testing on monitor 1 must resolve target 200 after monitor 2 apply_layout"
+    );
+}
+
+#[test]
+fn magnifying_right_tile_settle_move_does_not_arm_overlap_against_left_tile() {
+    let (mut sm, _handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    // Focus right tile (200) and magnify it.
+    sm.workspaces[0].focus_window(200);
+    sm.on_command(Command::ToggleMagnify, None);
+    assert_eq!(sm.workspaces[0].magnified, Some(200));
+
+    let rects = sm.workspaces[0].layout(sm.gap_inner, sm.gap_outer);
+    let mag_rect = rects[&200];
+    let now = std::time::Instant::now();
+    sm.on_window_moved_at(200, mag_rect, now);
+
+    assert_eq!(
+        sm.drag.overlap_target(),
+        None,
+        "settle move of magnified right tile must not falsely arm overlap against left tile"
+    );
+}

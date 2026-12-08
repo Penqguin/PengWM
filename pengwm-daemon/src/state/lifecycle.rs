@@ -242,22 +242,21 @@ impl StateManager {
     pub(super) fn app_is_float_app(&self, identity: &AppIdentity) -> bool {
         let bundle = identity.bundle.as_deref();
         let name = identity.name.as_deref();
-        let matches = |list: &Vec<String>| {
-            list.iter().any(|app| {
-                bundle.is_some_and(|b| b.eq_ignore_ascii_case(app))
-                    || name.is_some_and(|n| n.eq_ignore_ascii_case(app))
-            })
+        let matches = |app: &str| {
+            bundle.is_some_and(|b| b.eq_ignore_ascii_case(app))
+                || name.is_some_and(|n| n.eq_ignore_ascii_case(app))
         };
-        matches(&self.float_apps) || matches(&self.builtin_game_float_apps())
+        self.float_apps.iter().any(|app| matches(app))
+            || self
+                .builtin_game_float_apps()
+                .iter()
+                .any(|app| matches(app))
     }
 
-    /// Materialize the built-in list — a function seam rather than a
+    /// Built-in game/client float list — a function seam rather than a
     /// bare constant use so tests can pin the contents without a global.
-    fn builtin_game_float_apps(&self) -> Vec<String> {
+    fn builtin_game_float_apps(&self) -> &'static [&'static str] {
         crate::config::BUILTIN_GAME_FLOAT_APPS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
     }
 
     pub fn on_window_destroyed(&mut self, window_id: WindowId) {
@@ -427,14 +426,13 @@ impl StateManager {
         // move event — dozens per second during a drag.
         self.layout_writer
             .note_displaced(window_id, Some(rect), now);
-        self.drag.on_moved(
-            window_id,
-            rect.x,
-            rect.y,
-            &self.workspaces,
-            &self.last_layout_rects,
-            now,
-        );
+        let Some(ws_idx) = pengwm_core::workspace::position_of_window(&self.workspaces, window_id)
+        else {
+            return;
+        };
+        let rects = self.workspaces[ws_idx].layout_tiled(self.gap_inner, self.gap_outer);
+        self.drag
+            .on_moved(window_id, rect.x, rect.y, &self.workspaces, &rects, now);
     }
 
     /// Poll apps for windows the store has never seen and tile them via the

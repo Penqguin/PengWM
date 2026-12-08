@@ -4,7 +4,7 @@ use super::Workspace;
 
 impl Workspace {
     pub fn focus_window(&mut self, window_id: WindowId) {
-        if self.overlay_ids().contains(&window_id) {
+        if self.is_overlay(window_id) {
             self.focused_overlay = Some(window_id);
             return;
         }
@@ -70,18 +70,38 @@ impl Workspace {
         self.arena.find_window(window_id)
     }
 
+    #[cfg(test)]
     pub fn all_windows(&self) -> Vec<WindowId> {
         self.arena.all_windows()
     }
 
+    /// Iterate over every owned window: tree members, pending overlays,
+    /// and workspace-bound popups, without allocating.
+    pub fn owned_iter(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.arena
+            .windows_iter()
+            .map(|(wid, _)| wid)
+            .chain(self.overlay_iter())
+    }
+
+    /// Count of every window the workspace owns: tree members, pending
+    /// overlays, and popups. `window_count` stays tree-only — popups and
+    /// pending windows never consume `max_tiles`.
+    pub fn owned_count(&self) -> usize {
+        self.window_count() + self.pending.len() + self.popups.len()
+    }
+
+    /// True when the workspace owns no windows (no tree nodes, pending
+    /// overlays, or popups).
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none() && self.pending.is_empty() && self.popups.is_empty()
+    }
+
     /// Every window the workspace owns: tree members, pending overlays,
-    /// and workspace-bound popups. The hide funnel parks all of them.
-    /// `window_count` stays tree-only — popups and pending windows never
-    /// consume `max_tiles`.
+    /// and workspace-bound popups.
+    #[cfg(test)]
     pub fn all_owned(&self) -> Vec<WindowId> {
-        let mut ids = self.arena.all_windows();
-        ids.extend(self.overlay_ids());
-        ids
+        self.owned_iter().collect()
     }
 
     pub fn window_count(&self) -> usize {

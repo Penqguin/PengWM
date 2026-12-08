@@ -286,6 +286,7 @@ impl Arena {
     }
 
     /// All window ids currently in the arena.
+    #[cfg(test)]
     pub fn all_windows(&self) -> Vec<WindowId> {
         self.nodes
             .values()

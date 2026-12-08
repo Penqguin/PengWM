@@ -4,7 +4,6 @@ use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
 use crate::ui::UiHandle;
 use pengwm_core::command::{BarMessage, BarState, BarWorkspace};
-use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::Workspace;
 use std::collections::HashMap;
@@ -75,7 +74,6 @@ pub struct StateManager {
     /// wins), so this affects windows discovered after the change.
     float_level_overlays: bool,
     new_window_placement: crate::config::NewWindowPlacement,
-    last_layout_rects: HashMap<WindowId, Rect>,
     /// pid → menubar app label, cached. Labels resolve over synchronous
     /// AX reads (each one drawing against the 250 ms message budget), so
     /// the bar snapshot's cost must not scale with window count ×
@@ -103,6 +101,7 @@ pub struct StateManager {
     /// machinery); `Tile` disables every probe and parks nothing.
     cached_fullscreen_strategy: crate::config::FullscreenStrategy,
     focus_first_on_switch: bool,
+    menubar_enabled: bool,
     pill_enabled: bool,
     pill_duration_ms: u64,
     /// Last time `on_tick` swept `poll_windows_for_pid` for windows whose
@@ -224,6 +223,7 @@ impl StateManager {
         }
 
         let pill_enabled = settings.pill_enabled && !ui.is_headless();
+        let menubar_enabled = settings.menubar.enabled && !ui.is_headless();
         let mut state = Self {
             workspaces,
             displays,
@@ -240,7 +240,6 @@ impl StateManager {
             float_apps: settings.windows.float_apps.clone(),
             float_level_overlays: settings.windows.float_level_overlays,
             new_window_placement: settings.windows.new_window_placement,
-            last_layout_rects: HashMap::new(),
             app_labels: HashMap::new(), // pid → AppLabel (positive or timestamped negative)
             layout_writer: LayoutWriter::new(),
             drag: DragState::new(),
@@ -249,6 +248,7 @@ impl StateManager {
             cached_hidden_strategy: settings.windows.hidden_strategy,
             cached_fullscreen_strategy: settings.windows.fullscreen,
             focus_first_on_switch: settings.focus_first_on_switch,
+            menubar_enabled,
             pill_enabled,
             pill_duration_ms: settings.pill_duration_ms,
             // Force an immediate background sweep on the first tick: login-time
@@ -365,6 +365,7 @@ impl StateManager {
             }
             Err(_) => log::warn!("Key dispatcher mutex poisoned during reload"),
         }
+        let mut enable_menubar_after_publish = false;
         if self.ui.is_headless() {
             if updated_settings.menubar.enabled || updated_settings.pill_enabled {
                 log::warn!(
@@ -375,13 +376,18 @@ impl StateManager {
                 );
             }
             self.configure_pills(false, updated_settings.pill_duration_ms);
+            self.menubar_enabled = false;
         } else {
             self.configure_pills(
                 updated_settings.pill_enabled,
                 updated_settings.pill_duration_ms,
             );
-            self.ui
-                .set_menubar_enabled(updated_settings.menubar.enabled);
+            self.menubar_enabled = updated_settings.menubar.enabled;
+            if updated_settings.menubar.enabled {
+                enable_menubar_after_publish = true;
+            } else {
+                self.ui.set_menubar_enabled(false);
+            }
         }
         self.gap_outer = updated_settings.gap_outer.max(0) as f64;
         self.gap_inner = updated_settings.gap_inner.max(0) as f64;
@@ -409,6 +415,9 @@ impl StateManager {
             }
         }
         self.publish_bar_state();
+        if enable_menubar_after_publish {
+            self.ui.set_menubar_enabled(true);
+        }
         log::info!(
             "Config reloaded (gaps: {}/{})",
             self.gap_outer,
@@ -421,7 +430,10 @@ impl StateManager {
     }
 
     pub(super) fn hide_workspace_at(&mut self, workspace_idx: usize, now: Instant) {
-        let window_ids = self.workspaces[workspace_idx].all_owned();
+        if self.workspaces[workspace_idx].is_empty() {
+            return;
+        }
+        let window_ids: Vec<WindowId> = self.workspaces[workspace_idx].owned_iter().collect();
         self.hide_windows_for_workspace(workspace_idx, &window_ids, now);
     }
 
@@ -571,15 +583,6 @@ impl StateManager {
         self.fill_workspace_slots(workspace_idx);
         let rects = self.workspaces[workspace_idx].layout(self.gap_inner, self.gap_outer);
         let top_edge_tiles = self.workspaces[workspace_idx].top_edge_tiles(&rects);
-        // Drag hit-testing must never target a popup: popups are not tree
-        // members, and swapping a tile with an overlay is meaningless. The
-        // write plan below still sees the full map (popups ride it).
-        let popup_ids = self.workspaces[workspace_idx].overlay_ids();
-        self.last_layout_rects = rects
-            .iter()
-            .filter(|(wid, _)| !popup_ids.contains(wid))
-            .map(|(&wid, &rect)| (wid, rect))
-            .collect();
 
         log::debug!(
             "apply_layout ws={} gaps_in={} out={}:",
@@ -648,7 +651,7 @@ impl StateManager {
     /// (`is_visible`, so two outputs → two markers); `active_workspace`
     /// is the focused one.
     fn publish_bar_state(&mut self) {
-        if self.ui.is_headless() {
+        if !self.menubar_enabled || self.ui.is_headless() {
             return;
         }
         let active_idx = self.active_workspace_idx();
@@ -657,7 +660,7 @@ impl StateManager {
         let mut missing_pids: Vec<i32> = self
             .workspaces
             .iter()
-            .flat_map(|ws| ws.all_owned())
+            .flat_map(|ws| ws.owned_iter())
             .filter_map(|wid| self.store.pid_for(wid))
             .filter(|pid| match self.app_labels.get(pid) {
                 Some(AppLabel::Pos(_)) => false,
@@ -683,8 +686,7 @@ impl StateManager {
             .map(|(i, ws)| {
                 let is_active = self.displays.is_visible(i, &self.workspaces);
                 let windows = ws
-                    .all_owned()
-                    .into_iter()
+                    .owned_iter()
                     .filter_map(|wid| self.store.pid_for(wid))
                     .map(|pid| match self.app_labels.get(&pid) {
                         Some(AppLabel::Pos(label)) => label.clone(),
@@ -695,7 +697,7 @@ impl StateManager {
                     .collect();
                 BarWorkspace {
                     name: ws.name.clone(),
-                    window_count: ws.all_owned().len(),
+                    window_count: ws.owned_count(),
                     active: is_active,
                     windows,
                 }

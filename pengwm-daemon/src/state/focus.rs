@@ -483,7 +483,7 @@ impl StateManager {
         let active_ws_empty = self
             .workspaces
             .get(self.active_workspace_idx())
-            .is_some_and(|ws| ws.all_owned().is_empty());
+            .is_some_and(|ws| ws.is_empty());
         let had_pending_transition = self.focus.pending_transition.take().is_some();
         if self.focus.last_observed_os_focus == Some(current)
             && !had_pending_transition

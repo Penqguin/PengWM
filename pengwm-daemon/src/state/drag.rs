@@ -27,8 +27,9 @@ pub enum DragTickAction {
 
 /// Drag-to-swap state: the window being dragged, the window currently under
 /// the cursor, and the two timers that gate the swap vs snap-back. Owns only
-/// timer/window ids; `last_layout_rects` is borrowed from StateManager on each
-/// call so `window_at_point` hit-testing stays local to this module.
+/// timer/window ids; tiled hit-test rects are computed on demand from the
+/// dragged window's `Workspace` so `window_at_point` hit-testing stays local
+/// to this module without duplicating a per-layout rect map on `StateManager`.
 pub struct DragState {
     drag_window: Option<WindowId>,
     overlap_target: Option<WindowId>,

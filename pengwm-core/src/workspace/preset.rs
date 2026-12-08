@@ -100,10 +100,12 @@ impl Workspace {
             LayoutPreset::Tiled => self.alloc_tiled(nodes),
         };
         self.root = Some(root);
-        match focused_wid {
-            Some(wid) => self.focus_window(wid),
-            None => self.set_focused_node(first),
+        self.set_focused_node(first);
+        if let Some(wid) = focused_wid {
+            self.focus_window(wid);
         }
+        #[cfg(any(test, debug_assertions))]
+        self.assert_arena_reachable();
     }
 
     fn preset_position(preset: LayoutPreset) -> usize {

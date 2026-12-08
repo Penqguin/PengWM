@@ -130,3 +130,21 @@ fn gate_tiled_untracked_window_gets_a_tiled_verdict() {
         "a gate-tiled window is a tile, and tiling is what the store remembers"
     );
 }
+
+#[test]
+fn builtin_game_float_apps_match_case_insensitively_on_bundle_or_name() {
+    // Bundle match with mixed casing.
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_bundle_id(42, "COM.VALVESOFTWARE.STEAM".into());
+    sm.on_window_created(300, 42);
+    assert!(sm.store.is_untracked(300));
+    assert!(sm.workspaces.iter().all(|ws| !ws.owns(300)));
+
+    // Display name match with mixed casing when bundle does not match.
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_bundle_id(42, "org.example.unknown".into());
+    handle.inject_app_name(42, "sTeAm".into());
+    sm.on_window_created(300, 42);
+    assert!(sm.store.is_untracked(300));
+    assert!(sm.workspaces.iter().all(|ws| !ws.owns(300)));
+}

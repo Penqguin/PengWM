@@ -4,6 +4,17 @@ use super::Workspace;
 
 impl Workspace {
     pub fn add_window(&mut self, window_id: WindowId, direction: Option<SplitDirection>) -> NodeId {
+        let id = self.add_window_inner(window_id, direction);
+        #[cfg(any(test, debug_assertions))]
+        self.assert_arena_reachable();
+        id
+    }
+
+    fn add_window_inner(
+        &mut self,
+        window_id: WindowId,
+        direction: Option<SplitDirection>,
+    ) -> NodeId {
         if self.root.is_none() {
             let id = self.arena.alloc(NodeData::Window { window_id });
             self.root = Some(id);
@@ -81,42 +92,41 @@ impl Workspace {
         // Check master-stack shape: root Vertical with exactly 2 children,
         // left is Window, right is Window or Horizontal.
         let root_node = self.arena.get(root_id)?;
-        let (dir, children) = match &root_node.data {
-            NodeData::Split { direction, .. } => (*direction, root_node.children.clone()),
+        let dir = match &root_node.data {
+            NodeData::Split { direction, .. } => *direction,
             _ => return None,
         };
-        if dir != SplitDirection::Vertical || children.len() != 2 {
+        if dir != SplitDirection::Vertical || root_node.children.len() != 2 {
             return None;
         }
-        let left_id = children[0];
-        let right_id = children[1];
+        let left_id = root_node.children[0];
+        let right_id = root_node.children[1];
         let left_is_window = matches!(self.arena.get(left_id)?.data, NodeData::Window { .. });
         if !left_is_window {
             return None;
         }
-        // Clone right data before mutable alloc to avoid borrow conflict
-        let right_data = self.arena.get(right_id)?.data.clone();
+        // Inspect right child's node kind before allocating so falling back
+        // to the generic splitter leaves no orphan node in the arena.
+        let right_is_window = match &self.arena.get(right_id)?.data {
+            NodeData::Window { .. } => true,
+            NodeData::Split { direction, .. } if *direction == SplitDirection::Horizontal => false,
+            _ => return None,
+        };
         let new_id = self.arena.alloc(NodeData::Window { window_id });
-        match &right_data {
-            NodeData::Window { .. } => {
-                // Right is single window → convert to Horizontal stack [right, new]
-                let stack_id = self.arena.alloc_split(
-                    SplitDirection::Horizontal,
-                    Some(root_id),
-                    &[right_id, new_id],
-                );
-                self.arena.replace_child(root_id, right_id, stack_id);
-                self.set_focused_node(new_id);
-                Some(new_id)
-            }
-            NodeData::Split { direction, .. } if *direction == SplitDirection::Horizontal => {
-                // Right is already a Horizontal stack → append
-                self.arena.attach(right_id, new_id);
-                self.set_focused_node(new_id);
-                Some(new_id)
-            }
-            _ => None,
+        if right_is_window {
+            // Right is single window → convert to Horizontal stack [right, new]
+            let stack_id = self.arena.alloc_split(
+                SplitDirection::Horizontal,
+                Some(root_id),
+                &[right_id, new_id],
+            );
+            self.arena.replace_child(root_id, right_id, stack_id);
+        } else {
+            // Right is already a Horizontal stack → append
+            self.arena.attach(right_id, new_id);
         }
+        self.set_focused_node(new_id);
+        Some(new_id)
     }
 
     /// Attach `window_id` as a workspace-bound popup: tracked but never
@@ -141,6 +151,12 @@ impl Workspace {
     }
 
     pub fn remove_window(&mut self, window_id: WindowId) {
+        self.remove_window_inner(window_id);
+        #[cfg(any(test, debug_assertions))]
+        self.assert_arena_reachable();
+    }
+
+    fn remove_window_inner(&mut self, window_id: WindowId) {
         self.remove_pending(window_id);
         self.clear_overlay_focus(window_id);
         let node_id = match self.find_window(window_id) {
@@ -180,6 +196,97 @@ impl Workspace {
             self.focused_node = None;
         } else if was_focused {
             self.focus_nearest_leaf();
+        }
+    }
+
+    /// Verify every `NodeId` in `self.arena.nodes` is reachable from `self.root`
+    /// with consistent parent/child links and no duplicate `WindowId`s.
+    #[cfg(any(test, debug_assertions))]
+    pub fn assert_arena_reachable(&self) {
+        use std::collections::HashSet;
+
+        let Some(root_id) = self.root else {
+            assert!(
+                self.arena.nodes.is_empty(),
+                "empty workspace must have empty arena (found {} orphan nodes)",
+                self.arena.nodes.len()
+            );
+            assert!(
+                self.focused_node.is_none(),
+                "empty workspace must not have a focused_node"
+            );
+            return;
+        };
+
+        let root = self
+            .arena
+            .get(root_id)
+            .expect("workspace root missing from arena");
+        assert!(root.parent.is_none(), "workspace root must have no parent");
+
+        let mut visited = HashSet::new();
+        let mut window_ids = HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            assert!(visited.insert(id), "cycle detected at node {id}");
+            let node = self
+                .arena
+                .get(id)
+                .unwrap_or_else(|| panic!("dangling child node {id}"));
+            match &node.data {
+                NodeData::Window { window_id } => {
+                    assert!(
+                        node.children.is_empty(),
+                        "window node {id} must not have children"
+                    );
+                    assert!(
+                        window_ids.insert(*window_id),
+                        "duplicate window_id {window_id} in workspace arena"
+                    );
+                }
+                NodeData::Split { ratios, .. } => {
+                    assert_eq!(
+                        ratios.len(),
+                        node.children.len(),
+                        "split node {id} ratio/children length mismatch"
+                    );
+                    for &child_id in &node.children {
+                        let child = self
+                            .arena
+                            .get(child_id)
+                            .unwrap_or_else(|| panic!("missing child {child_id} of {id}"));
+                        assert_eq!(
+                            child.parent,
+                            Some(id),
+                            "child {child_id} parent link {:?} != Some({id})",
+                            child.parent
+                        );
+                        stack.push(child_id);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            visited.len(),
+            self.arena.nodes.len(),
+            "orphan nodes in arena: {} reachable vs {} total",
+            visited.len(),
+            self.arena.nodes.len()
+        );
+
+        if let Some(focused) = self.focused_node {
+            assert!(
+                visited.contains(&focused),
+                "focused_node {focused} is not reachable from root"
+            );
+            assert!(
+                matches!(
+                    self.arena.get(focused).unwrap().data,
+                    NodeData::Window { .. }
+                ),
+                "focused_node {focused} is not a Window node"
+            );
         }
     }
 

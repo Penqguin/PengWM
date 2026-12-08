@@ -329,3 +329,36 @@ fn resize_right_pane_left_grows() {
         panic!("expected split");
     }
 }
+
+#[test]
+fn add_window_with_vertical_right_child_does_not_leak_orphan_node() {
+    use std::collections::HashSet;
+
+    let mut ws = make_workspace();
+    let left = ws.arena.alloc(NodeData::Window { window_id: 100 });
+    let r1 = ws.arena.alloc(NodeData::Window { window_id: 200 });
+    let r2 = ws.arena.alloc(NodeData::Window { window_id: 300 });
+    let right = ws
+        .arena
+        .alloc_split(SplitDirection::Vertical, None, &[r1, r2]);
+    let root = ws
+        .arena
+        .alloc_split(SplitDirection::Vertical, None, &[left, right]);
+    ws.root = Some(root);
+    ws.focused_node = Some(r2);
+    ws.assert_arena_reachable();
+
+    let new_wid = 400;
+    ws.add_window(new_wid, None);
+
+    assert_eq!(ws.window_count(), 4);
+    ws.assert_arena_reachable();
+    let owned: Vec<_> = ws.owned_iter().collect();
+    let unique: HashSet<_> = owned.iter().copied().collect();
+    assert_eq!(owned.len(), unique.len(), "no duplicate window IDs");
+    assert_eq!(unique.len(), 4);
+
+    ws.remove_window(new_wid);
+    assert_eq!(ws.window_count(), 3);
+    ws.assert_arena_reachable();
+}

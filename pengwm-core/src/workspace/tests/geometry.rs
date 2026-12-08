@@ -104,3 +104,45 @@ fn top_edge_tiles_reports_only_non_magnified_top_row_tiles() {
     let rects = ws.layout(10.0, 10.0);
     assert_eq!(ws.top_edge_tiles(&rects), HashSet::from([200]));
 }
+
+#[test]
+fn layout_tiled_excludes_popups_and_pending_overlays() {
+    let mut ws = make_workspace();
+    assert!(ws.is_empty());
+    assert_eq!(ws.owned_count(), 0);
+
+    ws.add_window(100, None);
+    ws.add_window(200, None);
+    assert!(ws.add_popup(300));
+    ws.add_pending(crate::workspace::PendingWindow {
+        window_id: 400,
+        kind: crate::workspace::PendingKind::Traveling,
+        order: 1,
+    });
+
+    assert!(!ws.is_empty());
+    assert_eq!(ws.owned_count(), 4);
+    assert_eq!(ws.popups(), &[300]);
+    assert!(!ws.is_overlay(100));
+    assert!(ws.is_overlay(300));
+    assert!(ws.is_overlay(400));
+
+    let full = ws.layout(10.0, 10.0);
+    let tiled = ws.layout_tiled(10.0, 10.0);
+    assert_eq!(tiled.len(), 2);
+    assert_eq!(tiled.get(&100), full.get(&100));
+    assert_eq!(tiled.get(&200), full.get(&200));
+    assert!(!tiled.contains_key(&300));
+    assert!(!tiled.contains_key(&400));
+
+    // Magnified tree windows keep their centered overlay rect in layout_tiled
+    // so drag hit-testing matches their real on-screen bounds.
+    ws.focus_window(200);
+    ws.toggle_magnify();
+    let full_mag = ws.layout(10.0, 10.0);
+    let tiled_mag = ws.layout_tiled(10.0, 10.0);
+    assert_eq!(tiled_mag.get(&200), full_mag.get(&200));
+    assert_eq!(tiled_mag.get(&100), full_mag.get(&100));
+    assert!(!tiled_mag.contains_key(&300));
+    assert!(!tiled_mag.contains_key(&400));
+}

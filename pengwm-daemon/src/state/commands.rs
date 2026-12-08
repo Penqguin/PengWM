@@ -215,7 +215,7 @@ impl StateManager {
                     .map(|ws| pengwm_core::command::WorkspaceInfo {
                         name: ws.name.clone(),
                         monitor_id: ws.monitor_id,
-                        window_count: ws.all_owned().len(),
+                        window_count: ws.owned_count(),
                         focused_window: ws.focused_window_id(),
                     })
                     .collect();

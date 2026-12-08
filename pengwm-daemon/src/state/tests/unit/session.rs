@@ -129,7 +129,10 @@ fn state_toml_v1_with_legacy_is_focused_deserializes() {
     assert_ne!(legacy_toml, toml_str);
     let loaded_toml: Session =
         toml::from_str(&legacy_toml).expect("legacy state.toml v1 with is_focused must load");
-    assert_eq!(loaded_toml.workspaces[0].all_windows(), vec![101]);
+    assert_eq!(
+        loaded_toml.workspaces[0].owned_iter().collect::<Vec<_>>(),
+        vec![101]
+    );
     assert_eq!(loaded_toml.workspaces[0].focused_window_id(), Some(101));
 
     // Also verify legacy JSON payload containing `"is_focused": true`.
@@ -139,6 +142,9 @@ fn state_toml_v1_with_legacy_is_focused_deserializes() {
     assert_ne!(legacy_json, json_str);
     let loaded_json: Session =
         serde_json::from_str(&legacy_json).expect("legacy JSON session with is_focused must load");
-    assert_eq!(loaded_json.workspaces[0].all_windows(), vec![101]);
+    assert_eq!(
+        loaded_json.workspaces[0].owned_iter().collect::<Vec<_>>(),
+        vec![101]
+    );
     assert_eq!(loaded_json.workspaces[0].focused_window_id(), Some(101));
 }

@@ -431,7 +431,7 @@ fn move_window_to_full_display_waits_and_keeps_focus() {
         None,
     );
     assert_eq!(
-        sm.workspaces[1].all_owned().len(),
+        sm.workspaces[1].owned_count(),
         2,
         "output moves land as an overlay when full"
     );
@@ -656,4 +656,68 @@ fn ui_mode_reload_config_toggles_pills_and_menubar_live() {
             ..
         })
     )));
+}
+
+#[test]
+fn pill_only_ui_mode_suppresses_bar_state_until_menubar_reloaded_enabled() {
+    use pengwm_core::command::BarMessage;
+
+    let (tx, _) = mpsc::sync_channel(64);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(64);
+    let mut settings = crate::config::Settings::default();
+    settings.menubar.enabled = false;
+    settings.pill_enabled = true;
+
+    let handle = crate::adapter_test::TestHandle::new(make_adapter(1));
+    let mut sm = super::super::StateManager::new(
+        tx,
+        settings,
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        UiHandle::from_channel(bar_tx),
+        vec![],
+    );
+    assert!(!sm.menubar_enabled);
+    assert!(sm.pill_enabled);
+
+    let drain_states = |rx: &mpsc::Receiver<BarMessage>| -> Vec<BarMessage> {
+        let mut states = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, BarMessage::State(_)) {
+                states.push(msg);
+            }
+        }
+        states
+    };
+
+    assert!(
+        drain_states(&bar_rx).is_empty(),
+        "bootstrap in pill-only UI mode must not emit BarMessage::State"
+    );
+
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    sm.on_window_focused(100);
+    sm.on_command(Command::Workspace { id: 2 }, None);
+    sm.on_window_destroyed(100);
+
+    assert!(
+        drain_states(&bar_rx).is_empty(),
+        "window and focus events in pill-only UI mode must not emit BarMessage::State"
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "pengwm-pill-only-menubar-reload-{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, "pill_enabled = true\n\n[menubar]\nenabled = true\n").unwrap();
+    sm.reload_config_from(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert!(sm.menubar_enabled);
+    assert_eq!(
+        drain_states(&bar_rx).len(),
+        1,
+        "reloading config with menubar.enabled = true must immediately emit BarMessage::State"
+    );
 }

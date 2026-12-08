@@ -48,12 +48,16 @@ impl Workspace {
     /// The render set: every window drawn as a centered overlay above
     /// the tiling — pending (overflow) windows plus popups. Not a
     /// membership answer: use `owns` for that.
-    pub fn overlay_ids(&self) -> Vec<WindowId> {
+    pub fn overlay_iter(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.pending
             .iter()
             .map(|p| p.window_id)
             .chain(self.popups.iter().copied())
-            .collect()
+    }
+
+    /// True when `window_id` is an overlay (pending overflow or popup).
+    pub fn is_overlay(&self, window_id: WindowId) -> bool {
+        self.is_popup(window_id) || self.pending_window(window_id).is_some()
     }
 
     /// Fill slots atomically in priority/opening order. Ownership stays here.
@@ -75,21 +79,22 @@ impl Workspace {
     }
 
     pub fn cycle_window(&mut self, backward: bool) -> Option<WindowId> {
-        let ids = self.all_owned();
-        if ids.is_empty() {
+        let len = self.owned_count();
+        if len == 0 {
             return None;
         }
         let current = self
             .focused_window_id()
-            .and_then(|id| ids.iter().position(|i| *i == id));
+            .and_then(|id| self.owned_iter().position(|i| i == id));
         let next = match (current, backward) {
-            (Some(i), true) => (i + ids.len() - 1) % ids.len(),
-            (Some(i), false) => (i + 1) % ids.len(),
-            (None, true) => ids.len() - 1,
+            (Some(i), true) => (i + len - 1) % len,
+            (Some(i), false) => (i + 1) % len,
+            (None, true) => len - 1,
             (None, false) => 0,
         };
-        self.focus_window(ids[next]);
-        Some(ids[next])
+        let target = self.owned_iter().nth(next)?;
+        self.focus_window(target);
+        Some(target)
     }
 }
 

@@ -182,9 +182,7 @@ impl DisplaySet {
     /// the destination holds no windows, so the caller issues no AX call.
     fn switch_focus(ws: &Workspace, focus_first: bool) -> Option<WindowId> {
         if ws.window_count() == 0 {
-            return ws
-                .focused_window_id()
-                .or_else(|| ws.overlay_ids().last().copied());
+            return ws.focused_window_id().or_else(|| ws.overlay_iter().last());
         }
         if focus_first {
             ws.first_window_id()

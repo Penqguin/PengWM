@@ -206,7 +206,7 @@ impl StateManager {
         let members: HashSet<WindowId> = self
             .workspaces
             .iter()
-            .flat_map(|ws| ws.all_owned())
+            .flat_map(|ws| ws.owned_iter())
             .collect();
         let mut read_set: Vec<WindowId> = members.iter().copied().collect();
         for wid in self.store.hide_parked() {
@@ -286,11 +286,6 @@ impl StateManager {
         }
         let drag_window = self.drag.drag_window();
         let visible: Vec<usize> = self.displays.active().values().copied().collect();
-        let popups: HashSet<WindowId> = self
-            .workspaces
-            .iter()
-            .flat_map(|ws| ws.popup_ids())
-            .collect();
         let mut affected: Vec<usize> = Vec::new();
         for idx in visible {
             if idx >= self.workspaces.len() {
@@ -301,7 +296,9 @@ impl StateManager {
             }
             let targets = self.workspaces[idx].layout(self.gap_inner, self.gap_outer);
             let is_skipped = |wid: WindowId| {
-                Some(wid) == drag_window || self.store.is_hidden(wid) || popups.contains(&wid)
+                Some(wid) == drag_window
+                    || self.store.is_hidden(wid)
+                    || self.workspaces[idx].is_popup(wid)
             };
             if self
                 .layout_writer
