@@ -41,12 +41,19 @@ After ADR-0011 and ADR-0012 folded the menubar and workspace pills into one proc
 
 Release binary (`target/release/pengwm`, ARM64 macOS):
 
-| Metric | Before (`e7a5992`) | After (ADR-0014) | Delta |
+| Metric | Before (`e7a5992`) | After ADR-0014 (`7f97419`) | After `OsAdapter` + dead-code prune (`f552c82`) |
 | --- | ---: | ---: | ---: |
-| Stripped release binary | ~2.1 MB | **1.68 MiB** (`1,762,016 B`) | **~-400 KB (-19%)** |
-| `__TEXT` segment | `2,015 KB` | **`1,605,632 B`** | **-409 KB (-20.3%)** |
-| `__eh_frame` + `__gcc_except_tab` + `__unwind_info` | `258.5 KB` | **`60,636 B`** | **-198 KB (-76.5%)** |
-| Persistent daemon background threads | 3 (UI) / 2 (Headless) + per-CLI + per-autostart | **0** | **-2 to -3+ threads** |
+| Stripped release binary | ~2.1 MB | `1,762,016 B` (1.68 MiB) | **`1,744,000 B` (1.66 MiB)** |
+| `__TEXT` segment | `2,015 KB` | `1,605,632 B` | **`1,589,248 B` (-21.1%)** |
+| `__eh_frame` + `__gcc_except_tab` + `__unwind_info` | `258.5 KB` | `60,636 B` | **`60,436 B` (-76.6%)** |
+| Persistent daemon background threads | 3 (UI) / 2 (Headless) + per-CLI + per-autostart | **0** | **0** |
+
+Live macOS `footprint` and thread count (`ps -M`) on `target/release/pengwm`:
+
+| Mode | `phys_footprint` (peak) | OS Threads (`ps -M`) | `IOAccelerator` / `CoreAnimation` / `CG Image` |
+| --- | ---: | ---: | ---: |
+| UI mode | **13 MB** (13 MB) | 5 (0 daemon bg threads) | 64 KB / 48 KB / 64 KB |
+| Headless mode | **6,785 KB** (7,009 KB) | **5** (-2 vs. ADR-0012's 7) | **0 B / 0 B / 0 B** |
 
 ## Consequences
 
