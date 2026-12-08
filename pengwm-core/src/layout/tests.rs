@@ -485,3 +485,113 @@ fn rects_displaced_is_negated_close_at_layout_epsilon() {
     assert!(rects_displaced(a, Rect::new(50.0, 0.0, 960.0, 1040.0)));
     assert!(rects_displaced(a, Rect::new(0.0, 0.0, 800.0, 1040.0)));
 }
+
+fn rect_bits(rect: Rect) -> [u64; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(f64::to_bits)
+}
+
+#[test]
+fn layout_empty_and_single_child_splits() {
+    let (mut arena, root) = two_window_arena();
+    let bounds = Rect::new(-5.0, 12.25, -10.0, 40.0);
+    let mut output = HashMap::new();
+
+    let root_node = arena.get_mut(root).unwrap();
+    root_node.children.truncate(1);
+    root_node.data = NodeData::Split {
+        direction: SplitDirection::Vertical,
+        ratios: vec![0.0],
+    };
+    calculate_layout(root, bounds, &arena, &mut output, 15.0);
+    assert_eq!(output.len(), 1);
+    assert_eq!(rect_bits(output[&1]), rect_bits(bounds));
+
+    let root_node = arena.get_mut(root).unwrap();
+    root_node.children.clear();
+    root_node.data = NodeData::Split {
+        direction: SplitDirection::Horizontal,
+        ratios: Vec::new(),
+    };
+    output.clear();
+    calculate_layout(root, bounds, &arena, &mut output, 15.0);
+    assert!(output.is_empty());
+}
+
+#[test]
+fn layout_clamps_large_gaps_and_preserves_zero_sum_fallback() {
+    for (direction, ratios, gap, expected) in [
+        (
+            SplitDirection::Horizontal,
+            [0.5, 0.5],
+            100.0,
+            [
+                Rect::new(-5.0, 15.0, 100.0, 0.0),
+                Rect::new(-5.0, 115.0, 100.0, 0.0),
+            ],
+        ),
+        (
+            SplitDirection::Vertical,
+            [0.5, -0.5],
+            10.0,
+            [
+                Rect::new(-5.0, 15.0, 45.0, 80.0),
+                Rect::new(50.0, 15.0, 45.0, 80.0),
+            ],
+        ),
+    ] {
+        let (mut arena, root) = two_window_arena();
+        arena.get_mut(root).unwrap().data = NodeData::Split {
+            direction,
+            ratios: ratios.to_vec(),
+        };
+        let mut output = HashMap::new();
+        calculate_layout(
+            root,
+            Rect::new(-5.0, 15.0, 100.0, 80.0),
+            &arena,
+            &mut output,
+            gap,
+        );
+        assert_eq!(
+            [rect_bits(output[&1]), rect_bits(output[&2])],
+            expected.map(rect_bits)
+        );
+    }
+}
+
+#[test]
+fn layout_uses_ratio_count_when_children_and_ratios_disagree() {
+    let (arena, root) = two_window_arena();
+    let children = &arena.get(root).unwrap().children;
+    let bounds = Rect::new(0.0, 0.0, 100.0, 50.0);
+
+    // Test the split traversal directly because calculate_layout asserts the
+    // equal-length invariant in debug builds.
+    for (children, ratios, expected) in [
+        (
+            children.as_slice(),
+            &[0.2, 0.3, 0.5][..],
+            &[
+                Rect::new(0.0, 0.0, 16.0, 50.0),
+                Rect::new(26.0, 0.0, 24.0, 50.0),
+            ][..],
+        ),
+        (children.as_slice(), &[1.0][..], &[bounds][..]),
+        (&[][..], &[1.0][..], &[][..]),
+    ] {
+        let mut output = HashMap::new();
+        super::rect::layout_split(
+            children,
+            bounds,
+            ratios,
+            10.0,
+            SplitDirection::Vertical,
+            &arena,
+            &mut output,
+        );
+        assert_eq!(output.len(), expected.len());
+        for (index, &rect) in expected.iter().enumerate() {
+            assert_eq!(rect_bits(output[&(index as u64 + 1)]), rect_bits(rect));
+        }
+    }
+}

@@ -91,10 +91,15 @@ pub fn calculate_layout(
                 ratios.len(),
                 node.children.len()
             );
-            let child_rects = split_n(bounding, ratios, gap_size, *direction);
-            for (&child_id, rect) in node.children.iter().zip(child_rects.iter()) {
-                calculate_layout(child_id, *rect, arena, output, gap_size);
-            }
+            layout_split(
+                &node.children,
+                bounding,
+                ratios,
+                gap_size,
+                *direction,
+                arena,
+                output,
+            );
         }
     }
 }
@@ -143,47 +148,48 @@ pub fn centered_overlay_rect(usable: Rect, ratio: f64) -> Rect {
     )
 }
 
-fn split_n(bounding: Rect, ratios: &[f64], gap_size: f64, direction: SplitDirection) -> Vec<Rect> {
+pub(super) fn layout_split(
+    children: &[NodeId],
+    bounding: Rect,
+    ratios: &[f64],
+    gap_size: f64,
+    direction: SplitDirection,
+    arena: &Arena,
+    output: &mut HashMap<WindowId, Rect>,
+) {
     let n = ratios.len();
     if n == 0 {
-        return vec![];
+        return;
     }
     if n == 1 {
-        return vec![bounding];
+        if let Some(&child_id) = children.first() {
+            calculate_layout(child_id, bounding, arena, output, gap_size);
+        }
+        return;
     }
 
     let total_gap = (n - 1) as f64 * gap_size;
     let ratio_sum: f64 = ratios.iter().copied().sum();
     let ratio_sum = if ratio_sum == 0.0 { 1.0 } else { ratio_sum };
 
-    let mut rects = Vec::with_capacity(n);
-    match direction {
-        SplitDirection::Horizontal => {
-            let available = (bounding.height - total_gap).max(0.0);
-            let mut offset = bounding.y;
-            for (i, &ratio) in ratios.iter().enumerate() {
-                let size = if i == n - 1 {
-                    (bounding.y + bounding.height - offset).max(0.0)
-                } else {
-                    (available * ratio / ratio_sum).max(0.0)
-                };
-                rects.push(Rect::new(bounding.x, offset, bounding.width, size));
-                offset += size + gap_size;
-            }
-        }
-        SplitDirection::Vertical => {
-            let available = (bounding.width - total_gap).max(0.0);
-            let mut offset = bounding.x;
-            for (i, &ratio) in ratios.iter().enumerate() {
-                let size = if i == n - 1 {
-                    (bounding.x + bounding.width - offset).max(0.0)
-                } else {
-                    (available * ratio / ratio_sum).max(0.0)
-                };
-                rects.push(Rect::new(offset, bounding.y, size, bounding.height));
-                offset += size + gap_size;
-            }
-        }
+    let (origin, extent) = match direction {
+        SplitDirection::Horizontal => (bounding.y, bounding.height),
+        SplitDirection::Vertical => (bounding.x, bounding.width),
+    };
+    let available = (extent - total_gap).max(0.0);
+    let mut offset = origin;
+
+    for (i, (&child_id, &ratio)) in children.iter().zip(ratios.iter()).enumerate() {
+        let size = if i == n - 1 {
+            (origin + extent - offset).max(0.0)
+        } else {
+            (available * ratio / ratio_sum).max(0.0)
+        };
+        let rect = match direction {
+            SplitDirection::Horizontal => Rect::new(bounding.x, offset, bounding.width, size),
+            SplitDirection::Vertical => Rect::new(offset, bounding.y, size, bounding.height),
+        };
+        calculate_layout(child_id, rect, arena, output, gap_size);
+        offset += size + gap_size;
     }
-    rects
 }
