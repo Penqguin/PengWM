@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-PengWM is a Rust workspace with two crates: `pengwm-core/` contains platform independent models and layout logic; `pengwm-daemon/` contains the daemon, CLI, in-process menubar/workspace pills, and macOS Accessibility/Core Graphics integration. Unit tests live beside modules or in `tests/` integration suites. `docs/` holds user guides, architecture notes, and ADRs. `edge/` is the TypeScript Cloudflare distribution site and installer support.
+PengWM is a Rust workspace with two crates: `pengwm-core/` contains platform independent models and layout logic; `pengwm-daemon/` contains the daemon, CLI, in-process menubar/workspace pills, and macOS Accessibility/Core Graphics integration. All unit and integration tests live in dedicated files under `tests/` directories (never inline inside production `.rs` files). `docs/` holds user guides, architecture notes, and ADRs. `edge/` is the TypeScript Cloudflare distribution site and installer support.
 
 ## Build, Test, and Development
 
@@ -14,11 +14,11 @@ PengWM is a Rust workspace with two crates: `pengwm-core/` contains platform ind
 
 ## Coding Style and Naming
 
-Follow standard Rust formatting (`rustfmt`): four-space indentation, `snake_case` for modules/functions, and `UpperCamelCase` for types. Keep platform APIs in the daemon and platform independent behavior in `pengwm-core`. Add focused tests near the module they cover, or under the existing `tests/` directories. For TypeScript in `edge/`, follow the existing project configuration and use clear `camelCase` identifiers.
+Follow standard Rust formatting (`rustfmt`): four-space indentation, `snake_case` for modules/functions, and `UpperCamelCase` for types. Keep platform APIs in the daemon and platform independent behavior in `pengwm-core`. Keep production `.rs` files free of inline `#[cfg(test)] mod tests { ... }` blocks: put module unit tests in dedicated files under that directory's `tests/` folder wired via `#[cfg(test)] #[path = "tests/<module>.rs"] mod tests;` (or `state/tests/unit/<module>.rs` inside `pengwm-daemon/src/state/`, `tests.rs` for directory modules like `layout/` and `config/keybinds/`). For TypeScript in `edge/`, follow the existing project configuration and use clear `camelCase` identifiers.
 
 ## Testing Guidance
 
-Run `cargo test` after Rust changes and `cargo fmt --check` to verify formatting. Add regression tests for behavior changes, including pure core logic where possible. For changes that affect real window management, validate interactively on macOS with Accessibility permission; avoid treating a successful build as proof of correct window behavior.
+Run `cargo test` after Rust changes and `cargo fmt --check` to verify formatting. Add regression tests for behavior changes in dedicated test files under `tests/` (never inline in production source files), including pure core logic where possible. For changes that affect real window management, validate interactively on macOS with Accessibility permission; avoid treating a successful build as proof of correct window behavior.
 
 ## Commits and Pull Requests
 
