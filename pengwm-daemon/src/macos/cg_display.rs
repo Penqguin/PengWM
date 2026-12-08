@@ -118,17 +118,18 @@ impl DisplayGeometryTracker {
     }
 
     /// Record WindowServer-verified top-row clamp evidence; promotes a learned
-    /// top band after repeated consistent observations.
+    /// top band after repeated consistent observations. Returns `true` when a
+    /// learned band changed effective display geometry.
     pub fn record_top_row_clamp(
         &mut self,
         snapshots: &[RawDisplaySnapshot],
         target: Rect,
         actual: Rect,
-    ) {
+    ) -> bool {
         let correction = actual.y - target.y;
         if !(MIN_BAND_CORRECTION..=MAX_BAND_CORRECTION).contains(&correction) {
             self.clear_pending_at(snapshots, target);
-            return;
+            return false;
         }
         let target_cx = target.x + target.width / 2.0;
         let target_cy = target.y + target.height / 2.0;
@@ -136,20 +137,20 @@ impl DisplayGeometryTracker {
             .iter()
             .find(|s| s.contains_point(target_cx, target_cy))
         else {
-            return;
+            return false;
         };
         let actual_cx = actual.x + actual.width / 2.0;
         let actual_cy = actual.y + actual.height / 2.0;
         if !snap.contains_point(actual_cx, actual_cy) {
             self.pending_evidence.remove(&snap.id);
-            return;
+            return false;
         }
 
         let learned = self.learned_top_bands.get(&snap.id).copied().unwrap_or(0) as f64;
         let candidate = snap.appkit_inset.max(learned) + correction;
         if !(0.0..=MAX_BAND_CORRECTION).contains(&candidate) {
             self.pending_evidence.remove(&snap.id);
-            return;
+            return false;
         }
 
         let candidate = candidate.round() as i32;
@@ -178,7 +179,7 @@ impl DisplayGeometryTracker {
                 entry.observations,
                 REQUIRED_BAND_OBSERVATIONS
             );
-            return;
+            return false;
         }
 
         let band = self
@@ -186,7 +187,7 @@ impl DisplayGeometryTracker {
             .remove(&snap.id)
             .map(|e| e.candidate)
             .unwrap_or(candidate);
-        self.learned_top_bands.insert(snap.id, band);
+        let prev = self.learned_top_bands.insert(snap.id, band);
         log::info!(
             "learned top band for display {}: {}px from {} consistent top-row tile readbacks (target y {}, actual y {}, correction {:.1}px)",
             snap.id,
@@ -196,6 +197,11 @@ impl DisplayGeometryTracker {
             actual.y,
             correction
         );
+        prev != Some(band)
+    }
+
+    pub fn has_pending_evidence(&self) -> bool {
+        !self.pending_evidence.is_empty()
     }
 
     /// Break any incomplete pending band evidence sequence on the display
@@ -393,6 +399,7 @@ unsafe extern "C" fn hotplug_callback(
         reconfigured = true;
     }
     if reconfigured {
+        crate::macos::spaces::invalidate_uuid_cache();
         refresh_appkit_screen_list();
         log::debug!("AppKit screen list refreshed after display reconfiguration");
         crate::ui::wake_main_loop();

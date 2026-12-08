@@ -14,6 +14,27 @@ use pengwm_daemon::state::StateManager;
 use pengwm_daemon::ui::UiHandle;
 use std::sync::mpsc;
 
+fn all_running_pids() -> Vec<i32> {
+    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let cap = (bytes as usize / std::mem::size_of::<i32>()) + 64;
+    let mut pids = vec![0i32; cap];
+    let actual_bytes = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if actual_bytes <= 0 {
+        return Vec::new();
+    }
+    let count = (actual_bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
+    pids.truncate(count);
+    pids.into_iter().filter(|&p| p > 0).collect()
+}
+
 struct Fixture(Child);
 
 impl Drop for Fixture {
@@ -340,7 +361,7 @@ name = "Fixture C"
         );
     }
     let (tx, _rx) = mpsc::sync_channel(512);
-    let excluded: Vec<_> = pengwm_daemon::macos::ns_workspace::running_pids_any_policy()
+    let excluded: Vec<_> = all_running_pids()
         .into_iter()
         .filter(|other| *other != pid)
         .collect();

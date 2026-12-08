@@ -86,12 +86,10 @@ impl StateManager {
             self.reap_autostart_children();
         }
 
-        match self.drag.on_tick(
-            now,
-            &self.workspaces,
-            &self.last_layout_rects,
-            self.active_workspace_idx(),
-        ) {
+        match self
+            .drag
+            .on_tick(now, &self.workspaces, self.active_workspace_idx())
+        {
             DragTickAction::Swap {
                 workspace_idx,
                 drag,
@@ -131,7 +129,6 @@ impl StateManager {
         if !self.may_judge("dead-pid sweep") {
             return;
         }
-        let running: HashSet<i32> = self.os.running_pids_any_policy().into_iter().collect();
         // Suspects: every pid with an attached observer (a stranded
         // observer is the leak) plus every pid whose windows we still
         // track (a stranded tree entry is the symptom).
@@ -139,7 +136,7 @@ impl StateManager {
         suspect.extend(self.store.all_pids().keys().copied());
         let dead: Vec<i32> = suspect
             .into_iter()
-            .filter(|pid| !running.contains(pid))
+            .filter(|&pid| !self.os.is_pid_alive(pid))
             .collect();
         for pid in dead {
             log::info!(
@@ -177,11 +174,6 @@ impl StateManager {
                 evicted
             );
         }
-    }
-
-    #[allow(dead_code)]
-    fn clear_drag_state(&mut self) {
-        self.drag.clear();
     }
 
     /// Re-check every tracked window's actual hidden/minimized state and bring

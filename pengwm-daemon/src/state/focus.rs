@@ -130,7 +130,7 @@ impl StateManager {
     }
 
     fn is_finder_pid(&self, pid: i32) -> bool {
-        self.os.app_bundle_id(pid).as_deref() == Some("com.apple.finder")
+        self.os.app_identity(pid).bundle.as_deref() == Some("com.apple.finder")
     }
 
     /// Direct observations do not arm the quiet drain.

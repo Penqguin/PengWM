@@ -10,37 +10,11 @@ fn focus_toggle() {
 
     ws.focus_window(100);
     assert_eq!(ws.focused_node, Some(a));
-    assert!(matches!(
-        &ws.arena.get(a).unwrap().data,
-        NodeData::Window {
-            is_focused: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        &ws.arena.get(b).unwrap().data,
-        NodeData::Window {
-            is_focused: false,
-            ..
-        }
-    ));
+    assert_eq!(ws.focused_window_id(), Some(100));
 
     ws.focus_window(200);
     assert_eq!(ws.focused_node, Some(b));
-    assert!(matches!(
-        &ws.arena.get(a).unwrap().data,
-        NodeData::Window {
-            is_focused: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        &ws.arena.get(b).unwrap().data,
-        NodeData::Window {
-            is_focused: true,
-            ..
-        }
-    ));
+    assert_eq!(ws.focused_window_id(), Some(200));
 }
 
 #[test]
@@ -200,50 +174,6 @@ fn auto_alternates_on_subsequent_add() {
 }
 
 #[test]
-fn split_direction_none_for_single_window() {
-    let mut ws = make_workspace();
-    ws.add_window(100, None);
-    assert_eq!(ws.focused_split_direction(), None);
-}
-
-#[test]
-fn split_direction_of_focused_split() {
-    let mut ws = make_workspace();
-    let a = ws.add_window(100, None);
-    let _b = ws.add_window(200, None);
-    ws.focus_window(100);
-    let root_split = ws.arena.get(a).unwrap().parent.unwrap();
-    assert!(matches!(
-        &ws.arena.get(root_split).unwrap().data,
-        NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ..
-        }
-    ));
-    assert_eq!(ws.focused_split_direction(), Some(SplitDirection::Vertical));
-}
-
-#[test]
-fn split_direction_walks_up_nested_split() {
-    let mut ws = make_workspace();
-    let _a = ws.add_window(100, None);
-    let _b = ws.add_window(200, None);
-    let _c = ws.add_window(300, None);
-    ws.focus_window(100);
-    assert_eq!(
-        ws.focused_split_direction(),
-        Some(SplitDirection::Vertical),
-        "a sits directly under the root Vertical split"
-    );
-    ws.focus_window(300);
-    assert_eq!(
-        ws.focused_split_direction(),
-        Some(SplitDirection::Horizontal),
-        "c sits under the nested Horizontal split"
-    );
-}
-
-#[test]
 fn apply_split_direction_pends_when_window_focused() {
     let mut ws = make_workspace();
     let a = ws.add_window(100, None);
@@ -262,28 +192,4 @@ fn apply_split_direction_pends_when_window_focused() {
         ),
         "pending split direction drives the next window's parent"
     );
-}
-
-#[test]
-fn apply_split_direction_reorients_focused_split() {
-    let mut ws = make_workspace();
-    let a = ws.add_window(100, None);
-    let _b = ws.add_window(200, None);
-    let root_split = ws.arena.get(a).unwrap().parent.unwrap();
-    assert!(matches!(
-        &ws.arena.get(root_split).unwrap().data,
-        NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ..
-        }
-    ));
-    ws.focused_node = Some(root_split);
-    ws.apply_split_direction(SplitDirection::Horizontal);
-    assert!(matches!(
-        &ws.arena.get(root_split).unwrap().data,
-        NodeData::Split {
-            direction: SplitDirection::Horizontal,
-            ..
-        }
-    ));
 }

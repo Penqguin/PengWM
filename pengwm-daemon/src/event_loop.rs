@@ -108,18 +108,6 @@ impl EventLoop {
         Self::assemble(settings, dispatcher, os, rx, tx, ui, watcher)
     }
 
-    /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
-    /// can be exercised without macOS FFI using the caller-provided `settings`.
-    pub fn new_with_adapter(
-        settings: Settings,
-        dispatcher: Arc<Mutex<KeyDispatcher>>,
-        os: Box<dyn OsAdapter>,
-        rx: mpsc::Receiver<DaemonEvent>,
-        tx: mpsc::SyncSender<DaemonEvent>,
-    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
-        Self::assemble(settings, dispatcher, os, rx, tx, UiHandle::noop(), None)
-    }
-
     /// The construction both entry points share.
     fn assemble(
         settings: Settings,

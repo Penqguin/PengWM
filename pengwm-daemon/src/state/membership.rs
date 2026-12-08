@@ -126,9 +126,13 @@ impl StateManager {
         self.note_where(window.window_id);
     }
 
-    pub(super) fn relocate_detached_overflow(&mut self, previous: &[u32]) -> Option<usize> {
-        let live = self.os.active_displays();
-        let target = self.displays.visible_on(self.os.primary_display_id())?;
+    pub(super) fn relocate_detached_overflow(
+        &mut self,
+        previous: &[u32],
+        live: &[crate::adapter::DisplayInfo],
+        primary_id: u32,
+    ) -> Option<usize> {
+        let target = self.displays.visible_on(primary_id)?;
         let mut moved = false;
         for (idx, monitor) in previous.iter().enumerate() {
             if live.iter().any(|display| display.id == *monitor) || idx == target {

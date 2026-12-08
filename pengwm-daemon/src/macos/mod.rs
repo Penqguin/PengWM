@@ -2,7 +2,7 @@ pub mod ax_element;
 pub mod ax_observer;
 pub mod cf;
 pub mod cg_display;
-pub mod cg_window_level;
+pub(crate) mod cg_window_level;
 pub mod event_tap;
 pub mod hud;
 #[cfg(target_os = "macos")]

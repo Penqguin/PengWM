@@ -32,6 +32,8 @@ const kCGNullWindowID: u32 = 0;
 #[allow(non_upper_case_globals)]
 const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
 #[allow(non_upper_case_globals)]
+const kCGWindowListOptionIncludingWindow: u32 = 1 << 3;
+#[allow(non_upper_case_globals)]
 const kCGWindowListOptionExcludeDesktopElements: u32 = 1 << 4;
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -39,12 +41,8 @@ extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
 }
 
-fn copy_window_info(option: u32) -> Option<CFRef<CFArrayRef>> {
-    unsafe { CFRef::from_create(CGWindowListCopyWindowInfo(option, kCGNullWindowID)) }
-}
-
-pub fn is_overlay_level(level: i32) -> bool {
-    level != LAYER_NORMAL
+fn copy_window_info(option: u32, relative_to_window: u32) -> Option<CFRef<CFArrayRef>> {
+    unsafe { CFRef::from_create(CGWindowListCopyWindowInfo(option, relative_to_window)) }
 }
 
 /// On-screen window id → CG level, from one `CGWindowListCopyWindowInfo`
@@ -55,6 +53,7 @@ pub fn window_levels() -> HashMap<WindowId, i32> {
     let mut levels = HashMap::new();
     let Some(list) = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListOptionExcludeDesktopElements,
+        kCGNullWindowID,
     ) else {
         return levels;
     };
@@ -77,17 +76,11 @@ pub fn window_levels() -> HashMap<WindowId, i32> {
     levels
 }
 
-/// Frame of the window with `number`, from a fresh all-windows snapshot
-/// — including windows that are not on screen (parked/hides), which an
-/// on-screen-only query silently omits. The WindowServer's own verdict
-/// is the ground truth the write-verify path (`cg_ground_outcome`)
-/// leans on: it cannot phantom-succeed the way an app's AX readback
-/// can. `None` when the id is not in the snapshot (CG answered nothing,
-/// or the window closed between the write and this probe).
+/// Frame of the window with `number`, from a targeted single-window CG
+/// query (`kCGWindowListOptionIncludingWindow`). `None` when the window
+/// does not exist or has no readable bounds.
 pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect> {
-    let list = copy_window_info(
-        kCGWindowListOptionExcludeDesktopElements, // 0 = all windows
-    )?;
+    let list = copy_window_info(kCGWindowListOptionIncludingWindow, window_id as u32)?;
     unsafe {
         let array_ref = list.ptr();
         for i in 0..CFArrayGetCount(array_ref) {
@@ -95,10 +88,7 @@ pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect>
             if dict_ref.is_null() {
                 continue;
             }
-            let Some(number) = cf::dict_get_i64(dict_ref, "kCGWindowNumber") else {
-                continue;
-            };
-            if number as WindowId != window_id {
+            if cf::dict_get_i64(dict_ref, "kCGWindowNumber") != Some(window_id as i64) {
                 continue;
             }
             let Some(bounds_ref) = cf::dict_get_dict(dict_ref, "kCGWindowBounds") else {
@@ -118,25 +108,11 @@ pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect>
     None
 }
 
-/// Level of one window, from a fresh on-screen snapshot. `None` when the
-/// window is not on screen (or CG answered nothing) — the caller keeps
-/// the subrole classification.
-///
-/// No snapshot cache, deliberately: the only per-call caller is the
-/// `WindowCreated` path classifying a window **for the first time**, and
-/// first-classification-wins (ADR-0002) makes a wrong class sticky. A
-/// TTL-cached snapshot taken before the new window existed would answer
-/// `None` for it and hand a level≠0 overlay (a PiP) to the subrole
-/// answer — `AXFloatingWindow` → popup, exactly the misrouting the
-/// level gate exists to prevent. A cache hit requires the window to have
-/// been on screen at snapshot time, but a first-time classification is
-/// by definition for a window that may not have been; absence-from-
-/// cache would then have to force a fresh snapshot anyway, which
-/// collapses the cache back to one snapshot per created window.
+/// Level of one window from a targeted single-window CG query
+/// (`kCGWindowListOptionIncludingWindow`, 1-element `CFArray` instead of
+/// copying all system windows).
 pub fn window_level(window_id: WindowId) -> Option<i32> {
-    let list = copy_window_info(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListOptionExcludeDesktopElements,
-    )?;
+    let list = copy_window_info(kCGWindowListOptionIncludingWindow, window_id as u32)?;
     unsafe {
         let array_ref = list.ptr();
         for i in 0..CFArrayGetCount(array_ref) {
@@ -144,10 +120,7 @@ pub fn window_level(window_id: WindowId) -> Option<i32> {
             if dict_ref.is_null() {
                 continue;
             }
-            let Some(number) = cf::dict_get_i64(dict_ref, "kCGWindowNumber") else {
-                continue;
-            };
-            if number as WindowId == window_id {
+            if cf::dict_get_i64(dict_ref, "kCGWindowNumber") == Some(window_id as i64) {
                 return cf::dict_get_i64(dict_ref, "kCGWindowLayer").map(|layer| layer as i32);
             }
         }
@@ -181,8 +154,47 @@ fn covers_full_display(bounds: Rect, display: &DisplayInfo) -> bool {
     bounds.width >= display.size.0 as f64 - 2.0 && bounds.height >= display.size.1 as f64 - 2.0
 }
 
+fn classify_click_candidate(
+    x: f64,
+    y: f64,
+    display: &DisplayInfo,
+    self_pid: i32,
+    win: ClickWindowCandidate,
+) -> Option<ClickTarget> {
+    let display_id = display.id;
+    if win.bounds.width <= 0.0 || win.bounds.height <= 0.0 {
+        return None;
+    }
+    if !win.bounds.contains_point(x, y) {
+        return None;
+    }
+    if win.alpha.is_some_and(|a| a <= 0.0) {
+        return None;
+    }
+    if win.owner_pid == self_pid {
+        return Some(ClickTarget::SystemUi);
+    }
+    if win.layer >= LAYER_SYSTEM_UI_MIN {
+        // Skip ultra-high Window Server / cursor / screen-saver overlays
+        // (layer >= 1000) and full-display click-through backdrops/dimmers
+        // (e.g. Dock's full-screen backdrop at layer 20).
+        if win.layer >= LAYER_SYSTEM_UI_MAX || covers_full_display(win.bounds, display) {
+            return None;
+        }
+        return Some(ClickTarget::SystemUi);
+    }
+    if win.layer < LAYER_NORMAL {
+        return Some(ClickTarget::Desktop { display_id });
+    }
+    Some(ClickTarget::Window {
+        window_id: win.window_id,
+        display_id,
+    })
+}
+
 /// Pure front-to-back click classification over an ordered CG window slice for
 /// the display containing `(x, y)`.
+#[cfg(test)]
 pub(crate) fn classify_click_candidates(
     x: f64,
     y: f64,
@@ -190,52 +202,28 @@ pub(crate) fn classify_click_candidates(
     self_pid: i32,
     candidates: impl IntoIterator<Item = ClickWindowCandidate>,
 ) -> ClickTarget {
-    let display_id = display.id;
     for win in candidates {
-        if win.bounds.width <= 0.0 || win.bounds.height <= 0.0 {
-            continue;
+        if let Some(target) = classify_click_candidate(x, y, display, self_pid, win) {
+            return target;
         }
-        if !win.bounds.contains_point(x, y) {
-            continue;
-        }
-        if win.alpha.is_some_and(|a| a <= 0.0) {
-            continue;
-        }
-        if win.owner_pid == self_pid {
-            return ClickTarget::SystemUi;
-        }
-        if win.layer >= LAYER_SYSTEM_UI_MIN {
-            // Skip ultra-high Window Server / cursor / screen-saver overlays
-            // (layer >= 1000) and full-display click-through backdrops/dimmers
-            // (e.g. Dock's full-screen backdrop at layer 20).
-            if win.layer >= LAYER_SYSTEM_UI_MAX || covers_full_display(win.bounds, display) {
-                continue;
-            }
-            return ClickTarget::SystemUi;
-        }
-        if win.layer < LAYER_NORMAL {
-            return ClickTarget::Desktop { display_id };
-        }
-        return ClickTarget::Window {
-            window_id: win.window_id,
-            display_id,
-        };
     }
 
-    ClickTarget::Desktop { display_id }
+    ClickTarget::Desktop {
+        display_id: display.id,
+    }
 }
 
 /// Classify a passive left mouse-down coordinate `(x, y)` against the live
 /// on-screen CG window list (front-to-back order) and active displays.
+/// Streams lazily over the `CFArray` without allocating a candidate `Vec`.
 pub fn classify_click_at(x: f64, y: f64, displays: &[DisplayInfo], self_pid: i32) -> ClickTarget {
     let Some(display) = display_containing_click(displays, x, y) else {
         return ClickTarget::SystemUi;
     };
-    let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly) else {
+    let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) else {
         return ClickTarget::SystemUi;
     };
 
-    let mut candidates = Vec::new();
     unsafe {
         let array_ref = list.ptr();
         for i in 0..CFArrayGetCount(array_ref) {
@@ -259,18 +247,22 @@ pub fn classify_click_at(x: f64, y: f64, displays: &[DisplayInfo], self_pid: i32
             ) else {
                 continue;
             };
-            let alpha = cf::dict_get_f64(dict_ref, "kCGWindowAlpha");
-            candidates.push(ClickWindowCandidate {
+            let candidate = ClickWindowCandidate {
                 window_id: number as WindowId,
                 layer: layer as i32,
                 owner_pid: owner_pid as i32,
-                alpha,
+                alpha: cf::dict_get_f64(dict_ref, "kCGWindowAlpha"),
                 bounds: Rect::new(bx, by, bw, bh),
-            });
+            };
+            if let Some(target) = classify_click_candidate(x, y, display, self_pid, candidate) {
+                return target;
+            }
         }
     }
 
-    classify_click_candidates(x, y, display, self_pid, candidates)
+    ClickTarget::Desktop {
+        display_id: display.id,
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +468,39 @@ mod tests {
         assert_eq!(
             classify_in_displays(-50.0, 100.0, &displays(), 999, wins),
             ClickTarget::SystemUi
+        );
+    }
+
+    #[test]
+    fn streaming_classification_stops_on_first_hit() {
+        struct StopOnSecond {
+            step: usize,
+        }
+        impl Iterator for StopOnSecond {
+            type Item = ClickWindowCandidate;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self.step {
+                    0 => {
+                        self.step += 1;
+                        Some(candidate(
+                            101,
+                            0,
+                            42,
+                            Some(1.0),
+                            Rect::new(10.0, 40.0, 500.0, 500.0),
+                        ))
+                    }
+                    _ => panic!("streaming classifier must stop at the first hit"),
+                }
+            }
+        }
+        let target = classify_in_displays(100.0, 100.0, &displays(), 999, StopOnSecond { step: 0 });
+        assert_eq!(
+            target,
+            ClickTarget::Window {
+                window_id: 101,
+                display_id: 1,
+            }
         );
     }
 }

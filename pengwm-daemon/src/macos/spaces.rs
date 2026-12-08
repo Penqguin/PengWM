@@ -14,11 +14,14 @@
 //! display missing from the snapshot is treated as allowed by the state
 //! layer (fail open).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::OnceLock;
 
 use super::cf::{
-    self, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFDictionaryRef, CFRef, CFUUIDRef,
+    self, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFDictionaryRef, CFRef, CFStringRef,
+    CFUUIDRef,
 };
 
 const SKYLIGHT_PATH: &str =
@@ -59,10 +62,46 @@ struct Symbols {
     display_id_from_uuid: unsafe extern "C" fn(CFUUIDRef) -> u32,
 }
 
-/// The per-display native-space snapshot. `None` when SkyLight (or one of
-/// the symbols) is unavailable — the state layer then leaves every display
-/// fully managed.
-pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
+thread_local! {
+    /// Cached `Display Identifier` UUID string → `CGDirectDisplayID`, cleared on
+    /// display hotplug / topology refresh so steady-state 100 ms Space polls
+    /// skip `CFUUIDCreateFromString` allocations.
+    static UUID_DISPLAY_CACHE: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+/// Clear the display UUID → `CGDirectDisplayID` cache (called on display
+/// hotplug / topology refresh).
+pub fn invalidate_uuid_cache() {
+    UUID_DISPLAY_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+unsafe fn resolve_display_id(
+    uuid_str: CFStringRef,
+    display_id_from_uuid: unsafe extern "C" fn(CFUUIDRef) -> u32,
+) -> Option<u32> {
+    let mut buf = [0u8; 64];
+    if let Some(s) = cf::cf_string_as_utf8(uuid_str, &mut buf) {
+        if let Some(id) = UUID_DISPLAY_CACHE.with(|cache| cache.borrow().get(s).copied()) {
+            return (id != 0).then_some(id);
+        }
+        let uuid = cf::uuid_from_cf_string(uuid_str)?;
+        let id = display_id_from_uuid(uuid.ptr());
+        if id != 0 {
+            UUID_DISPLAY_CACHE.with(|cache| {
+                cache.borrow_mut().insert(s.to_owned(), id);
+            });
+            return Some(id);
+        }
+        return None;
+    }
+    let uuid = cf::uuid_from_cf_string(uuid_str)?;
+    let id = display_id_from_uuid(uuid.ptr());
+    (id != 0).then_some(id)
+}
+
+/// Visit each display's native-space state without heap-allocating a `Vec`.
+/// Returns `None` when SkyLight (or one of the symbols) is unavailable.
+pub fn try_visit_states(mut visit: impl FnMut(DisplaySpaceState)) -> Option<()> {
     let syms = symbols()?;
     unsafe {
         let cid = (syms.main_connection)();
@@ -70,7 +109,6 @@ pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
         let array = CFRef::from_create(array_ref)?;
         let raw_array = array.ptr();
         let count = CFArrayGetCount(raw_array);
-        let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
             let display_ref = CFArrayGetValueAtIndex(raw_array, i) as CFDictionaryRef;
             if display_ref.is_null() {
@@ -79,11 +117,7 @@ pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
             let Some(uuid_str) = cf::dict_get_cf_string(display_ref, "Display Identifier") else {
                 continue;
             };
-            let Some(uuid) = cf::uuid_from_cf_string(uuid_str) else {
-                continue;
-            };
-            let id = (syms.display_id_from_uuid)(uuid.ptr());
-            let Some(display_id) = (id != 0).then_some(id) else {
+            let Some(display_id) = resolve_display_id(uuid_str, syms.display_id_from_uuid) else {
                 continue;
             };
             let Some(current_ref) = cf::dict_get_dict(display_ref, "Current Space") else {
@@ -94,15 +128,24 @@ pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
             };
             let current_space = current_space as u64;
             let current_type = (syms.space_get_type)(cid, current_space);
-            out.push(DisplaySpaceState {
+            visit(DisplaySpaceState {
                 display_id,
                 current_space,
                 current_type,
                 first_user_space: first_user_space(cid, display_ref, syms),
             });
         }
-        Some(out)
+        Some(())
     }
+}
+
+/// The per-display native-space snapshot. `None` when SkyLight (or one of
+/// the symbols) is unavailable — the state layer then leaves every display
+/// fully managed.
+pub fn snapshot() -> Option<Vec<DisplaySpaceState>> {
+    let mut out = Vec::new();
+    try_visit_states(|state| out.push(state))?;
+    Some(out)
 }
 
 fn symbols() -> Option<&'static Symbols> {

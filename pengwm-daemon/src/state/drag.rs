@@ -54,6 +54,7 @@ impl DragState {
         self.overlap_target
     }
 
+    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         self.drag_window.is_none()
     }
@@ -112,7 +113,6 @@ impl DragState {
         &mut self,
         now: Instant,
         workspaces: &[Workspace],
-        _rects: &HashMap<WindowId, Rect>,
         active_workspace_idx: usize,
     ) -> DragTickAction {
         // Check swap hold first — runs even when move notifications stop (user
@@ -218,11 +218,11 @@ mod tests {
         d.on_moved(1, 400.0, 0.0, &wss, &rects, t0);
         // Before hold — no swap.
         assert_eq!(
-            d.on_tick(t0 + Duration::from_secs(1), &wss, &rects, 0),
+            d.on_tick(t0 + Duration::from_secs(1), &wss, 0),
             DragTickAction::None
         );
         // After hold — swap.
-        let action = d.on_tick(t0 + Duration::from_secs(3), &wss, &rects, 0);
+        let action = d.on_tick(t0 + Duration::from_secs(3), &wss, 0);
         assert_eq!(
             action,
             DragTickAction::Swap {
@@ -245,7 +245,7 @@ mod tests {
         d.on_moved(1, 2000.0, 0.0, &wss, &rects, t0);
         assert_eq!(d.overlap_target, None);
         assert_eq!(
-            d.on_tick(t0 + Duration::from_millis(600), &wss, &rects, 0),
+            d.on_tick(t0 + Duration::from_millis(600), &wss, 0),
             DragTickAction::SnapBack { workspace_idx: 0 }
         );
         assert!(d.is_idle());
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(d.overlap_target, Some(2));
         // 600 ms > DRAG_IDLE_TIMEOUT but overlap is active -> no snap-back.
         assert_eq!(
-            d.on_tick(t0 + Duration::from_millis(600), &wss, &rects, 0),
+            d.on_tick(t0 + Duration::from_millis(600), &wss, 0),
             DragTickAction::None
         );
         assert!(!d.is_idle());

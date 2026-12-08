@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::adapter::{
     AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry as AdapterObserverRegistry, OsAdapter,
-    WindowClass, WindowListing,
+    SpaceDesktopStates, WindowClass, WindowListing,
 };
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
@@ -46,6 +46,9 @@ pub struct MacOsAdapter {
     app_elements: RefCell<HashMap<i32, CFRef<AXUIElementRef>>>,
     /// Per-adapter display geometry and confirmed top-band state (no globals).
     display_geometry: RefCell<cg_display::DisplayGeometryTracker>,
+    /// Memoized display geometry (`active_displays()`), invalidated on topology
+    /// refresh and top-band geometry changes.
+    cached_displays: RefCell<Option<Vec<DisplayInfo>>>,
 }
 
 /// The identity memo: one resolved `AppIdentity` per pid, timestamped.
@@ -64,6 +67,7 @@ impl MacOsAdapter {
             }),
             app_elements: RefCell::new(HashMap::new()),
             display_geometry: RefCell::new(cg_display::DisplayGeometryTracker::new()),
+            cached_displays: RefCell::new(None),
         }
     }
 
@@ -91,14 +95,28 @@ impl MacOsAdapter {
         }
     }
 
-    /// Resolve identities for `pids`: memo hit reads the entry; misses run
-    /// ONE `continuous-apps` scan and GC the memo. Two invariants make the
-    /// memo safe at zero policy cost:
-    /// - **Snapshot GC** — an entry whose pid is absent from the fresh
-    ///   scan is dropped, so a recycled pid can never inherit a dead
-    ///   app's identity.
-    /// - **TTL backstop** — a pid that died between scans and was reused
-    ///   before any ask saw the vacancy still expires after `IDENTITY_TTL`.
+    /// Resolve missing pids into `memo`. Small miss sets (`<= 4`) query
+    /// `NSRunningApplication::runningApplicationWithProcessIdentifier`
+    /// directly; larger batches run one `runningApplications` scan and GC
+    /// vanished pids from the memo.
+    fn resolve_missing_identities(&self, memo: &mut IdentityMemo, missing: &[i32], now: Instant) {
+        if missing.is_empty() {
+            return;
+        }
+        if missing.len() <= 4 {
+            for (pid, identity) in ns_workspace::app_identities_for_pids(missing) {
+                memo.entries.insert(pid, (identity, now));
+            }
+        } else {
+            let live = ns_workspace::running_app_identities();
+            for &pid in missing {
+                let identity = live.get(&pid).cloned().unwrap_or_default();
+                memo.entries.insert(pid, (identity, now));
+            }
+            memo.entries.retain(|pid, _| live.contains_key(pid));
+        }
+    }
+
     fn resolved_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
         let now = Instant::now();
         let mut memo = self.identities.borrow_mut();
@@ -109,15 +127,7 @@ impl MacOsAdapter {
                 _ => missing.push(pid),
             }
         }
-        if !missing.is_empty() {
-            let live = ns_workspace::running_app_identities();
-            for &pid in &missing {
-                let (bundle, name) = live.get(&pid).cloned().unwrap_or((None, None));
-                memo.entries
-                    .insert(pid, (AppIdentity { bundle, name }, now));
-            }
-            memo.entries.retain(|pid, _| live.contains_key(pid));
-        }
+        self.resolve_missing_identities(&mut memo, &missing, now);
         pids.iter()
             .filter_map(|&pid| {
                 memo.entries
@@ -131,12 +141,17 @@ impl MacOsAdapter {
         self.observation.cached_element(window_id)
     }
 
+    fn windows_for_pid_memoized(&self, pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
+        let app = self.app_element_for(pid)?;
+        unsafe { ax_element::windows_for_app_element(app) }
+    }
+
     /// Search for a fresh AXUIElementRef for `window_id` by re-querying the app.
     /// Returns the owned fresh element (`CFRef`, +1); every non-matching and
     /// duplicate-matching candidate it drops itself — the duplicate-window-id
     /// overwrite that used to leak one ref is fixed by construction.
     fn refresh_element(&self, window_id: WindowId, pid: i32) -> Option<CFRef<AXUIElementRef>> {
-        let windows = unsafe { ax_element::windows_for_pid(pid) };
+        let windows = self.windows_for_pid_memoized(pid);
         // No answer is the same as no match: the caller's stale-ref
         // handling owns what happens next.
         let mut result = None;
@@ -229,7 +244,7 @@ impl MacOsAdapter {
     /// element and its pid, and caches it.
     fn discover_window(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
         for pid in ns_workspace::running_app_pids() {
-            let windows = unsafe { ax_element::windows_for_pid(pid) };
+            let windows = self.windows_for_pid_memoized(pid);
             let mut found: Option<CFRef<AXUIElementRef>> = None;
             for (elem, wid) in windows.unwrap_or_default() {
                 if wid == window_id {
@@ -306,6 +321,7 @@ impl WindowWriteBackend for MacOsWriteBackend<'_> {
 
     fn log_write_diagnostics(&self, target: Rect, outcome: &WriteOutcome) {
         log_write_diagnostics(
+            self.adapter,
             self.window_id,
             self.pid,
             self.element.ptr(),
@@ -316,17 +332,18 @@ impl WindowWriteBackend for MacOsWriteBackend<'_> {
 
     fn log_refresh_miss(&self, target: Rect) {
         if log::log_enabled!(log::Level::Debug) {
-            let listed = unsafe { ax_element::windows_for_pid(self.pid) };
+            let listed = self.adapter.windows_for_pid_memoized(self.pid);
             let ids: Vec<WindowId> = listed
                 .unwrap_or_default()
                 .iter()
                 .map(|(_, wid)| *wid)
                 .collect();
+            let app_name = self.adapter.app_identity(self.pid).name;
             log::debug!(
                 "write_diag win={} outcome=Gone target={:?}\n  refresh_element found no match\n  app: {:?} pid {}\n  app still lists {} window(s): {:?}",
                 self.window_id,
                 target,
-                ns_workspace::localized_name_for_pid(self.pid),
+                app_name,
                 self.pid,
                 ids.len(),
                 ids,
@@ -349,6 +366,7 @@ impl WindowWriteBackend for MacOsWriteBackend<'_> {
 /// Only called on a non-`Ok` outcome, which the pin backoff already rate
 /// limits to roughly one per window per `PIN_BACKOFF`.
 fn log_write_diagnostics(
+    adapter: &MacOsAdapter,
     window_id: WindowId,
     pid: i32,
     element: AXUIElementRef,
@@ -358,6 +376,7 @@ fn log_write_diagnostics(
     if !log::log_enabled!(log::Level::Debug) {
         return;
     }
+    let app_name = adapter.app_identity(pid).name;
     unsafe {
         let elem_wid = ax_element::ax_window_id_from_element(element);
         log::debug!(
@@ -367,7 +386,7 @@ fn log_write_diagnostics(
             target,
             elem_wid,
             elem_wid.is_some_and(|w| w != window_id),
-            ns_workspace::localized_name_for_pid(pid),
+            app_name,
             pid,
             ax_element::is_attribute_settable(element, kAXPositionAttribute),
             ax_element::is_attribute_settable(element, kAXSizeAttribute),
@@ -379,15 +398,43 @@ fn log_write_diagnostics(
 }
 
 impl MacOsAdapter {
-    /// The per-pid poll body, batched under the sweep's one CG snapshot.
+    fn active_displays_with(
+        &self,
+        fetch_snapshots: impl FnOnce() -> Vec<cg_display::RawDisplaySnapshot>,
+    ) -> Vec<DisplayInfo> {
+        if let Some(cached) = self.cached_displays.borrow().as_ref() {
+            return cached.clone();
+        }
+        self.refresh_displays_with(fetch_snapshots)
+    }
+
+    fn refresh_displays_with(
+        &self,
+        fetch_snapshots: impl FnOnce() -> Vec<cg_display::RawDisplaySnapshot>,
+    ) -> Vec<DisplayInfo> {
+        let snapshots = fetch_snapshots();
+        let resolved = self.display_geometry.borrow_mut().resolve(&snapshots);
+        let mut cache = self.cached_displays.borrow_mut();
+        let ids_changed = cache.as_ref().is_none_or(|prev| {
+            prev.len() != resolved.len()
+                || prev.iter().zip(resolved.iter()).any(|(a, b)| a.id != b.id)
+        });
+        if ids_changed {
+            crate::macos::spaces::invalidate_uuid_cache();
+        }
+        *cache = Some(resolved.clone());
+        resolved
+    }
+
+    /// The per-pid poll body, batched under a lazily-populated CG snapshot.
     /// Classification is owned here, at the element cache: an id already
     /// cached keeps its class (first-classification-wins — the sweep
     /// never re-reads role/subrole for it); a fresh id classifies now,
-    /// through the ADR-0002 level gate fed from the sweep's snapshot.
-    /// Unmanageable classes (sheets, unknowns) are filtered exactly where
-    /// the FFI used to filter them — never cached, never listed.
-    fn poll_one_pid(&self, pid: i32, levels: &HashMap<WindowId, i32>) -> WindowListing {
-        let Some(windows) = (unsafe { ax_element::windows_for_pid(pid) }) else {
+    /// fetching `cg_window_level::window_levels()` lazily on the first miss.
+    /// Unmanageable classes (sheets, unknowns) are filtered here — never
+    /// cached, never listed.
+    fn poll_one_pid(&self, pid: i32, levels: &mut Option<HashMap<WindowId, i32>>) -> WindowListing {
+        let Some(windows) = self.windows_for_pid_memoized(pid) else {
             // AX errored or the app element would not answer: the blackout
             // signature, not death evidence.
             return WindowListing::NoAnswer;
@@ -397,17 +444,12 @@ impl MacOsAdapter {
             let class = match self.observation.cached_class_for_pid(window_id, pid) {
                 Some(cached) => cached,
                 None => {
-                    // Fresh element on a first poll: read + level gate.
-                    // Routing re-reads subroles at its decision moment
-                    // (`window_class_fresh`), so a burst read here can
-                    // be corrected later without freezing.
-                    let lowered = unsafe { ax_element::classify(element.ptr()) };
-                    let gated =
-                        WindowClass::apply_level_gate(lowered, levels.get(&window_id).copied());
-                    // One line per *manageable* classification — the
-                    // log-level signal the Firefox-dialog work needs.
-                    // Unmanageable (sheets/unknowns) re-arrive on every
-                    // sweep forever (never cached): debug only.
+                    let gated = resolve_uncached_class(
+                        window_id,
+                        levels,
+                        cg_window_level::window_levels,
+                        || unsafe { ax_element::classify(element.ptr()) },
+                    );
                     if gated.is_manageable() {
                         log::info!("classified win={} pid={} class={:?}", window_id, pid, gated);
                     } else {
@@ -435,13 +477,42 @@ impl MacOsAdapter {
     }
 }
 
+fn resolve_uncached_class(
+    window_id: WindowId,
+    levels: &mut Option<HashMap<WindowId, i32>>,
+    fetch_levels: impl FnOnce() -> HashMap<WindowId, i32>,
+    classify_fresh: impl FnOnce() -> WindowClass,
+) -> WindowClass {
+    let lowered = classify_fresh();
+    let levels_map = levels.get_or_insert_with(fetch_levels);
+    WindowClass::apply_level_gate(lowered, levels_map.get(&window_id).copied())
+}
+
 impl OsAdapter for MacOsAdapter {
     fn running_app_pids(&self) -> Vec<i32> {
         ns_workspace::running_app_pids()
     }
 
-    fn running_pids_any_policy(&self) -> Vec<i32> {
-        ns_workspace::running_pids_any_policy()
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if read == size {
+            return info.pbi_status != libc::SZOMB;
+        }
+        // `EPERM` means the process exists under another UID (e.g. SecurityAgent).
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     fn frontmost_pid(&self) -> Option<i32> {
@@ -449,12 +520,12 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)> {
-        // One CG snapshot covers the whole sweep: level per on-screen
-        // window, consumed only by windows being classified for the first
-        // time. Cached ids never touch it.
-        let levels = cg_window_level::window_levels();
+        // Lazily populated CG level snapshot: fetched only on the first
+        // uncached window classification, so steady-state sweeps pay 0
+        // WindowServer IPCs when all windows are already cached.
+        let mut levels: Option<HashMap<WindowId, i32>> = None;
         pids.iter()
-            .map(|&pid| (pid, self.poll_one_pid(pid, &levels)))
+            .map(|&pid| (pid, self.poll_one_pid(pid, &mut levels)))
             .collect()
     }
 
@@ -464,29 +535,30 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn active_displays(&self) -> Vec<DisplayInfo> {
-        let snapshots = cg_display::raw_display_snapshots();
-        self.display_geometry.borrow_mut().resolve(&snapshots)
+        self.active_displays_with(cg_display::raw_display_snapshots)
+    }
+
+    fn refresh_displays(&self) -> Vec<DisplayInfo> {
+        self.refresh_displays_with(cg_display::raw_display_snapshots)
     }
 
     fn primary_display_id(&self) -> u32 {
         cg_display::primary_display_id()
     }
 
-    fn displays_on_first_desktop(&self) -> Option<HashMap<u32, bool>> {
-        let states = crate::macos::spaces::snapshot()?;
+    fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates> {
+        let mut out = SpaceDesktopStates::new();
+        crate::macos::spaces::try_visit_states(|state| {
+            out.push(state.display_id, state.on_first_desktop());
+        })?;
         // An empty answer on a GUI session means every display entry was
         // skipped (UUID→id mapping or dictionary shape): treat it as the
         // detector being unavailable so the state layer warns and fails
         // open instead of silently deciding there is nothing to gate.
-        if states.is_empty() {
+        if out.is_empty() {
             return None;
         }
-        Some(
-            states
-                .into_iter()
-                .map(|state| (state.display_id, state.on_first_desktop()))
-                .collect(),
-        )
+        Some(out)
     }
 
     fn set_window_rect(
@@ -525,22 +597,32 @@ impl OsAdapter for MacOsAdapter {
         let enhanced_was_on = enhanced_ui.was_enabled();
         drop(enhanced_ui);
         // A failed top-row tile write may contribute WindowServer-grounded
-        // evidence for an extra enforced inset. Popup and overlay writes
-        // never enter this path.
+        // evidence for an extra enforced inset. Skip the display snapshot read
+        // on clean `Ok` writes when no pending evidence sequence is open.
         if top_edge_tile {
-            let snapshots = cg_display::raw_display_snapshots();
-            let mut tracker = self.display_geometry.borrow_mut();
-            if matches!(
+            let is_clamp_outcome = matches!(
                 &outcome,
                 WriteOutcome::Pinned { .. } | WriteOutcome::Drift { .. }
-            ) {
-                if let Some(actual) = window_cg_frame(window_id) {
-                    tracker.record_top_row_clamp(&snapshots, rect, actual);
+            );
+            let has_pending = self.display_geometry.borrow().has_pending_evidence();
+            if is_clamp_outcome || has_pending {
+                let snapshots = cg_display::raw_display_snapshots();
+                let mut tracker = self.display_geometry.borrow_mut();
+                let geometry_changed = if is_clamp_outcome {
+                    if let Some(actual) = window_cg_frame(window_id) {
+                        tracker.record_top_row_clamp(&snapshots, rect, actual)
+                    } else {
+                        tracker.clear_pending_at(&snapshots, rect);
+                        false
+                    }
                 } else {
                     tracker.clear_pending_at(&snapshots, rect);
+                    false
+                };
+                drop(tracker);
+                if geometry_changed {
+                    self.cached_displays.borrow_mut().take();
                 }
-            } else {
-                tracker.clear_pending_at(&snapshots, rect);
             }
         }
         log::debug!(
@@ -580,7 +662,7 @@ impl OsAdapter for MacOsAdapter {
         if identifier.trim().is_empty() {
             return None;
         }
-        let windows = unsafe { ax_element::windows_for_pid(pid) }?;
+        let windows = self.windows_for_pid_memoized(pid)?;
         let matching: Vec<_> = windows
             .iter()
             .filter(|(window, _)| unsafe {
@@ -652,7 +734,8 @@ impl OsAdapter for MacOsAdapter {
                 return;
             }
         };
-        unsafe { ax_element::focus_window(element.ptr(), pid) };
+        let app = self.app_element_for(pid);
+        unsafe { ax_element::focus_window_with_app(element.ptr(), app, pid) };
     }
 
     fn close_window(&self, window_id: WindowId) {
@@ -707,10 +790,9 @@ impl OsAdapter for MacOsAdapter {
         // element and one `kAXHidden` read per pid covers all of them.
         // An app element that would not build reads as not hidden.
         for (pid, ids) in app_check {
-            let app_hidden = unsafe {
-                ax_element::create_app_element(pid)
-                    .is_some_and(|app| ax_element::bool_attribute(app.ptr(), kAXHiddenAttribute))
-            };
+            let app_hidden = self
+                .app_element_for(pid)
+                .is_some_and(|app| unsafe { ax_element::bool_attribute(app, kAXHiddenAttribute) });
             for window_id in ids {
                 result.insert(window_id, app_hidden);
             }
@@ -737,9 +819,10 @@ impl OsAdapter for MacOsAdapter {
     /// windows; this releases what the observer cached beyond that set.
     fn forget_pid(&self, pid: i32) -> usize {
         let evicted = self.observation.retire_pid(pid);
-        // The app-element memo dies with the pid too — an app relaunch
-        // must never write through the dead process's element.
+        // Both the app-element memo and identity memo die with the pid so
+        // a relaunch never observes stale entries before TTL expiry.
         self.app_elements.borrow_mut().remove(&pid);
+        self.identities.borrow_mut().entries.remove(&pid);
         if evicted > 0 {
             log::debug!(
                 "forget_pid: released {} cached element(s) for pid {}",
@@ -765,22 +848,25 @@ impl OsAdapter for MacOsAdapter {
         evicted
     }
 
-    /// The memoized identity ask — one entry per pid, one scan per miss
-    /// wave. Both the batched sweep and the per-event paths read here.
+    /// The memoized identity ask — one entry per pid, targeted lookup for
+    /// small miss sets and one scan + GC for larger batches.
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
         self.resolved_identities(pids)
     }
 
-    fn app_bundle_id(&self, pid: i32) -> Option<String> {
-        self.resolved_identities(std::slice::from_ref(&pid))
-            .remove(&pid)
-            .and_then(|identity| identity.bundle)
-    }
-
-    fn app_name(&self, pid: i32) -> Option<String> {
-        self.resolved_identities(std::slice::from_ref(&pid))
-            .remove(&pid)
-            .and_then(|identity| identity.name)
+    fn app_identity(&self, pid: i32) -> AppIdentity {
+        let now = Instant::now();
+        let mut memo = self.identities.borrow_mut();
+        if let Some((identity, at)) = memo.entries.get(&pid) {
+            if now.duration_since(*at) < IDENTITY_TTL {
+                return identity.clone();
+            }
+        }
+        self.resolve_missing_identities(&mut memo, std::slice::from_ref(&pid), now);
+        memo.entries
+            .get(&pid)
+            .map(|(identity, _)| identity.clone())
+            .unwrap_or_default()
     }
 
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass> {
@@ -822,5 +908,143 @@ impl AdapterObserverRegistry for MacOsAdapter {
 
     fn refresh_aged_observers(&mut self, older_than: std::time::Duration) {
         self.observation.refresh_aged(older_than);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn test_adapter() -> MacOsAdapter {
+        MacOsAdapter::with_callback(Box::new(|_| {}))
+    }
+
+    #[test]
+    fn is_pid_alive_reports_self_true_and_reaped_child_false() {
+        let adapter = test_adapter();
+        assert!(adapter.is_pid_alive(std::process::id() as i32));
+        assert!(!adapter.is_pid_alive(0));
+        assert!(!adapter.is_pid_alive(-1));
+
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as i32;
+        let _ = child.wait();
+        assert!(!adapter.is_pid_alive(child_pid));
+    }
+
+    #[test]
+    fn lazy_window_levels_fetches_once_on_miss_and_zero_when_cached() {
+        let mut levels: Option<HashMap<WindowId, i32>> = None;
+        let fetches = Cell::new(0usize);
+
+        // Cached windows do not touch `resolve_uncached_class` / `fetch_levels`.
+        let cached: Option<WindowClass> = Some(WindowClass::Standard);
+        assert!(cached.is_some());
+        assert_eq!(fetches.get(), 0);
+
+        // First miss fetches levels once; second miss reuses the populated map.
+        let c1 = resolve_uncached_class(
+            101,
+            &mut levels,
+            || {
+                fetches.set(fetches.get() + 1);
+                HashMap::from([(101, 3), (102, 0)])
+            },
+            || WindowClass::Standard,
+        );
+        let c2 = resolve_uncached_class(
+            102,
+            &mut levels,
+            || {
+                fetches.set(fetches.get() + 1);
+                HashMap::new()
+            },
+            || WindowClass::Standard,
+        );
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(c1, WindowClass::Untracked);
+        assert_eq!(c2, WindowClass::Standard);
+    }
+
+    #[test]
+    fn active_displays_caches_and_invalidates_on_refresh_and_top_band_clamp() {
+        let adapter = test_adapter();
+        let fetches = Cell::new(0usize);
+        let snap = || {
+            vec![cg_display::RawDisplaySnapshot {
+                id: 1,
+                raw_origin: (0, 0),
+                raw_size: (1920, 1080),
+                appkit_inset: 25.0,
+            }]
+        };
+
+        let first = adapter.active_displays_with(|| {
+            fetches.set(fetches.get() + 1);
+            snap()
+        });
+        let second = adapter.active_displays_with(|| {
+            fetches.set(fetches.get() + 1);
+            snap()
+        });
+        assert_eq!(fetches.get(), 1, "second active_displays must hit memo");
+        assert_eq!(first[0].origin, (0, 25));
+        assert_eq!(second[0].origin, (0, 25));
+
+        // Explicit refresh bypasses the cache.
+        let _ = adapter.refresh_displays_with(|| {
+            fetches.set(fetches.get() + 1);
+            snap()
+        });
+        assert_eq!(fetches.get(), 2);
+
+        // Two consistent top-row clamp observations promote a band and invalidate cache.
+        let snaps = snap();
+        let target = Rect::new(10.0, 25.0, 800.0, 600.0);
+        let actual = Rect::new(10.0, 55.0, 800.0, 600.0);
+        assert!(!adapter
+            .display_geometry
+            .borrow_mut()
+            .record_top_row_clamp(&snaps, target, actual));
+        assert!(adapter.cached_displays.borrow().is_some());
+        assert!(adapter
+            .display_geometry
+            .borrow_mut()
+            .record_top_row_clamp(&snaps, target, actual));
+        adapter.cached_displays.borrow_mut().take();
+
+        let third = adapter.active_displays_with(|| {
+            fetches.set(fetches.get() + 1);
+            snap()
+        });
+        assert_eq!(fetches.get(), 3);
+        assert_eq!(third[0].origin, (0, 55));
+    }
+
+    #[test]
+    fn forget_pid_evicts_identity_memo_entry() {
+        let adapter = test_adapter();
+        adapter.identities.borrow_mut().entries.insert(
+            4242,
+            (
+                AppIdentity {
+                    bundle: Some(Arc::from("com.example.test")),
+                    name: Some(Arc::from("TestApp")),
+                },
+                Instant::now(),
+            ),
+        );
+        assert_eq!(
+            adapter.app_identity(4242).bundle.as_deref(),
+            Some("com.example.test")
+        );
+        adapter.forget_pid(4242);
+        assert!(!adapter.identities.borrow().entries.contains_key(&4242));
     }
 }

@@ -191,3 +191,17 @@ fn repeated_topology_sync_settles_into_noop() {
         );
     }
 }
+
+#[test]
+fn heal_topology_refreshes_displays_once_per_sync() {
+    let (mut sm, handle) = common::setup_with_handle(2);
+    sm.on_window_created(300, 42);
+    let before = handle.refresh_displays_calls();
+    handle.set_displays(vec![display(1, (0, 0), (1920, 1080))]);
+    sm.run_topology_sync();
+    assert_eq!(
+        handle.refresh_displays_calls() - before,
+        1,
+        "heal_topology must call refresh_displays once and share the snapshot"
+    );
+}

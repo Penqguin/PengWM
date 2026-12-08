@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use crate::adapter::SpaceDesktopStates;
 use pengwm_core::tree::WindowId;
 
 use super::StateManager;
@@ -66,10 +67,12 @@ impl SpaceGate {
     }
 
     /// Reconcile a fresh detector snapshot against `active_monitors` and report
-    /// displays that entered or left Space limbo.
+    /// displays that entered or left Space limbo. Short-circuits with zero heap
+    /// allocations when `self.limbo` is empty and every reported display is on
+    /// its first desktop.
     fn update(
         &mut self,
-        states: Option<&HashMap<u32, bool>>,
+        states: Option<&SpaceDesktopStates>,
         active_monitors: impl IntoIterator<Item = u32>,
     ) -> SpaceTransition {
         let Some(states) = states else {
@@ -100,11 +103,19 @@ impl SpaceGate {
             log::info!("native-space gate recovered");
         }
 
+        if self.limbo.is_empty() && states.all_on_first_desktop() {
+            return SpaceTransition {
+                entered: Vec::new(),
+                left: Vec::new(),
+                fail_open_reason: None,
+            };
+        }
+
         // Only displays that host a workspace matter. A display missing
         // from the snapshot is allowed (fail open).
         let next: BTreeSet<u32> = active_monitors
             .into_iter()
-            .filter(|monitor| states.get(monitor) == Some(&false))
+            .filter(|&monitor| states.get(monitor) == Some(false))
             .collect();
         let entered = next
             .iter()
@@ -198,8 +209,9 @@ impl StateManager {
             return;
         }
         let states = self.os.displays_on_first_desktop();
-        let active_monitors: Vec<u32> = self.displays.active().keys().copied().collect();
-        let transition = self.space_gate.update(states.as_ref(), active_monitors);
+        let transition = self
+            .space_gate
+            .update(states.as_ref(), self.displays.active().keys().copied());
 
         if !transition.entered.is_empty() {
             self.retain_workspace_pills();
@@ -265,7 +277,6 @@ impl StateManager {
     pub(super) fn window_home_monitor(&self, window_id: WindowId) -> Option<u32> {
         let idx = self
             .find_workspace_of_any(window_id)
-            .or_else(|| self.workspaces.iter().position(|ws| ws.is_popup(window_id)))
             .or_else(|| self.store.parked_idx(window_id))?;
         self.workspaces.get(idx).map(|ws| ws.monitor_id)
     }
@@ -307,8 +318,7 @@ impl StateManager {
                     return DeferredHideDisposition::Keep;
                 }
                 let member = pengwm_core::workspace::position_of_member(workspaces, window_id)
-                    == Some(workspace_idx)
-                    || ws.is_popup(window_id);
+                    == Some(workspace_idx);
                 if !member {
                     return DeferredHideDisposition::Drop;
                 }
@@ -348,7 +358,7 @@ mod tests {
     #[test]
     fn update_tracks_entered_left_and_fails_open_on_none() {
         let mut gate = SpaceGate::default();
-        let snap1 = HashMap::from([(1u32, false), (2u32, true)]);
+        let snap1: SpaceDesktopStates = [(1u32, false), (2u32, true)].into_iter().collect();
         let tr1 = gate.update(Some(&snap1), [1u32, 2u32]);
         assert_eq!(tr1.entered, vec![1]);
         assert!(tr1.left.is_empty());
@@ -383,5 +393,18 @@ mod tests {
         // Only window 11 should remain queued.
         let second = gate.take_ready_deferred_hides(|_, _, _| DeferredHideDisposition::Hide);
         assert_eq!(second, BTreeMap::from([(2usize, vec![11u64])]));
+    }
+
+    #[test]
+    fn update_fast_path_when_no_limbo_and_all_on_first_desktop() {
+        let mut gate = SpaceGate::default();
+        let snap: SpaceDesktopStates = [(1u32, true), (2u32, true)].into_iter().collect();
+        let tr = gate.update(Some(&snap), [1u32, 2u32]);
+        assert!(tr.entered.is_empty());
+        assert!(tr.left.is_empty());
+        assert_eq!(tr.entered.capacity(), 0);
+        assert_eq!(tr.left.capacity(), 0);
+        assert!(tr.fail_open_reason.is_none());
+        assert!(!gate.has_gated_displays());
     }
 }

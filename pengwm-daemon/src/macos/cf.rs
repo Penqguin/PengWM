@@ -47,7 +47,6 @@ use accessibility_sys::{AXObserverRef, AXUIElementRef, AXValueRef};
 /// holds; `release`/`retain` go through the `CFTypeRef` cast.
 pub trait CFPtr: Copy {
     fn as_cf_type(self) -> CFTypeRef;
-    fn from_null() -> Self;
     fn is_null(self) -> bool;
 }
 
@@ -56,9 +55,6 @@ macro_rules! impl_cf_ptr {
         impl CFPtr for $ty {
             fn as_cf_type(self) -> CFTypeRef {
                 self as CFTypeRef
-            }
-            fn from_null() -> Self {
-                std::ptr::null_mut()
             }
             fn is_null(self) -> bool {
                 self.is_null()
@@ -72,9 +68,6 @@ macro_rules! impl_cf_const_ptr {
         impl CFPtr for $ty {
             fn as_cf_type(self) -> CFTypeRef {
                 self as CFTypeRef
-            }
-            fn from_null() -> Self {
-                std::ptr::null()
             }
             fn is_null(self) -> bool {
                 self.is_null()
@@ -139,16 +132,10 @@ impl<P: CFPtr> CFRef<P> {
         self.ptr
     }
 
-    /// True when two refs point at the same CF object (`CFEqual` by
-    /// pointer is the identity AX elements are keyed by in caches).
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        self.ptr.as_cf_type() == other.ptr.as_cf_type()
-    }
-
     /// Give up ownership without releasing — the object now belongs to
     /// whatever consumes the raw pointer. Deliberate-leak escape hatch:
     /// every use should come with a comment saying who releases instead.
-    pub fn into_raw(self) -> P {
+    fn into_raw(self) -> P {
         let ptr = self.ptr;
         std::mem::forget(self);
         ptr
@@ -191,6 +178,35 @@ pub fn cf_string_from_str(s: &str) -> Option<CFRef<CFStringRef>> {
         )
     };
     unsafe { CFRef::from_create(ptr) }
+}
+
+/// Read a borrowed `CFStringRef` as UTF-8 without heap allocation when it
+/// fits in `buf` (or exposes a fast C-string pointer).
+///
+/// # Safety
+/// `s` must be null or a valid `CFStringRef`.
+pub unsafe fn cf_string_as_utf8(s: CFStringRef, buf: &mut [u8]) -> Option<&str> {
+    if s.is_null() {
+        return None;
+    }
+    let c_ptr = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
+    if !c_ptr.is_null() {
+        return std::ffi::CStr::from_ptr(c_ptr).to_str().ok();
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    if CFStringGetCString(
+        s,
+        buf.as_mut_ptr().cast(),
+        buf.len() as core_foundation_sys::base::CFIndex,
+        kCFStringEncodingUTF8,
+    ) != 0
+    {
+        std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_str().ok()
+    } else {
+        None
+    }
 }
 
 /// Read a borrowed `CFStringRef` as an owned Rust `String`. Returns `None` if
@@ -574,9 +590,6 @@ mod tests {
         fn as_cf_type(self) -> CFTypeRef {
             self.0 as CFTypeRef
         }
-        fn from_null() -> Self {
-            FakePtr(std::ptr::null_mut())
-        }
         fn is_null(self) -> bool {
             self.0.is_null()
         }
@@ -584,9 +597,10 @@ mod tests {
 
     #[test]
     fn null_create_yields_none() {
-        let r: Option<CFRef<FakePtr>> = unsafe { CFRef::from_create(FakePtr::from_null()) };
+        let r: Option<CFRef<FakePtr>> =
+            unsafe { CFRef::from_create(FakePtr(std::ptr::null_mut())) };
         assert!(r.is_none());
-        let r: Option<CFRef<FakePtr>> = unsafe { CFRef::from_get(FakePtr::from_null()) };
+        let r: Option<CFRef<FakePtr>> = unsafe { CFRef::from_get(FakePtr(std::ptr::null_mut())) };
         assert!(r.is_none());
     }
 

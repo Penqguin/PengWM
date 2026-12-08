@@ -1,12 +1,12 @@
 pub mod keybinds;
 pub mod loader;
-pub mod watcher;
+pub(crate) mod watcher;
 
-pub use pengwm_core::config::config_file_path;
-use serde::{Deserialize, Serialize};
+pub(crate) use pengwm_core::config::config_file_path;
+use serde::Deserialize;
 
 /// Where hidden windows are parked when a workspace is not visible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenStrategy {
     /// Bottom-right 1×1 clamped to a dark title-bar strip (daemon-down escape hatch).
@@ -22,7 +22,7 @@ pub enum HiddenStrategy {
 /// remembered (or next-with-capacity) workspace. `tile` is the legacy
 /// behavior: the tree keeps the window and macOS refuses its geometry
 /// writes (absorbed by the pin backoff).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FullscreenStrategy {
     /// Leave the tree while fullscreen; reveal back on unfullscreen.
@@ -32,7 +32,7 @@ pub enum FullscreenStrategy {
     Tile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum NewWindowPlacement {
     #[default]
@@ -41,7 +41,7 @@ pub enum NewWindowPlacement {
 }
 
 /// Window lifecycle / visibility settings scoped under `[windows]` in TOML.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct WindowsConfig {
     #[serde(default)]
     pub new_window_placement: NewWindowPlacement,
@@ -73,16 +73,6 @@ pub struct WindowsConfig {
     /// subrole-only classification.
     #[serde(default = "default_true")]
     pub float_level_overlays: bool,
-}
-
-impl WindowsConfig {
-    #[cfg(test)]
-    pub fn with_float_apps(apps: Vec<String>) -> Self {
-        Self {
-            float_apps: apps,
-            ..Self::default()
-        }
-    }
 }
 
 fn default_float_apps() -> Vec<String> {
@@ -174,7 +164,7 @@ fn default_magnify_ratio() -> f64 {
     pengwm_core::workspace::MAGNIFY_RATIO_DEFAULT
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_gap")]
     pub gap_outer: i32,
@@ -222,7 +212,7 @@ pub struct Settings {
 /// One named workspace and the apps (by bundle id or app name) whose windows
 /// should be routed into it. `apps` is matched case-insensitively against each
 /// app's bundle id, falling back to its display name.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct WorkspaceEntry {
     pub name: String,
     #[serde(default)]
@@ -238,7 +228,7 @@ pub struct WorkspaceEntry {
 }
 
 /// Monitor affinity for a workspace — numeric id or display name.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum MonitorRef {
     Index(u32),
@@ -355,7 +345,7 @@ pub fn default_workspaces() -> Vec<WorkspaceEntry> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MenubarConfig {
     /// Whether the daemon displays the in-process status-bar icon (whose
     /// menu lists workspaces and the app names inside them).

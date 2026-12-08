@@ -268,10 +268,10 @@ fn split_command_pends_direction_for_next_window() {
         Some(rtx),
     );
     sm.on_window_created(200, 42);
-    assert_eq!(
-        sm.workspaces[0].focused_split_direction(),
-        Some(SplitDirection::Horizontal),
-        "split issued on a focused window becomes the next window's parent direction"
+    let rects = sm.workspaces[0].layout(sm.gap_inner, sm.gap_outer);
+    assert!(
+        rects[&100].y < rects[&200].y && (rects[&100].x - rects[&200].x).abs() < 1.0,
+        "split issued on a focused window becomes the next window's parent direction: {rects:?}"
     );
 }
 

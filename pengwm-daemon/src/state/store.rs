@@ -228,10 +228,12 @@ impl WindowStore {
         &self.window_pids
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.window_pids.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.window_pids.is_empty()
     }
@@ -461,11 +463,6 @@ impl WindowStore {
         } else {
             false
         }
-    }
-
-    /// Every tracked window id — the hidden reconcile's read set.
-    pub fn tracked_window_ids(&self) -> Vec<WindowId> {
-        self.window_pids.keys().copied().collect()
     }
 
     /// Compute the two reconcile sets without mutating anything. The caller is

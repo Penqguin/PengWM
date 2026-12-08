@@ -330,7 +330,7 @@ mod tests {
         let tap = start(
             tx,
             Arc::new(Mutex::new(KeyDispatcher::new(
-                KeybindConfig::new(),
+                KeybindConfig::default(),
                 PrefixConfig::default(),
             ))),
         )

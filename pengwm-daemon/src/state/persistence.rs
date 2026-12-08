@@ -346,8 +346,10 @@ impl StateManager {
             return;
         };
         let bundle = match known {
-            Some((known_pid, identity)) if known_pid == pid => identity.bundle.clone(),
-            _ => self.app_identity(pid).bundle,
+            Some((known_pid, identity)) if known_pid == pid => {
+                identity.bundle.as_deref().map(str::to_owned)
+            }
+            _ => self.app_identity(pid).bundle.as_deref().map(str::to_owned),
         };
         let title = self.os.window_title(window_id);
         let pending = self.workspaces[idx].pending_window(window_id);

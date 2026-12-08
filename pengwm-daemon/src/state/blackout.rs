@@ -156,8 +156,10 @@ impl StateManager {
     /// always on wake commit).
     fn heal_topology(&mut self, mode: TopologyHealMode, now: Instant) -> Option<Vec<usize>> {
         let previous: Vec<_> = self.workspaces.iter().map(|ws| ws.monitor_id).collect();
-        let mut sync = self.displays.sync(&mut self.workspaces, &*self.os);
-        if let Some(target) = self.relocate_detached_overflow(&previous) {
+        let displays = self.os.refresh_displays();
+        let primary = self.os.primary_display_id();
+        let mut sync = self.displays.sync(&mut self.workspaces, &displays, primary);
+        if let Some(target) = self.relocate_detached_overflow(&previous, &displays, primary) {
             if !sync.relayout.contains(&target) {
                 sync.relayout.push(target);
             }
@@ -248,7 +250,7 @@ impl StateManager {
         let _ = self.heal_topology(TopologyHealMode::WakeCommit, now);
         self.last_window_sweep = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
         self.refresh_os_focus_baseline();
-        self.discover_listed_windows(&pids, polled, "wake resync");
+        self.discover_listed_windows(polled, "wake resync");
 
         let visible: Vec<usize> = self.displays.active().values().copied().collect();
         for idx in visible {

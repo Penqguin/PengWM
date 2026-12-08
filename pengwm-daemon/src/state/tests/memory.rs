@@ -115,6 +115,26 @@ fn dead_pid_sweep_runs_the_termination_funnel() {
 }
 
 #[test]
+fn dead_pid_sweep_queries_only_suspect_pids() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_running_app(99); // alive and running, but never observed or tracked
+    sm.on_window_created(100, 42);
+    handle.simulate_missed_termination(42);
+
+    handle.clear_pid_liveness_checks();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+
+    let checked = handle.pid_liveness_checks();
+    assert!(checked.contains(&42), "suspect pid 42 must be checked");
+    assert!(
+        !checked.contains(&99),
+        "unrelated running pid 99 must not be queried: {checked:?}"
+    );
+    assert!(!sm.store.contains(100));
+}
+
+#[test]
 fn dead_pid_sweep_detaches_the_stranded_observer() {
     // An observer-only pid (attached at bootstrap, no windows) whose app
     // died without notifying: the observer — AXObserverRef + app element +

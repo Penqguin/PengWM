@@ -103,11 +103,6 @@ impl Workspace {
         }
     }
 
-    /// Global-coordinate origin of the monitor this workspace tiles on.
-    pub fn set_monitor_origin(&mut self, origin: (i32, i32)) {
-        self.monitor_origin = origin;
-    }
-
     pub fn monitor_origin(&self) -> (i32, i32) {
         self.monitor_origin
     }

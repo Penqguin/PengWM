@@ -19,8 +19,14 @@ fn add_second_window_different_dir() {
 
     assert_eq!(ws.window_count(), 2);
     let parent_id = ws.arena.get(a).unwrap().parent.unwrap();
-    assert!(ws.arena.is_leaf(a));
-    assert!(ws.arena.is_leaf(b));
+    assert!(matches!(
+        ws.arena.get(a).unwrap().data,
+        NodeData::Window { .. }
+    ));
+    assert!(matches!(
+        ws.arena.get(b).unwrap().data,
+        NodeData::Window { .. }
+    ));
     assert_eq!(ws.arena.get(parent_id).unwrap().children.len(), 2);
 }
 

@@ -40,53 +40,21 @@ fn main() {
 }
 
 fn crate_ns_screens() {
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject, NSObject};
-    objc2::rc::autoreleasepool(|_| {
-        let cls = match AnyClass::get(c"NSScreen") {
-            Some(c) => c,
-            None => {
-                println!("NSScreen class not found?!");
-                return;
-            }
-        };
-        unsafe {
-            let screens: *mut NSObject = msg_send![cls, screens];
-            if screens.is_null() {
-                println!("NSScreen.screens returned nil — AppKit not initialized?");
-                return;
-            }
-            let keys: usize = 0;
-            let _ = keys;
-            let count: usize = msg_send![&*screens, count];
-            for i in 0..count {
-                let screen: *mut AnyObject = msg_send![&*screens, objectAtIndex: i];
-                if screen.is_null() {
-                    continue;
-                }
-                let desc: *mut AnyObject = msg_send![&*screen, deviceDescription];
-                if desc.is_null() {
-                    continue;
-                }
-                let key = objc2_foundation::NSString::from_str("NSScreenNumber");
-                let value: Option<objc2::rc::Retained<objc2_foundation::NSNumber>> =
-                    msg_send![desc, objectForKey: &*key];
-                let Some(num) = value else {
-                    println!("screen #{i}: no NSScreenNumber");
-                    continue;
-                };
-                let display_id: u32 = msg_send![&num, unsignedIntValue];
-                let frame: objc2_foundation::NSRect = msg_send![&*screen, frame];
-                let visible: objc2_foundation::NSRect = msg_send![&*screen, visibleFrame];
-                println!(
-                    "screen #{i} (NSScreenNumber {}): frame origin=({:?}) size=({:?})  visibleFrame origin=({:?}) size=({:?})",
-                    display_id,
-                    (frame.origin.x, frame.origin.y),
-                    (frame.size.width, frame.size.height),
-                    (visible.origin.x, visible.origin.y),
-                    (visible.size.width, visible.size.height)
-                );
-            }
-        }
-    });
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        println!("not on main thread — NSScreen unavailable");
+        return;
+    };
+    for (i, screen) in pengwm_daemon::macos::ns_workspace::screen_geometries_on_main(mtm)
+        .into_iter()
+        .enumerate()
+    {
+        println!(
+            "screen #{i} (NSScreenNumber {}): frame origin=({:?}) size=({:?})  visibleFrame origin=({:?}) size=({:?})",
+            screen.display_id,
+            (screen.frame.origin.x, screen.frame.origin.y),
+            (screen.frame.size.width, screen.frame.size.height),
+            (screen.visible_frame.origin.x, screen.visible_frame.origin.y),
+            (screen.visible_frame.size.width, screen.visible_frame.size.height)
+        );
+    }
 }
