@@ -49,7 +49,7 @@ mod imp {
 
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2::runtime::NSObjectProtocol;
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSBezierPath,
@@ -387,12 +387,26 @@ mod imp {
         (window, pill_view, label)
     }
 
-    struct DrainState {
-        slot: HudSlotRef,
-        panels: HudPanels,
-        applied: Option<Vec<PillCard>>,
-        geometry: Vec<(u32, NSRect)>,
-        expire_timer: Option<Retained<NSTimer>>,
+    pub(super) struct DrainState {
+        pub(super) slot: HudSlotRef,
+        pub(super) panels: HudPanels,
+        pub(super) applied: Option<Vec<PillCard>>,
+        pub(super) geometry: Vec<(u32, NSRect)>,
+        pub(super) expire_timer: Option<Retained<NSTimer>>,
+        pub(super) screen_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    }
+
+    impl Drop for DrainState {
+        fn drop(&mut self) {
+            objc2::rc::autoreleasepool(|_| {
+                if let Some(observer) = self.screen_observer.take() {
+                    unsafe {
+                        NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref());
+                    }
+                }
+                hide_and_clear(self);
+            });
+        }
     }
 
     thread_local! {
@@ -498,7 +512,11 @@ mod imp {
             return;
         };
 
-        let observer = unsafe {
+        // Drop any prior DrainState before registering a new observer so
+        // double-init never leaks or double-subscribes.
+        stop_main_thread_drain();
+
+        let observer = objc2::rc::autoreleasepool(|_| unsafe {
             let block = RcBlock::new(|_note: core::ptr::NonNull<NSNotification>| {
                 notify_main_thread();
             });
@@ -508,9 +526,7 @@ mod imp {
                 None,
                 &block,
             )
-        };
-        // Lives for the entire process alongside NSApplication / NSStatusItem.
-        std::mem::forget(observer);
+        });
 
         DRAIN.with(|cell| {
             *cell.borrow_mut() = Some(DrainState {
@@ -519,15 +535,23 @@ mod imp {
                 applied: None,
                 geometry: Vec::new(),
                 expire_timer: None,
+                screen_observer: Some(observer),
             });
         });
 
         drain_main_thread();
     }
+
+    /// Tear down main-thread HUD draining, unregistering its notification
+    /// observer, invalidating any expiry timer, and hiding panels.
+    pub fn stop_main_thread_drain() {
+        let old = DRAIN.with(|cell| cell.borrow_mut().take());
+        drop(old);
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{notify_main_thread, start_main_thread_drain};
+pub use imp::{notify_main_thread, start_main_thread_drain, stop_main_thread_drain};
 
 #[cfg(test)]
 #[path = "tests/hud.rs"]

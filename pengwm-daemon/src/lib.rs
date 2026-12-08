@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod adapter_macos;
 #[cfg(test)]
 mod adapter_test;
+pub mod child_reaper;
 pub mod config;
 pub mod event_loop;
 pub mod ipc_server;

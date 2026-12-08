@@ -118,7 +118,7 @@ pub struct StateManager {
     focus: focus::FocusState,
     /// Spawned autostart child handles reaped non-blockingly via `try_wait` on
     /// the 2 s sweep (zero reaper threads).
-    autostart_children: Vec<std::process::Child>,
+    autostart_children: crate::child_reaper::ChildReaper,
 }
 
 use crate::adapter::AppIdentity;
@@ -192,11 +192,13 @@ impl StateManager {
         set_popup_ratio(&mut workspaces, settings.windows.popup_ratio);
         set_magnify_ratio(&mut workspaces, settings.windows.magnify_ratio);
 
-        let autostart_children = if !use_session && !cfg!(test) {
-            crate::state::bootstrap::maybe_autostart(&entries, use_session)
-        } else {
-            Vec::new()
-        };
+        let mut autostart_children = crate::child_reaper::ChildReaper::new();
+        if !use_session && !cfg!(test) {
+            autostart_children.track_many(crate::state::bootstrap::maybe_autostart(
+                &entries,
+                use_session,
+            ));
+        }
 
         let mut boot_pids = os.running_app_pids();
         if let Some(session) = maybe_session.as_ref() {

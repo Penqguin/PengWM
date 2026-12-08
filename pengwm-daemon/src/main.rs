@@ -81,16 +81,22 @@ mod macos_main {
         event_tx_slot: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     }
 
+    /// Field order is drop order: unregister all event producers before
+    /// tearing down `event_loop` (matching `DaemonRuntime::shutdown`).
     struct ActivatedDaemon {
-        event_loop: EventLoop,
-        event_tap: Option<macos::event_tap::EventTap>,
+        display_hotplug: macos::cg_display::DisplayHotplugGuard,
+        workspace_observer: macos::ns_workspace::WorkspaceObserverGuard,
         click_tap: Option<macos::event_tap::ClickTap>,
+        event_tap: Option<macos::event_tap::EventTap>,
+        event_loop: EventLoop,
     }
 
     struct DaemonRuntime {
         event_loop: Option<EventLoop>,
         event_tap: Option<macos::event_tap::EventTap>,
         click_tap: Option<macos::event_tap::ClickTap>,
+        workspace_observer: Option<macos::ns_workspace::WorkspaceObserverGuard>,
+        display_hotplug: Option<macos::cg_display::DisplayHotplugGuard>,
         drain_timer: Option<Retained<NSTimer>>,
         trust_timer: Option<Retained<NSTimer>>,
         pending: Option<PendingActivation>,
@@ -108,9 +114,12 @@ mod macos_main {
                 t.invalidate();
             }
             self.pending = None;
+            self.display_hotplug = None;
+            self.workspace_observer = None;
             self.click_tap = None;
             self.event_tap = None;
             self.event_loop = None;
+            hud::stop_main_thread_drain();
             stop_ns_application(mtm);
         }
     }
@@ -179,7 +188,7 @@ mod macos_main {
         *event_tx_slot.lock().unwrap() = Some(tx.clone());
 
         eprintln!("Attaching app lifecycle observers…");
-        macos::ns_workspace::observe(tx.clone());
+        let workspace_observer = macos::ns_workspace::observe(tx.clone());
 
         eprintln!("Initializing event loop and state…");
         let (mut event_loop, tx) =
@@ -194,7 +203,7 @@ mod macos_main {
         let click_tap = macos::event_tap::start_click_observer(tx.clone());
 
         eprintln!("Registering display hotplug callback…");
-        macos::cg_display::register_hotplug_callback(tx.clone());
+        let display_hotplug = macos::cg_display::register_hotplug_callback(tx.clone());
 
         eprintln!("Starting IPC server…");
         if let Some(ipc) = ipc_server::IpcServer::start_on_run_loop(tx) {
@@ -205,6 +214,8 @@ mod macos_main {
             event_loop,
             event_tap,
             click_tap,
+            workspace_observer,
+            display_hotplug,
         })
     }
 
@@ -226,6 +237,8 @@ mod macos_main {
         rt.event_loop = Some(activated.event_loop);
         rt.event_tap = activated.event_tap;
         rt.click_tap = activated.click_tap;
+        rt.workspace_observer = Some(activated.workspace_observer);
+        rt.display_hotplug = Some(activated.display_hotplug);
 
         let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
             step_daemon_loop();
@@ -277,6 +290,7 @@ mod macos_main {
                 return;
             };
             macos::menubar::tick_update_check();
+            pengwm_daemon::child_reaper::reap_exited();
             DAEMON_LOOP.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {
                     return;
@@ -388,6 +402,7 @@ mod macos_main {
                     }
                     if last_poll.elapsed() >= Duration::from_secs(1) {
                         last_poll = Instant::now();
+                        pengwm_daemon::child_reaper::reap_exited();
                         if macos::ax_element::is_process_trusted() {
                             eprintln!("\n✓ Permission granted. Starting PengWM…");
                             return Some(false);
@@ -488,6 +503,8 @@ mod macos_main {
                 event_loop: None,
                 event_tap: None,
                 click_tap: None,
+                workspace_observer: None,
+                display_hotplug: None,
                 drain_timer: None,
                 trust_timer: None,
                 pending: Some(PendingActivation {
@@ -532,13 +549,12 @@ mod macos_main {
         app.run();
 
         objc2::rc::autoreleasepool(|_| {
-            DAEMON_LOOP.with(|cell| {
-                if let Some(mut rt) = cell.borrow_mut().take() {
-                    if !rt.stopping {
-                        rt.shutdown(mtm);
-                    }
+            let runtime = DAEMON_LOOP.with(|cell| cell.borrow_mut().take());
+            if let Some(mut rt) = runtime {
+                if !rt.stopping {
+                    rt.shutdown(mtm);
                 }
-            });
+            }
         });
     }
 }

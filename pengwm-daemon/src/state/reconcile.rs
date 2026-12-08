@@ -313,20 +313,11 @@ impl StateManager {
         }
     }
 
-    /// Reap any exited autostart child processes without blocking thread 0.
+    /// Reap any exited autostart and detached child processes without blocking
+    /// thread 0.
     pub(super) fn reap_autostart_children(&mut self) {
-        self.autostart_children
-            .retain_mut(|child| match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    log::debug!("Autostart child {} exited ({})", child.id(), status);
-                    false
-                }
-                Err(e) => {
-                    log::debug!("Autostart child {} try_wait failed: {}", child.id(), e);
-                    false
-                }
-            });
+        self.autostart_children.reap_exited();
+        crate::child_reaper::reap_exited();
     }
 
     #[cfg(test)]
@@ -336,7 +327,7 @@ impl StateManager {
 
     #[cfg(test)]
     pub(super) fn push_autostart_child_for_test(&mut self, child: std::process::Child) {
-        self.autostart_children.push(child);
+        self.autostart_children.track(child);
     }
 
     #[cfg(test)]

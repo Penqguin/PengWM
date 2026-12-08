@@ -14,6 +14,11 @@ use pengwm_daemon::state::StateManager;
 use pengwm_daemon::ui::UiHandle;
 use std::sync::mpsc;
 
+fn current_displays() -> Vec<pengwm_daemon::adapter::DisplayInfo> {
+    pengwm_daemon::macos::cg_display::DisplayGeometryTracker::new()
+        .resolve(&pengwm_daemon::macos::cg_display::raw_display_snapshots())
+}
+
 fn all_running_pids() -> Vec<i32> {
     let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if bytes <= 0 {
@@ -278,7 +283,7 @@ fn monitor_hardware(
                 "first":s.first_user_space,"allowed":s.on_first_desktop()})
             })
             .collect();
-        let displays: Vec<_> = pengwm_daemon::macos::cg_display::active_displays()
+        let displays: Vec<_> = current_displays()
             .iter()
             .map(|d| json!({"id":d.id,"origin":d.origin,"size":d.size}))
             .collect();
@@ -410,7 +415,7 @@ name = "Fixture C"
         std::fs::remove_dir_all(root).unwrap();
         return;
     }
-    let physical_displays = pengwm_daemon::macos::cg_display::active_displays();
+    let physical_displays = current_displays();
     if physical_displays.len() > 1 {
         use pengwm_core::tree::Direction;
         let focus_adapter = MacOsAdapter::with_callback(Box::new(|_| {}));
@@ -454,7 +459,7 @@ name = "Fixture C"
         second.iter().map(|ws| ws.window_count).collect::<Vec<_>>(),
         [1, 2, 0]
     );
-    let display = pengwm_daemon::macos::cg_display::active_displays()
+    let display = current_displays()
         .into_iter()
         .find(|display| display.id == second[1].monitor_id)
         .unwrap();

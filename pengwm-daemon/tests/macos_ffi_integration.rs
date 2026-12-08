@@ -15,6 +15,10 @@ use pengwm_daemon::macos::ax_observer::WindowObservation;
 use pengwm_daemon::macos::cf::CFRef;
 use pengwm_daemon::macos::cg_display;
 
+fn current_displays() -> Vec<pengwm_daemon::adapter::DisplayInfo> {
+    cg_display::DisplayGeometryTracker::new().resolve(&cg_display::raw_display_snapshots())
+}
+
 fn test_dispatcher() -> Arc<Mutex<KeyDispatcher>> {
     Arc::new(Mutex::new(KeyDispatcher::new(
         KeybindConfig::default(),
@@ -28,7 +32,7 @@ fn macos_ffi_integration() {
     let (_event_loop, _tx) = EventLoop::new(Settings::default(), test_dispatcher());
 
     // 1. Query active displays
-    let displays = cg_display::active_displays();
+    let displays = current_displays();
     assert!(
         !displays.is_empty(),
         "at least one display should be active"
@@ -182,7 +186,7 @@ fn display_info_primary_exists() {
 
 #[test]
 fn active_displays_non_empty() {
-    let displays = cg_display::active_displays();
+    let displays = current_displays();
     assert!(!displays.is_empty());
     for d in &displays {
         assert!(d.id > 0, "display id should be non-zero");
@@ -201,7 +205,7 @@ fn native_space_snapshot_matches_active_displays() {
         !states.is_empty(),
         "a GUI session has at least one managed display"
     );
-    let displays = cg_display::active_displays();
+    let displays = current_displays();
     for state in &states {
         assert!(
             displays.iter().any(|d| d.id == state.display_id),

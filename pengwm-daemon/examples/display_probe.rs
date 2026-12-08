@@ -1,11 +1,11 @@
 //! Display-geometry probe (diagnostic tool, read-only). Prints, for every
-//! live display: the daemon's own `active_displays()` view (inset-clamped
+//! live display: the daemon's resolved display view (inset-clamped
 //! AX space), the raw CG bounds, the AppKit `NSScreen` frames, and the
 //! per-display top insets the WM folds into tiling. Run from the repo root:
 //! `cargo run -p pengwm-daemon --example display_probe`
 
 use pengwm_daemon::macos::cg_display::{
-    active_displays, primary_display_id, raw_display_snapshots,
+    primary_display_id, raw_display_snapshots, DisplayGeometryTracker,
 };
 
 fn main() {
@@ -20,7 +20,7 @@ fn main() {
     }
 
     println!("---- daemon view (inset-clamped AX space) ----");
-    for info in active_displays() {
+    for info in DisplayGeometryTracker::new().resolve(&snapshots) {
         println!(
             "active_display id={}: origin={:?} size={:?}",
             info.id, info.origin, info.size

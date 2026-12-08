@@ -296,10 +296,6 @@ pub fn raw_display_snapshots() -> Vec<RawDisplaySnapshot> {
         .collect()
 }
 
-pub fn active_displays() -> Vec<DisplayInfo> {
-    DisplayGeometryTracker::new().resolve(&raw_display_snapshots())
-}
-
 pub fn primary_display_id() -> u32 {
     unsafe { CGMainDisplayID() }
 }
@@ -342,12 +338,53 @@ const kCGDisplayRemoveFlag: CGDisplayChangeFlags = 1 << 1;
 #[allow(non_upper_case_globals)]
 const kCGDisplaySetModeFlag: CGDisplayChangeFlags = 1 << 3;
 
-pub fn register_hotplug_callback(event_tx: mpsc::SyncSender<DaemonEvent>) {
-    let ctx = Box::into_raw(Box::new(event_tx)) as *mut c_void;
+/// Keeps the registered CoreGraphics display reconfiguration callback alive
+/// and unregisters it before freeing the sender context on drop.
+///
+/// Must be registered and dropped on thread 0 (where CoreGraphics delivers
+/// `CGDisplayReconfigurationCallBack` on the main `CFRunLoop`), so `Drop`
+/// cannot race an in-flight callback.
+#[must_use = "dropping the guard unregisters the display hotplug callback"]
+pub struct DisplayHotplugGuard {
+    ctx: *mut mpsc::SyncSender<DaemonEvent>,
+}
 
-    unsafe {
-        CGDisplayRegisterReconfigurationCallback(Some(hotplug_callback), ctx);
+impl Drop for DisplayHotplugGuard {
+    fn drop(&mut self) {
+        if self.ctx.is_null() {
+            return;
+        }
+        unsafe {
+            let err =
+                CGDisplayRemoveReconfigurationCallback(Some(hotplug_callback), self.ctx.cast());
+            if err == 0 {
+                drop(Box::from_raw(self.ctx));
+            } else {
+                // Keep the boxed sender alive rather than risking a UAF if
+                // CoreGraphics still holds `(hotplug_callback, self.ctx)`.
+                log::warn!(
+                    "CGDisplayRemoveReconfigurationCallback returned CGError {err}; leaking sender context to avoid UAF"
+                );
+            }
+        }
     }
+}
+
+pub fn register_hotplug_callback(event_tx: mpsc::SyncSender<DaemonEvent>) -> DisplayHotplugGuard {
+    let ctx = Box::into_raw(Box::new(event_tx));
+
+    let err =
+        unsafe { CGDisplayRegisterReconfigurationCallback(Some(hotplug_callback), ctx.cast()) };
+    if err != 0 {
+        log::warn!("CGDisplayRegisterReconfigurationCallback returned CGError {err}");
+        unsafe {
+            drop(Box::from_raw(ctx));
+        }
+        return DisplayHotplugGuard {
+            ctx: std::ptr::null_mut(),
+        };
+    }
+    DisplayHotplugGuard { ctx }
 }
 
 /// Force AppKit's cached screen list to re-derive from the window server.
@@ -376,7 +413,11 @@ extern "C" {
     fn CGDisplayRegisterReconfigurationCallback(
         callback: Option<CGDisplayReconfigurationCallBack>,
         refcon: *mut c_void,
-    );
+    ) -> CGError;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: Option<CGDisplayReconfigurationCallBack>,
+        refcon: *mut c_void,
+    ) -> CGError;
 }
 
 unsafe extern "C" fn hotplug_callback(

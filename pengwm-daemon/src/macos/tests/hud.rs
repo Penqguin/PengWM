@@ -83,3 +83,53 @@ mod reconnect_tests {
         assert!(slot.visible_cards(now).is_none());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod observer_tests {
+    use super::super::imp::*;
+    use super::super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn stop_main_thread_drain_is_idempotent() {
+        stop_main_thread_drain();
+        stop_main_thread_drain();
+    }
+
+    #[test]
+    fn drain_state_drop_removes_screen_observer() {
+        objc2::rc::autoreleasepool(|_| {
+            let sentinel = Arc::new(());
+            let weak = Arc::downgrade(&sentinel);
+            let observer = unsafe {
+                let captured = Arc::clone(&sentinel);
+                let block = block2::RcBlock::new(
+                    move |_note: core::ptr::NonNull<objc2_foundation::NSNotification>| {
+                        let _keep = &captured;
+                    },
+                );
+                let name =
+                    objc2_foundation::NSString::from_str("PengwmTestHudScreenObserverNotification");
+                objc2_foundation::NSNotificationCenter::defaultCenter()
+                    .addObserverForName_object_queue_usingBlock(Some(&name), None, None, &block)
+            };
+            drop(sentinel);
+            assert_eq!(weak.strong_count(), 1);
+
+            let state = DrainState {
+                slot: Arc::new(Mutex::new(HudSlot::Hide)),
+                panels: HudPanels::new(),
+                applied: None,
+                geometry: Vec::new(),
+                expire_timer: None,
+                screen_observer: Some(observer),
+            };
+            drop(state);
+            assert_eq!(
+                weak.strong_count(),
+                0,
+                "dropping DrainState must remove and release the notification observer"
+            );
+        });
+    }
+}

@@ -28,9 +28,15 @@ fn primary_display_id_function_exists() {
 }
 
 #[test]
-fn active_displays_function_exists() {
-    fn _type_check(_f: fn() -> Vec<DisplayInfo>) {}
-    _type_check(active_displays);
+fn register_hotplug_callback_guard_unregisters_on_drop() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let guard = register_hotplug_callback(tx);
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    drop(guard);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
 }
 
 #[test]

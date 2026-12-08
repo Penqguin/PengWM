@@ -10,8 +10,23 @@ fn process_identifier_constant() {
 
 #[test]
 fn observe_function_signature() {
-    fn _type_check(_f: fn(mpsc::SyncSender<DaemonEvent>)) {}
+    fn _type_check(_f: fn(mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuard) {}
     _type_check(observe);
+}
+
+#[test]
+fn observe_guard_unregisters_observers_and_drops_sender() {
+    objc2::rc::autoreleasepool(|_| {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let guard = observe(tx);
+        assert_eq!(guard.observers.len(), 6);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(guard);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    });
 }
 
 #[test]

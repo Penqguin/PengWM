@@ -56,11 +56,12 @@ define_class!(
         #[unsafe(method(openAccessibility:))]
         fn open_accessibility(&self, _sender: &NSMenuItem) {
             log::info!("menubar opening System Settings → Accessibility");
-            if let Err(e) = std::process::Command::new("/usr/bin/open")
+            match std::process::Command::new("/usr/bin/open")
                 .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                 .spawn()
             {
-                log::warn!("opening Accessibility settings failed: {e}");
+                Ok(child) => crate::child_reaper::track(child),
+                Err(e) => log::warn!("opening Accessibility settings failed: {e}"),
             }
         }
 
@@ -73,14 +74,15 @@ define_class!(
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "pengwm".to_string());
             log::info!("menubar launching {bin} update --yes");
-            let child = std::process::Command::new(bin)
+            match std::process::Command::new(bin)
                 .args(["update", "--yes"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
-            if let Err(e) = child {
-                log::warn!("launching pengwm update failed: {e}");
+                .spawn()
+            {
+                Ok(child) => crate::child_reaper::track(child),
+                Err(e) => log::warn!("launching pengwm update failed: {e}"),
             }
         }
 

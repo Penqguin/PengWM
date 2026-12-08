@@ -55,7 +55,7 @@ trait TapContext {
 struct TapHandle<C> {
     tap: CFRef<CFMachPortRef>,
     source: CFRef<CFRunLoopSourceRef>,
-    run_loop: CFRunLoopRef,
+    run_loop: CFRef<CFRunLoopRef>,
     ctx: *mut C,
 }
 
@@ -64,7 +64,11 @@ impl<C> Drop for TapHandle<C> {
         // The callback runs only on this thread via this source. Detach and
         // invalidate it before reclaiming the box passed to Core Graphics.
         unsafe {
-            CFRunLoopRemoveSource(self.run_loop, self.source.ptr(), kCFRunLoopCommonModes);
+            CFRunLoopRemoveSource(
+                self.run_loop.ptr(),
+                self.source.ptr(),
+                kCFRunLoopCommonModes,
+            );
             CFMachPortInvalidate(self.tap.ptr());
             drop(Box::from_raw(self.ctx));
         }
@@ -101,9 +105,15 @@ unsafe fn create_tap_handle<C: TapContext>(
         return None;
     };
 
+    let Some(run_loop) = CFRef::from_get(CFRunLoopGetCurrent()) else {
+        CFMachPortInvalidate(tap.ptr());
+        drop(Box::from_raw(ctx));
+        log::error!("Failed to retain current CFRunLoop for event tap");
+        return None;
+    };
+
     (*ctx).set_tap(tap.ptr());
-    let run_loop = CFRunLoopGetCurrent();
-    CFRunLoopAddSource(run_loop, source.ptr(), kCFRunLoopCommonModes);
+    CFRunLoopAddSource(run_loop.ptr(), source.ptr(), kCFRunLoopCommonModes);
 
     Some(TapHandle {
         tap,

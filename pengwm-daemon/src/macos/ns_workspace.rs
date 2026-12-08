@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{mpsc, Arc};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSString};
 
 use crate::adapter::AppIdentity;
@@ -13,32 +13,83 @@ use crate::event_loop::DaemonEvent;
 #[allow(non_upper_case_globals)]
 static NSApplicationProcessIdentifier: &str = "NSApplicationProcessIdentifier";
 
-pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) {
-    // NSWorkspace notifications are posted to the workspace's own
-    // notification center, NOT the default notification center.
-    let ws = NSWorkspace::sharedWorkspace();
-    let center = ws.notificationCenter();
+type ObserverToken = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
-    let ctx = Box::into_raw(Box::new(event_tx)) as *mut c_void;
+/// Keeps `NSWorkspace` and `NSNotificationCenter` observer tokens alive and
+/// unregisters every token from its notification center on drop.
+#[must_use = "dropping the guard unregisters workspace observers"]
+pub struct WorkspaceObserverGuard {
+    observers: Vec<(Retained<NSNotificationCenter>, ObserverToken)>,
+}
 
-    unsafe {
-        add_observer(&center, ctx, NSWorkspaceDidLaunchApplicationNotification, 0);
-        add_observer(
-            &center,
-            ctx,
-            NSWorkspaceDidActivateApplicationNotification,
-            1,
-        );
-        add_observer(
-            &center,
-            ctx,
-            NSWorkspaceDidTerminateApplicationNotification,
-            2,
-        );
-        add_wake_observer(&center, ctx, NSWorkspaceDidWakeNotification);
-        add_wake_observer(&center, ctx, NSWorkspaceScreensDidWakeNotification);
-        add_space_observer(&center, ctx, NSWorkspaceActiveSpaceDidChangeNotification);
+impl Drop for WorkspaceObserverGuard {
+    fn drop(&mut self) {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            for (center, token) in self.observers.drain(..) {
+                center.removeObserver(token.as_ref());
+            }
+        });
     }
+}
+
+pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuard {
+    objc2::rc::autoreleasepool(|_| {
+        // NSWorkspace notifications are posted to the workspace's own
+        // notification center, NOT the default notification center.
+        let ws = NSWorkspace::sharedWorkspace();
+        let center = ws.notificationCenter();
+        let tx = Arc::new(event_tx);
+
+        let observers = unsafe {
+            vec![
+                (
+                    center.clone(),
+                    add_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceDidLaunchApplicationNotification,
+                        0,
+                    ),
+                ),
+                (
+                    center.clone(),
+                    add_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceDidActivateApplicationNotification,
+                        1,
+                    ),
+                ),
+                (
+                    center.clone(),
+                    add_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceDidTerminateApplicationNotification,
+                        2,
+                    ),
+                ),
+                (
+                    center.clone(),
+                    add_wake_observer(&center, Arc::clone(&tx), NSWorkspaceDidWakeNotification),
+                ),
+                (
+                    center.clone(),
+                    add_wake_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceScreensDidWakeNotification,
+                    ),
+                ),
+                (
+                    center.clone(),
+                    add_space_observer(&center, tx, NSWorkspaceActiveSpaceDidChangeNotification),
+                ),
+            ]
+        };
+
+        WorkspaceObserverGuard { observers }
+    })
 }
 
 use objc2_app_kit::{
@@ -100,7 +151,12 @@ pub fn running_app_identities() -> HashMap<i32, AppIdentity> {
     })
 }
 
-fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString, event_type: u8) {
+fn add_observer(
+    center: &NSNotificationCenter,
+    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
+    name: &NSString,
+    event_type: u8,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         // One pool per notification: the block runs on the daemon's main
         // CFRunLoop thread, which has no NSApplication event loop to drain
@@ -115,7 +171,6 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
                     _ => DaemonEvent::AppTerminated(pid),
                 };
                 log::debug!("NSWorkspace notification: {:?}", event);
-                let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
                 if tx.try_send(event).is_ok() {
                     crate::ui::wake_main_loop();
                 }
@@ -128,42 +183,39 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
         });
     });
 
-    let token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
-    };
-    std::mem::forget(token);
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
 }
 
 /// Wake notifications carry no pid — they just mean "resync everything".
-fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
+fn add_wake_observer(
+    center: &NSNotificationCenter,
+    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
+    name: &NSString,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         log::info!("NSWorkspace wake notification — resyncing");
-        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SystemWoke).is_ok() {
             crate::ui::wake_main_loop();
         }
     });
 
-    let token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
-    };
-    std::mem::forget(token);
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
 }
 
 /// A native-Space switch carries no pid — it forces the Space gate's
 /// detector refresh (ADR-0007) without waiting for the tick poll.
-fn add_space_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
+fn add_space_observer(
+    center: &NSNotificationCenter,
+    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
+    name: &NSString,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
             crate::ui::wake_main_loop();
         }
     });
 
-    let token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
-    };
-    std::mem::forget(token);
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
 }
 
 fn extract_pid(notification: &NSNotification) -> Option<i32> {
