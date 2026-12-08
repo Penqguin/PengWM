@@ -32,7 +32,6 @@ impl StateManager {
             log::debug!("Ignoring window {} from excluded pid {}", window_id, pid);
             return;
         }
-        self.record_app_label(pid, identity, Instant::now());
         if self.store.pid_for(window_id).is_some_and(|old| old != pid) {
             self.on_window_destroyed(window_id);
         }
@@ -725,9 +724,6 @@ impl StateManager {
 
     pub fn on_app_terminated(&mut self, pid: i32) {
         log::info!("App terminated: pid={}", pid);
-        // The label cache is pid-keyed and dies with the pid; lingering
-        // entries would mislabel a recycled pid forever.
-        self.app_labels.remove(&pid);
         self.retire_pid(pid);
     }
 

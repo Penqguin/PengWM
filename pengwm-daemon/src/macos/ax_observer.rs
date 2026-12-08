@@ -283,21 +283,22 @@ impl<B: AxObserverBackend> ObservationCore<B> {
     /// calls once all 5 are settled); if `pid` has no observer yet (e.g. a
     /// launch-time `AXObserverCreate` failure or startup race), attaches a new
     /// observer and enrolls both app-level and cached-window notifications.
-    pub(crate) fn ensure_app_observed(&self, pid: i32) {
-        self.ensure_app_observed_at(pid, Instant::now());
+    /// Returns `true` when a new observer was attached.
+    pub(crate) fn ensure_app_observed(&self, pid: i32) -> bool {
+        self.ensure_app_observed_at(pid, Instant::now())
     }
 
-    pub(crate) fn ensure_app_observed_at(&self, pid: i32, now: Instant) {
+    pub(crate) fn ensure_app_observed_at(&self, pid: i32, now: Instant) -> bool {
         let already_observed = self.state.borrow().observers.contains_key(&pid);
         if already_observed {
             self.enroll_app_notifications(pid);
-            return;
+            return false;
         }
         self.attach_app_at(pid, now);
         let cached_windows: Vec<(WindowId, B::Element)> = {
             let state = self.state.borrow();
             if !state.observers.contains_key(&pid) {
-                return;
+                return false;
             }
             state
                 .elements
@@ -309,6 +310,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         for (wid, elem) in cached_windows {
             self.enroll_notifications(pid, wid, &elem);
         }
+        true
     }
 
     pub(crate) fn detach_app(&self, pid: i32) {
@@ -319,19 +321,22 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         }
     }
 
-    /// Every pid with an attached observer — the dead-pid sweep's suspect set.
+    /// Every pid with an attached observer (polled by the 2 s listing sweep;
+    /// dead-pid sweeps use `OsAdapter::cached_pids()` to include non-observed
+    /// cached resources too).
     pub(crate) fn observed_pids(&self) -> Vec<i32> {
         self.state.borrow().observers.keys().copied().collect()
     }
 
-    pub(crate) fn refresh_aged(&self, older_than: Duration) {
-        self.refresh_aged_at(Instant::now(), older_than);
+    pub(crate) fn refresh_aged(&self, older_than: Duration) -> Vec<i32> {
+        self.refresh_aged_at(Instant::now(), older_than)
     }
 
     /// Replace observers attached at least `older_than` ago, keeping the old
     /// observer intact on rebuild failure and immediately re-enrolling all
-    /// cached windows for `pid` on the fresh observer.
-    pub(crate) fn refresh_aged_at(&self, now: Instant, older_than: Duration) {
+    /// cached windows for `pid` on the fresh observer. Returns the pids whose
+    /// observers were replaced.
+    pub(crate) fn refresh_aged_at(&self, now: Instant, older_than: Duration) -> Vec<i32> {
         let aged: Vec<i32> = {
             let state = self.state.borrow();
             state
@@ -342,6 +347,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
                 .collect()
         };
 
+        let mut refreshed = Vec::new();
         for pid in aged {
             log::info!(
                 "Refreshing observer for pid {} (attached >= {:?}, AX record bound)",
@@ -380,7 +386,9 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             for (wid, elem) in cached_windows {
                 self.enroll_notifications(pid, wid, &elem);
             }
+            refreshed.push(pid);
         }
+        refreshed
     }
 
     pub(crate) fn cached_element(&self, window_id: WindowId) -> Option<(B::Element, i32)> {
@@ -741,8 +749,8 @@ impl WindowObservation {
         self.core.attach_app(pid);
     }
 
-    pub fn ensure_app_observed(&self, pid: i32) {
-        self.core.ensure_app_observed(pid);
+    pub fn ensure_app_observed(&self, pid: i32) -> bool {
+        self.core.ensure_app_observed(pid)
     }
 
     pub fn detach_app(&self, pid: i32) {
@@ -753,8 +761,8 @@ impl WindowObservation {
         self.core.observed_pids()
     }
 
-    pub fn refresh_aged(&self, older_than: Duration) {
-        self.core.refresh_aged(older_than);
+    pub fn refresh_aged(&self, older_than: Duration) -> Vec<i32> {
+        self.core.refresh_aged(older_than)
     }
 
     pub(crate) fn cached_element(
@@ -810,6 +818,16 @@ impl WindowObservation {
 
     pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
         self.core.prune_untracked(keep)
+    }
+}
+
+impl ObservationCore<MacOsObserverBackend> {
+    fn observer_app_element(&self, pid: i32) -> Option<CFRef<AXUIElementRef>> {
+        self.state
+            .borrow()
+            .observers
+            .get(&pid)
+            .map(|obs| obs.observer.app.clone())
     }
 }
 
@@ -888,7 +906,11 @@ unsafe extern "C" fn observer_callback(
         }
         let window_id = ax_element::ax_window_id_from_element(element).or_else(|| {
             if pid > 0 {
-                ax_element::focused_window_for_pid(pid)
+                if let Some(app) = core.observer_app_element(pid) {
+                    ax_element::focused_window_for_app_element(app.ptr())
+                } else {
+                    ax_element::focused_window_for_pid(pid)
+                }
             } else {
                 None
             }

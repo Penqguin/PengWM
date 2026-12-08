@@ -103,6 +103,13 @@ pub struct TestAdapter {
     pub first_desktop: RefCell<Option<HashMap<u32, bool>>>,
     /// Recorded `ensure_observer(pid)` calls in order.
     pub ensure_observer_calls: RefCell<Vec<i32>>,
+    /// Pids with identity-only or app-element-only adapter cache entries
+    /// (without an attached observer), surfaced through `cached_pids()`
+    /// but excluded from `observed_pids()`.
+    pub cached_identity_pids: RefCell<HashSet<i32>>,
+    /// Recorded `poll_windows_for_pids` pids in order (verifies 2 s sweep
+    /// never polls identity-only cached pids).
+    pub polled_pids: RefCell<Vec<i32>>,
     /// Target returned by `classify_click` in tests.
     pub click_target: Cell<ClickTarget>,
     /// When true, `focus_window` records `last_focused` without updating
@@ -147,6 +154,8 @@ impl Default for TestAdapter {
             pid_liveness_checks: RefCell::new(Vec::new()),
             first_desktop: RefCell::new(Some(HashMap::new())),
             ensure_observer_calls: RefCell::new(Vec::new()),
+            cached_identity_pids: RefCell::new(HashSet::new()),
+            polled_pids: RefCell::new(Vec::new()),
             click_target: Cell::new(ClickTarget::SystemUi),
             defer_focus_window: Cell::new(false),
         }
@@ -213,6 +222,18 @@ impl TestAdapter {
             self.detach(pid);
             self.attach(pid);
         }
+    }
+
+    pub fn cached_pids_impl(&self) -> Vec<i32> {
+        let mut pids: Vec<i32> = self.observers.borrow().iter().copied().collect();
+        pids.extend(self.cached_identity_pids.borrow().iter().copied());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    pub fn inject_cached_pid(&self, pid: i32) {
+        self.cached_identity_pids.borrow_mut().insert(pid);
     }
 
     /// Number of aged-observer replacements served.
@@ -720,6 +741,10 @@ impl OsAdapter for SharedTestAdapter {
         self.0.is_pid_alive(pid)
     }
 
+    fn cached_pids(&self) -> Vec<i32> {
+        self.0.cached_pids_impl()
+    }
+
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
         self.0.app_identities(pids)
     }
@@ -765,6 +790,7 @@ impl OsAdapter for TestAdapter {
     }
 
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)> {
+        self.polled_pids.borrow_mut().extend(pids.iter().copied());
         pids.iter()
             .map(|&pid| {
                 if self.ax_blackout.get() {
@@ -951,6 +977,7 @@ impl OsAdapter for TestAdapter {
                 true
             }
         });
+        self.cached_identity_pids.borrow_mut().remove(&pid);
         self.forgotten_pids.borrow_mut().push((pid, evicted));
         evicted
     }
@@ -973,6 +1000,10 @@ impl OsAdapter for TestAdapter {
         self.pid_liveness_checks.borrow_mut().push(pid);
         self.running_apps.borrow().contains(&pid)
             || self.window_pids.borrow().values().any(|&p| p == pid)
+    }
+
+    fn cached_pids(&self) -> Vec<i32> {
+        self.cached_pids_impl()
     }
 
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
@@ -1025,6 +1056,22 @@ impl TestHandle {
 
     pub fn ensure_observer_calls(&self) -> Vec<i32> {
         self.0.ensure_observer_calls.borrow().clone()
+    }
+
+    pub fn inject_cached_pid(&self, pid: i32) {
+        self.0.inject_cached_pid(pid);
+    }
+
+    pub fn cached_pids(&self) -> Vec<i32> {
+        self.0.cached_pids_impl()
+    }
+
+    pub fn polled_pids(&self) -> Vec<i32> {
+        self.0.polled_pids.borrow().clone()
+    }
+
+    pub fn clear_polled_pids(&self) {
+        self.0.polled_pids.borrow_mut().clear();
     }
 
     pub fn app_identities_calls(&self) -> usize {

@@ -113,22 +113,371 @@ fn active_displays_caches_and_invalidates_on_refresh_and_top_band_clamp() {
 }
 
 #[test]
-fn forget_pid_evicts_identity_memo_entry() {
+fn forget_pid_evicts_identity_and_app_element_entries() {
     let adapter = test_adapter();
-    adapter.identities.borrow_mut().entries.insert(
+    let self_pid = std::process::id() as i32;
+    let app_elem = unsafe { ax_element::create_app_element(self_pid) };
+    adapter.pid_resources.borrow_mut().insert(
         4242,
-        (
-            AppIdentity {
-                bundle: Some(Arc::from("com.example.test")),
-                name: Some(Arc::from("TestApp")),
-            },
-            Instant::now(),
-        ),
+        PidResources {
+            app_element: app_elem,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity {
+                    bundle: Some(Arc::from("com.example.test")),
+                    name: Some(Arc::from("TestApp")),
+                },
+                cached_at: Instant::now(),
+            }),
+        },
     );
     assert_eq!(
         adapter.app_identity(4242).bundle.as_deref(),
         Some("com.example.test")
     );
+    assert!(adapter.cached_pids().contains(&4242));
     adapter.forget_pid(4242);
-    assert!(!adapter.identities.borrow().entries.contains_key(&4242));
+    assert!(!adapter.pid_resources.borrow().contains_key(&4242));
+    assert!(!adapter.cached_pids().contains(&4242));
+}
+
+#[test]
+fn negative_identities_use_10s_ttl_and_prune_on_small_miss_resolution() {
+    let adapter = test_adapter();
+    let t0 = Instant::now();
+    let small_fetches = Cell::new(0usize);
+
+    // First lookup for pid 1001 resolves negatively (both bundle and name None).
+    let res = adapter.resolved_identities_with(
+        &[1001],
+        t0,
+        |missing| {
+            small_fetches.set(small_fetches.get() + 1);
+            assert_eq!(missing, &[1001]);
+            vec![(1001, AppIdentity::default())]
+        },
+        || panic!("<= 4 misses must not call running_app_identities"),
+    );
+    assert_eq!(small_fetches.get(), 1);
+    assert_eq!(res.get(&1001), Some(&AppIdentity::default()));
+
+    // Within 10 s: negative entry hits cache (0 new fetches).
+    let _ = adapter.resolved_identities_with(
+        &[1001],
+        t0 + Duration::from_secs(9),
+        |_| panic!("negative identity within 10 s TTL must hit cache"),
+        || panic!("should not scan all"),
+    );
+    assert_eq!(small_fetches.get(), 1);
+
+    // Also seed a positive identity (pid 1002) and an app-element + expired negative
+    // identity (pid 1003) at t0.
+    let _ = adapter.resolved_identities_with(
+        &[1002],
+        t0,
+        |_| {
+            vec![(
+                1002,
+                AppIdentity {
+                    bundle: Some(Arc::from("com.example.pos")),
+                    name: Some(Arc::from("Pos")),
+                },
+            )]
+        },
+        || panic!("should not scan all"),
+    );
+    let self_pid = std::process::id() as i32;
+    let app_elem = unsafe { ax_element::create_app_element(self_pid) };
+    assert!(app_elem.is_some());
+    adapter.pid_resources.borrow_mut().insert(
+        1003,
+        PidResources {
+            app_element: app_elem,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity::default(),
+                cached_at: t0,
+            }),
+        },
+    );
+
+    // At t0 + 10 s, resolving an unrelated <= 4 miss (pid 1004) prunes expired
+    // negative entries: 1001 is dropped entirely, 1003 loses its identity while
+    // keeping its app_element, and positive 1002 (60 s TTL) remains cached.
+    let _ = adapter.resolved_identities_with(
+        &[1004],
+        t0 + Duration::from_secs(10),
+        |missing| {
+            small_fetches.set(small_fetches.get() + 1);
+            assert_eq!(missing, &[1004]);
+            vec![(
+                1004,
+                AppIdentity {
+                    bundle: Some(Arc::from("com.example.other")),
+                    name: None,
+                },
+            )]
+        },
+        || panic!("<= 4 misses must not call running_app_identities"),
+    );
+    assert_eq!(small_fetches.get(), 2);
+
+    let resources = adapter.pid_resources.borrow();
+    assert!(
+        !resources.contains_key(&1001),
+        "expired negative identity-only entry must be pruned on small miss resolution"
+    );
+    assert!(
+        resources.contains_key(&1002),
+        "positive identity within 60 s TTL must survive"
+    );
+    let entry_1003 = resources
+        .get(&1003)
+        .expect("entry with app_element must survive identity pruning");
+    assert!(entry_1003.app_element.is_some());
+    assert!(
+        entry_1003.identity.is_none(),
+        "expired negative identity must be cleared even when app_element keeps the entry"
+    );
+    drop(resources);
+
+    // Positive identity stays cached up to 59 s and expires at 60 s.
+    let _ = adapter.resolved_identities_with(
+        &[1002],
+        t0 + Duration::from_secs(59),
+        |_| panic!("positive identity within 60 s TTL must hit cache"),
+        || panic!("should not scan all"),
+    );
+    // At t0 + 60 s, an unrelated <= 4 miss prunes unqueried expired positive
+    // entries too (1002 is dropped, while 1004 cached at t0 + 10 s survives).
+    let _ = adapter.resolved_identities_with(
+        &[1005],
+        t0 + Duration::from_secs(60),
+        |missing| {
+            small_fetches.set(small_fetches.get() + 1);
+            assert_eq!(missing, &[1005]);
+            vec![(
+                1005,
+                AppIdentity {
+                    bundle: Some(Arc::from("com.example.fresh")),
+                    name: None,
+                },
+            )]
+        },
+        || panic!("should not scan all"),
+    );
+    assert_eq!(small_fetches.get(), 3);
+    let resources = adapter.pid_resources.borrow();
+    assert!(
+        !resources.contains_key(&1002),
+        "expired positive identity must be pruned on small miss resolution"
+    );
+    assert!(
+        resources.contains_key(&1004),
+        "positive identity still within 60 s TTL must survive"
+    );
+}
+
+#[test]
+fn large_miss_batch_caches_negative_identities_and_gcs_vanished_positives() {
+    let adapter = test_adapter();
+    let t0 = Instant::now();
+    let self_pid = std::process::id() as i32;
+    let app_elem = unsafe { ax_element::create_app_element(self_pid) };
+
+    adapter.pid_resources.borrow_mut().insert(
+        2001,
+        PidResources {
+            app_element: None,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity {
+                    bundle: Some(Arc::from("com.example.gone")),
+                    name: None,
+                },
+                cached_at: t0,
+            }),
+        },
+    );
+    adapter.pid_resources.borrow_mut().insert(
+        2002,
+        PidResources {
+            app_element: app_elem,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity {
+                    bundle: Some(Arc::from("com.example.gone2")),
+                    name: None,
+                },
+                cached_at: t0,
+            }),
+        },
+    );
+
+    // Batch of 5 misses where pid 5 is unresolved (absent from live).
+    let batch = [1, 2, 3, 4, 5];
+    let res = adapter.resolved_identities_with(
+        &batch,
+        t0 + Duration::from_secs(1),
+        |_| panic!("> 4 misses must use running_app_identities"),
+        || {
+            [1, 2, 3, 4]
+                .iter()
+                .map(|&pid| {
+                    (
+                        pid,
+                        AppIdentity {
+                            bundle: Some(Arc::from("com.example.live")),
+                            name: Some(Arc::from("Live")),
+                        },
+                    )
+                })
+                .collect()
+        },
+    );
+    assert_eq!(
+        res.get(&5),
+        Some(&AppIdentity::default()),
+        "unresolved pid in > 4 batch must be returned in the result map"
+    );
+
+    // Within 10 s: unresolved pid 5 must hit the negative cache (0 new fetches).
+    let hit = adapter.resolved_identities_with(
+        &[5],
+        t0 + Duration::from_secs(9),
+        |_| panic!("unresolved pid from > 4 batch must stay negatively cached for 10 s"),
+        || panic!("should not scan all"),
+    );
+    assert_eq!(hit.get(&5), Some(&AppIdentity::default()));
+
+    let resources = adapter.pid_resources.borrow();
+    assert!(!resources.contains_key(&2001));
+    let entry_2002 = resources
+        .get(&2002)
+        .expect("app_element entry survives vanished identity GC");
+    assert!(entry_2002.app_element.is_some());
+    assert!(entry_2002.identity.is_none());
+    drop(resources);
+
+    // At t0 + 11 s (10 s after caching at t0 + 1 s), an unrelated miss prunes pid 5.
+    let _ = adapter.resolved_identities_with(
+        &[6],
+        t0 + Duration::from_secs(11),
+        |_| {
+            vec![(
+                6,
+                AppIdentity {
+                    bundle: Some(Arc::from("com.example.six")),
+                    name: None,
+                },
+            )]
+        },
+        || panic!("should not scan all"),
+    );
+    assert!(
+        !adapter.pid_resources.borrow().contains_key(&5),
+        "negative identity from > 4 batch must expire and prune after 10 s"
+    );
+}
+
+#[test]
+fn cached_pids_includes_identity_and_app_element_only_pids_unlike_observed_pids() {
+    let adapter = test_adapter();
+    let self_pid = std::process::id() as i32;
+    let app_elem = unsafe { ax_element::create_app_element(self_pid) };
+
+    adapter.pid_resources.borrow_mut().insert(
+        3001,
+        PidResources {
+            app_element: None,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity {
+                    bundle: Some(Arc::from("com.example.idonly")),
+                    name: None,
+                },
+                cached_at: Instant::now(),
+            }),
+        },
+    );
+    adapter.pid_resources.borrow_mut().insert(
+        3002,
+        PidResources {
+            app_element: app_elem,
+            identity: None,
+        },
+    );
+
+    assert!(
+        adapter.observed_pids().is_empty(),
+        "identity-only and app-element-only pids must never appear in observed_pids"
+    );
+    assert_eq!(adapter.cached_pids(), vec![3001, 3002]);
+}
+
+#[test]
+fn attach_and_refresh_aged_observers_invalidate_cached_app_elements() {
+    let mut adapter = test_adapter();
+    let self_pid = std::process::id() as i32;
+    let elem_1 = unsafe { ax_element::create_app_element(self_pid) };
+    let elem_2 = unsafe { ax_element::create_app_element(self_pid) };
+
+    adapter.pid_resources.borrow_mut().insert(
+        4001,
+        PidResources {
+            app_element: elem_1,
+            identity: Some(CachedIdentity {
+                identity: AppIdentity {
+                    bundle: Some(Arc::from("com.example.kept")),
+                    name: Some(Arc::from("Kept")),
+                },
+                cached_at: Instant::now(),
+            }),
+        },
+    );
+    adapter.pid_resources.borrow_mut().insert(
+        4002,
+        PidResources {
+            app_element: elem_2,
+            identity: None,
+        },
+    );
+
+    // attach_observer clears cached app_element (keeping identity, dropping empty entry).
+    adapter.attach_observer(4001);
+    adapter.attach_observer(4002);
+    {
+        let resources = adapter.pid_resources.borrow();
+        let r4001 = resources.get(&4001).expect("identity keeps 4001 entry");
+        assert!(r4001.app_element.is_none());
+        assert!(r4001.identity.is_some());
+        assert!(
+            !resources.contains_key(&4002),
+            "entry with no identity is removed when app_element is invalidated"
+        );
+    }
+
+    // Re-populate app_elements and verify aged refresh invalidates only refreshed pids.
+    let elem_3 = unsafe { ax_element::create_app_element(self_pid) };
+    let elem_4 = unsafe { ax_element::create_app_element(self_pid) };
+    adapter.pid_resources.borrow_mut().insert(
+        4001,
+        PidResources {
+            app_element: elem_3,
+            identity: None,
+        },
+    );
+    adapter.pid_resources.borrow_mut().insert(
+        4003,
+        PidResources {
+            app_element: elem_4,
+            identity: None,
+        },
+    );
+
+    adapter.refresh_aged_observers_with(|| vec![4001]);
+    let resources = adapter.pid_resources.borrow();
+    assert!(!resources.contains_key(&4001));
+    assert!(
+        resources
+            .get(&4003)
+            .and_then(|r| r.app_element.as_ref())
+            .is_some(),
+        "non-refreshed pid keeps its cached app_element"
+    );
 }

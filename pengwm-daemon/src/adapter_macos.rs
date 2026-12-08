@@ -31,19 +31,21 @@ const AX_FULLSCREEN_ATTRIBUTE: &str = "AXFullScreen";
 /// snapshot-driven GC, which is the correctness path.
 const IDENTITY_TTL: Duration = Duration::from_secs(60);
 
+/// How long an unresolved/negative identity (`bundle` and `name` both `None`)
+/// stays cached before retrying or pruning. Short enough to pick up late-naming
+/// apps while preventing repeated `NSRunningApplication` lookups for non-AppKit
+/// processes.
+const IDENTITY_NEG_TTL: Duration = Duration::from_secs(10);
+
 pub struct MacOsAdapter {
     observation: WindowObservation,
-    /// Per-pid identity memo behind every bundle/name ask — the batched
-    /// sweep ask (`app_identities`) and the per-event ask
-    /// (`app_identity`) share it, so A pids cost one running-apps scan
-    /// instead of two scans per pid (and every later ask reads the memo).
-    identities: RefCell<IdentityMemo>,
-    /// Per-pid app-level AX element memo behind the `EnhancedUiGuard`:
-    /// creating an app element per layout write cost a mach RPC per
-    /// window per pass for one flag read. Entries evict with the pid
-    /// (`forget_pid` — notification or dead-pid sweep), so an app
-    /// relaunch never writes through a dead app's element.
-    app_elements: RefCell<HashMap<i32, CFRef<AXUIElementRef>>>,
+    /// Unified per-pid resource table owning both the memoized app-level
+    /// `AXUIElementRef` (behind `EnhancedUiGuard`, window polling, and focus
+    /// writes) and the memoized `AppIdentity` (behind `app_identities` and
+    /// `app_identity`). Evicted atomically on `forget_pid`, with app-element
+    /// invalidation on observer attach/renewal and TTL/GC eviction on identity
+    /// miss resolution.
+    pid_resources: RefCell<HashMap<i32, PidResources>>,
     /// Per-adapter display geometry and confirmed top-band state (no globals).
     display_geometry: RefCell<cg_display::DisplayGeometryTracker>,
     /// Memoized display geometry (`active_displays()`), invalidated on topology
@@ -51,39 +53,91 @@ pub struct MacOsAdapter {
     cached_displays: RefCell<Option<Vec<DisplayInfo>>>,
 }
 
-/// The identity memo: one resolved `AppIdentity` per pid, timestamped.
-/// Entries expire via the TTL and are garbage-collected against the
-/// live-pid snapshot at every miss resolution.
-struct IdentityMemo {
-    entries: HashMap<i32, (AppIdentity, Instant)>,
+#[derive(Clone)]
+struct CachedIdentity {
+    identity: AppIdentity,
+    cached_at: Instant,
+}
+
+impl CachedIdentity {
+    fn is_positive(&self) -> bool {
+        self.identity.bundle.is_some() || self.identity.name.is_some()
+    }
+
+    fn ttl(&self) -> Duration {
+        if self.is_positive() {
+            IDENTITY_TTL
+        } else {
+            IDENTITY_NEG_TTL
+        }
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.cached_at) < self.ttl()
+    }
+}
+
+/// Per-pid adapter-side OS resources outside `WindowObservation`.
+#[derive(Default)]
+struct PidResources {
+    app_element: Option<CFRef<AXUIElementRef>>,
+    identity: Option<CachedIdentity>,
+}
+
+impl PidResources {
+    fn is_empty(&self) -> bool {
+        self.app_element.is_none() && self.identity.is_none()
+    }
 }
 
 impl MacOsAdapter {
     pub fn with_callback(callback: Box<dyn Fn(DaemonEvent) + Send>) -> Self {
         Self {
             observation: WindowObservation::new(callback),
-            identities: RefCell::new(IdentityMemo {
-                entries: HashMap::new(),
-            }),
-            app_elements: RefCell::new(HashMap::new()),
+            pid_resources: RefCell::new(HashMap::new()),
             display_geometry: RefCell::new(cg_display::DisplayGeometryTracker::new()),
             cached_displays: RefCell::new(None),
         }
     }
 
-    /// The memoized app element for `pid`, borrowed raw — ownership stays
-    /// in the memo; the entry is evicted only via `forget_pid`, which
-    /// cannot run while a write is in flight (single-threaded event
-    /// loop, no reentrancy through the synchronous AX calls).
-    fn app_element_for(&self, pid: i32) -> Option<AXUIElementRef> {
-        let mut memo = self.app_elements.borrow_mut();
-        if let Some(app) = memo.get(&pid) {
-            return Some(app.ptr());
+    /// Return a retained `CFRef<AXUIElementRef>` for `pid`, caching one per
+    /// active pid in `pid_resources` until invalidated on observer renewal or
+    /// evicted via `forget_pid`.
+    fn app_element_for(&self, pid: i32) -> Option<CFRef<AXUIElementRef>> {
+        if let Some(app) = self
+            .pid_resources
+            .borrow()
+            .get(&pid)
+            .and_then(|res| res.app_element.as_ref())
+        {
+            return Some(app.clone());
         }
         let app = unsafe { ax_element::create_app_element(pid)? };
-        let ptr = app.ptr();
-        memo.insert(pid, app);
-        Some(ptr)
+        self.pid_resources
+            .borrow_mut()
+            .entry(pid)
+            .or_default()
+            .app_element = Some(app.clone());
+        Some(app)
+    }
+
+    /// Clear any cached `app_element` for `pid` (dropping the `PidResources`
+    /// entry if no identity remains) so post-wake and post-renewal writes/polls
+    /// create a fresh `AXUIElementRef`.
+    fn invalidate_app_element(&self, pid: i32) {
+        let mut resources = self.pid_resources.borrow_mut();
+        if let Some(entry) = resources.get_mut(&pid) {
+            entry.app_element = None;
+            if entry.is_empty() {
+                resources.remove(&pid);
+            }
+        }
+    }
+
+    fn refresh_aged_observers_with(&self, refresh: impl FnOnce() -> Vec<i32>) {
+        for pid in refresh() {
+            self.invalidate_app_element(pid);
+        }
     }
 
     /// The Enhanced-UI guard for one write: one app-element resolution
@@ -95,46 +149,100 @@ impl MacOsAdapter {
         }
     }
 
-    /// Resolve missing pids into `memo`. Small miss sets (`<= 4`) query
+    /// Resolve missing pids into `resources`. Small miss sets (`<= 4`) query
     /// `NSRunningApplication::runningApplicationWithProcessIdentifier`
-    /// directly; larger batches run one `runningApplications` scan and GC
-    /// vanished pids from the memo.
-    fn resolve_missing_identities(&self, memo: &mut IdentityMemo, missing: &[i32], now: Instant) {
+    /// directly and prune expired identities; larger batches run one
+    /// `runningApplications` scan, GC vanished positive pids against the live
+    /// snapshot, and prune expired identities.
+    fn resolve_missing_identities_with(
+        resources: &mut HashMap<i32, PidResources>,
+        missing: &[i32],
+        now: Instant,
+        fetch_small: impl FnOnce(&[i32]) -> Vec<(i32, AppIdentity)>,
+        fetch_all: impl FnOnce() -> HashMap<i32, AppIdentity>,
+    ) {
         if missing.is_empty() {
             return;
         }
         if missing.len() <= 4 {
-            for (pid, identity) in ns_workspace::app_identities_for_pids(missing) {
-                memo.entries.insert(pid, (identity, now));
+            for (pid, identity) in fetch_small(missing) {
+                resources.entry(pid).or_default().identity = Some(CachedIdentity {
+                    identity,
+                    cached_at: now,
+                });
             }
         } else {
-            let live = ns_workspace::running_app_identities();
+            let live = fetch_all();
+            for (pid, entry) in resources.iter_mut() {
+                if !live.contains_key(pid)
+                    && entry
+                        .identity
+                        .as_ref()
+                        .is_some_and(CachedIdentity::is_positive)
+                {
+                    entry.identity = None;
+                }
+            }
             for &pid in missing {
                 let identity = live.get(&pid).cloned().unwrap_or_default();
-                memo.entries.insert(pid, (identity, now));
+                resources.entry(pid).or_default().identity = Some(CachedIdentity {
+                    identity,
+                    cached_at: now,
+                });
             }
-            memo.entries.retain(|pid, _| live.contains_key(pid));
         }
+        resources.retain(|_, entry| {
+            if let Some(ref cached) = entry.identity {
+                if !cached.is_fresh(now) {
+                    entry.identity = None;
+                }
+            }
+            !entry.is_empty()
+        });
+    }
+
+    fn resolved_identities_with(
+        &self,
+        pids: &[i32],
+        now: Instant,
+        fetch_small: impl FnOnce(&[i32]) -> Vec<(i32, AppIdentity)>,
+        fetch_all: impl FnOnce() -> HashMap<i32, AppIdentity>,
+    ) -> HashMap<i32, AppIdentity> {
+        let mut resources = self.pid_resources.borrow_mut();
+        let mut missing: Vec<i32> = Vec::new();
+        for &pid in pids {
+            let fresh = resources
+                .get(&pid)
+                .and_then(|entry| entry.identity.as_ref())
+                .is_some_and(|cached| cached.is_fresh(now));
+            if !fresh && !missing.contains(&pid) {
+                missing.push(pid);
+            }
+        }
+        Self::resolve_missing_identities_with(
+            &mut resources,
+            &missing,
+            now,
+            fetch_small,
+            fetch_all,
+        );
+        pids.iter()
+            .filter_map(|&pid| {
+                resources
+                    .get(&pid)
+                    .and_then(|entry| entry.identity.as_ref())
+                    .map(|cached| (pid, cached.identity.clone()))
+            })
+            .collect()
     }
 
     fn resolved_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
-        let now = Instant::now();
-        let mut memo = self.identities.borrow_mut();
-        let mut missing: Vec<i32> = Vec::new();
-        for &pid in pids {
-            match memo.entries.get(&pid) {
-                Some((_, at)) if now.duration_since(*at) < IDENTITY_TTL => {}
-                _ => missing.push(pid),
-            }
-        }
-        self.resolve_missing_identities(&mut memo, &missing, now);
-        pids.iter()
-            .filter_map(|&pid| {
-                memo.entries
-                    .get(&pid)
-                    .map(|(identity, _)| (pid, identity.clone()))
-            })
-            .collect()
+        self.resolved_identities_with(
+            pids,
+            Instant::now(),
+            ns_workspace::app_identities_for_pids,
+            ns_workspace::running_app_identities,
+        )
     }
 
     fn cache_get_element(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
@@ -143,7 +251,7 @@ impl MacOsAdapter {
 
     fn windows_for_pid_memoized(&self, pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
         let app = self.app_element_for(pid)?;
-        unsafe { ax_element::windows_for_app_element(app) }
+        unsafe { ax_element::windows_for_app_element(app.ptr()) }
     }
 
     /// Search for a fresh AXUIElementRef for `window_id` by re-querying the app.
@@ -531,7 +639,7 @@ impl OsAdapter for MacOsAdapter {
 
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId> {
         let app = self.app_element_for(pid)?;
-        unsafe { ax_element::focused_window_for_app_element(app) }
+        unsafe { ax_element::focused_window_for_app_element(app.ptr()) }
     }
 
     fn active_displays(&self) -> Vec<DisplayInfo> {
@@ -735,7 +843,13 @@ impl OsAdapter for MacOsAdapter {
             }
         };
         let app = self.app_element_for(pid);
-        unsafe { ax_element::focus_window_with_app(element.ptr(), app, pid) };
+        unsafe {
+            ax_element::focus_window_with_app(
+                element.ptr(),
+                app.as_ref().map(|elem| elem.ptr()),
+                pid,
+            )
+        };
     }
 
     fn close_window(&self, window_id: WindowId) {
@@ -790,9 +904,9 @@ impl OsAdapter for MacOsAdapter {
         // element and one `kAXHidden` read per pid covers all of them.
         // An app element that would not build reads as not hidden.
         for (pid, ids) in app_check {
-            let app_hidden = self
-                .app_element_for(pid)
-                .is_some_and(|app| unsafe { ax_element::bool_attribute(app, kAXHiddenAttribute) });
+            let app_hidden = self.app_element_for(pid).is_some_and(|app| unsafe {
+                ax_element::bool_attribute(app.ptr(), kAXHiddenAttribute)
+            });
             for window_id in ids {
                 result.insert(window_id, app_hidden);
             }
@@ -819,10 +933,9 @@ impl OsAdapter for MacOsAdapter {
     /// windows; this releases what the observer cached beyond that set.
     fn forget_pid(&self, pid: i32) -> usize {
         let evicted = self.observation.retire_pid(pid);
-        // Both the app-element memo and identity memo die with the pid so
+        // Evict all per-pid resources (app element + identity) atomically so
         // a relaunch never observes stale entries before TTL expiry.
-        self.app_elements.borrow_mut().remove(&pid);
-        self.identities.borrow_mut().entries.remove(&pid);
+        self.pid_resources.borrow_mut().remove(&pid);
         if evicted > 0 {
             log::debug!(
                 "forget_pid: released {} cached element(s) for pid {}",
@@ -848,6 +961,14 @@ impl OsAdapter for MacOsAdapter {
         evicted
     }
 
+    fn cached_pids(&self) -> Vec<i32> {
+        let mut pids = self.observation.observed_pids();
+        pids.extend(self.pid_resources.borrow().keys().copied());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     /// The memoized identity ask — one entry per pid, targeted lookup for
     /// small miss sets and one scan + GC for larger batches.
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
@@ -856,16 +977,26 @@ impl OsAdapter for MacOsAdapter {
 
     fn app_identity(&self, pid: i32) -> AppIdentity {
         let now = Instant::now();
-        let mut memo = self.identities.borrow_mut();
-        if let Some((identity, at)) = memo.entries.get(&pid) {
-            if now.duration_since(*at) < IDENTITY_TTL {
-                return identity.clone();
+        let mut resources = self.pid_resources.borrow_mut();
+        if let Some(cached) = resources
+            .get(&pid)
+            .and_then(|entry| entry.identity.as_ref())
+        {
+            if cached.is_fresh(now) {
+                return cached.identity.clone();
             }
         }
-        self.resolve_missing_identities(&mut memo, std::slice::from_ref(&pid), now);
-        memo.entries
+        Self::resolve_missing_identities_with(
+            &mut resources,
+            std::slice::from_ref(&pid),
+            now,
+            ns_workspace::app_identities_for_pids,
+            ns_workspace::running_app_identities,
+        );
+        resources
             .get(&pid)
-            .map(|(identity, _)| identity.clone())
+            .and_then(|entry| entry.identity.as_ref())
+            .map(|cached| cached.identity.clone())
             .unwrap_or_default()
     }
 
@@ -887,11 +1018,14 @@ impl OsAdapter for MacOsAdapter {
 
 impl AdapterObserverRegistry for MacOsAdapter {
     fn attach_observer(&mut self, pid: i32) {
+        self.invalidate_app_element(pid);
         self.observation.attach_app(pid);
     }
 
     fn ensure_observer(&mut self, pid: i32) {
-        self.observation.ensure_app_observed(pid);
+        if self.observation.ensure_app_observed(pid) {
+            self.invalidate_app_element(pid);
+        }
     }
 
     fn detach_observer(&mut self, pid: i32) {
@@ -899,15 +1033,11 @@ impl AdapterObserverRegistry for MacOsAdapter {
     }
 
     fn observed_pids(&self) -> Vec<i32> {
-        let mut pids = self.observation.observed_pids();
-        pids.extend(self.app_elements.borrow().keys().copied());
-        pids.sort_unstable();
-        pids.dedup();
-        pids
+        self.observation.observed_pids()
     }
 
     fn refresh_aged_observers(&mut self, older_than: std::time::Duration) {
-        self.observation.refresh_aged(older_than);
+        self.refresh_aged_observers_with(|| self.observation.refresh_aged(older_than));
     }
 }
 

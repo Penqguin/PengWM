@@ -129,10 +129,11 @@ impl StateManager {
         if !self.may_judge("dead-pid sweep") {
             return;
         }
-        // Suspects: every pid with an attached observer (a stranded
-        // observer is the leak) plus every pid whose windows we still
-        // track (a stranded tree entry is the symptom).
-        let mut suspect: HashSet<i32> = self.os.observed_pids().into_iter().collect();
+        // Suspects: every pid with adapter-side cached resources (attached
+        // observer, cached app element, or identity memo), every pid whose
+        // windows we still track, plus every pid holding an unconfirmed
+        // seatbelt entry.
+        let mut suspect: HashSet<i32> = self.os.cached_pids().into_iter().collect();
         suspect.extend(self.store.all_pids().keys().copied());
         suspect.extend(self.persistence.seatbelt_pids());
         let dead: Vec<i32> = suspect

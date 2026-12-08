@@ -491,13 +491,10 @@ const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
 /// depends on it, so it must never be left off. When the flag was already
 /// off (the normal case) the guard costs one AX read and does nothing else.
 ///
-/// The guard **borrows** its element: the app-element memo in
-/// `MacOsAdapter` owns the ref and evicts it only via `forget_pid`, which
-/// cannot run while a write is in flight (single-threaded event loop, no
-/// reentrancy through the synchronous AX calls) — so the borrowed
-/// pointer is valid for the guard's life.
+/// Owns a retained `CFRef<AXUIElementRef>` when enhanced UI was enabled so
+/// `Drop` restores the flag safely regardless of caller cache eviction.
 pub struct EnhancedUiGuard {
-    element: Option<AXUIElementRef>,
+    element: Option<CFRef<AXUIElementRef>>,
     was_enabled: bool,
 }
 
@@ -514,15 +511,14 @@ impl EnhancedUiGuard {
     }
 
     /// # Safety
-    /// `element` must be a valid, retained `AXUIElementRef` that stays
-    /// alive for the guard's lifetime (see the struct docs).
-    pub unsafe fn suspend(element: AXUIElementRef) -> Self {
-        let was_enabled = bool_attribute(element, ENHANCED_USER_INTERFACE);
+    /// `element` must wrap a valid, retained `AXUIElementRef`.
+    pub unsafe fn suspend(element: CFRef<AXUIElementRef>) -> Self {
+        let was_enabled = bool_attribute(element.ptr(), ENHANCED_USER_INTERFACE);
         if was_enabled {
-            set_bool_attribute(element, ENHANCED_USER_INTERFACE, false);
+            set_bool_attribute(element.ptr(), ENHANCED_USER_INTERFACE, false);
         }
         Self {
-            element: Some(element),
+            element: was_enabled.then_some(element),
             was_enabled,
         }
     }
@@ -535,11 +531,9 @@ impl EnhancedUiGuard {
 
 impl Drop for EnhancedUiGuard {
     fn drop(&mut self) {
-        if let (true, Some(element)) = (self.was_enabled, self.element) {
-            unsafe { set_bool_attribute(element, ENHANCED_USER_INTERFACE, true) };
+        if let (true, Some(element)) = (self.was_enabled, self.element.as_ref()) {
+            unsafe { set_bool_attribute(element.ptr(), ENHANCED_USER_INTERFACE, true) };
         }
-        // The element is borrowed from the app-element memo, which owns
-        // its release — the guard never leaks and never releases.
     }
 }
 

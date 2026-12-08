@@ -236,6 +236,129 @@ fn aged_observer_refresh_is_suppressed_while_wake_resync_pending() {
 }
 
 #[test]
+fn dead_pid_sweep_evicts_identity_only_cached_pid_without_polling_it() {
+    let (mut sm, handle) = setup_with_handle(1);
+    // Pid 777 exists only in the adapter's per-pid resource cache (e.g. an
+    // identity lookup for a non-GUI/dead pid), with no attached observer and
+    // no tracked windows.
+    handle.inject_cached_pid(777);
+    assert!(handle.cached_pids().contains(&777));
+    assert!(!handle.observers().contains(&777));
+
+    // The 2 s window-listing sweep uses `observed_pids()`, so it must NEVER
+    // poll pid 777 or attach an observer to it.
+    handle.clear_polled_pids();
+    sm.force_window_sweep_for_test();
+    sm.on_tick();
+    assert!(
+        !handle.polled_pids().contains(&777),
+        "2 s listing sweep must never poll identity-only cached pids: {:?}",
+        handle.polled_pids()
+    );
+    assert!(!handle.ensure_observer_calls().contains(&777));
+
+    // The 1 Hz dead-pid sweep uses `cached_pids()`, detects pid 777 is dead,
+    // and retires it via `forget_pid`.
+    handle.clear_pid_liveness_checks();
+    handle.clear_forgotten_for_test();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+    assert!(handle.pid_liveness_checks().contains(&777));
+    assert!(
+        handle.forgotten_pids().iter().any(|&(pid, _)| pid == 777),
+        "dead-pid sweep must call forget_pid for identity-only cached pid"
+    );
+    assert!(
+        !handle.cached_pids().contains(&777),
+        "forget_pid must clear the identity-only cached pid"
+    );
+
+    // Idempotent on the next sweep.
+    handle.clear_forgotten_for_test();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+    assert!(!handle.forgotten_pids().iter().any(|&(pid, _)| pid == 777));
+}
+
+#[test]
+fn publish_bar_state_resolves_labels_directly_through_app_identities() {
+    use pengwm_core::command::{BarMessage, BarState};
+
+    let (tx, _) = mpsc::sync_channel(64);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(64);
+    let adapter = make_adapter(1);
+    let handle = TestHandle::new(adapter);
+    let mut sm = StateManager::new(
+        tx,
+        Settings::default(),
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        UiHandle::from_channel(bar_tx),
+        vec![],
+    );
+
+    let latest_state = |rx: &mpsc::Receiver<BarMessage>| -> BarState {
+        let mut latest = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let BarMessage::State(state) = msg {
+                latest = Some(state);
+            }
+        }
+        latest.expect("expected at least one BarMessage::State")
+    };
+
+    // Bootstrap created no bar state with owned windows yet; verify empty bar
+    // publish skips calling `app_identities`.
+    while bar_rx.try_recv().is_ok() {}
+    let calls_before_empty = handle.app_identities_calls();
+    sm.publish_bar_state();
+    assert_eq!(
+        handle.app_identities_calls(),
+        calls_before_empty,
+        "publish_bar_state must skip app_identities when no owned windows exist"
+    );
+    let _ = latest_state(&bar_rx);
+
+    // Create two windows on pid 42 (unresolved at creation) and one on pid 43.
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    handle.inject_window(43, 300);
+    sm.on_window_created(300, 43);
+    handle.inject_window(44, 400);
+    sm.on_window_created(400, 44);
+    assert_eq!(
+        latest_state(&bar_rx).workspaces[0].windows,
+        vec!["unknown", "unknown", "unknown", "unknown"]
+    );
+
+    // Inject names/bundles after creation; without a separate StateManager
+    // cache, the very next publish resolves them directly via app_identities
+    // in a single batched call over deduplicated pids [42, 43, 44].
+    handle.inject_app_name(42, "Terminal".into());
+    handle.inject_bundle_id(43, "org.example.BundleOnly".into());
+    let calls_before = handle.app_identities_calls();
+    sm.publish_bar_state();
+    assert_eq!(
+        handle.app_identities_calls() - calls_before,
+        1,
+        "publish_bar_state must batch all owned window pids into one app_identities call"
+    );
+    let expected_for_order: Vec<String> = sm.workspaces[0]
+        .owned_iter()
+        .map(|wid| match wid {
+            100 | 200 => "Terminal".to_owned(),
+            300 => "org.example.BundleOnly".to_owned(),
+            400 => "unknown".to_owned(),
+            other => panic!("unexpected window id {other}"),
+        })
+        .collect();
+    assert_eq!(
+        latest_state(&bar_rx).workspaces[0].windows,
+        expected_for_order
+    );
+}
+
+#[test]
 fn dead_pid_sweep_expires_pid_with_only_unconfirmed_seatbelt_entry() {
     let (mut sm, handle) = setup_with_handle(1);
     handle.inject_running_app(77);
@@ -253,7 +376,7 @@ fn dead_pid_sweep_expires_pid_with_only_unconfirmed_seatbelt_entry() {
     handle.simulate_missed_termination(77);
 
     assert!(!sm.store.all_pids().contains_key(&77));
-    assert!(!handle.observers().contains(&77));
+    assert!(!handle.cached_pids().contains(&77));
     assert!(
         sm.rediscovery_hint(300, 77).is_some(),
         "precondition: unconfirmed seatbelt record still exists for dead pid 77"

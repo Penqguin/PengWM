@@ -54,15 +54,16 @@ comes from the design skill, not this file.
   survives the evictable element cache and its fallback
   re-classification. Ask the store, never re-derive from `window_kind`.
 - **App identity** — The `pid → (bundle id, display name)` read behind
-  routing, placement capture, and menubar labels. One memoized ask at
-  the `OsAdapter` seam (`app_identities` batched for a pass,
-  `app_identity` for events): the adapter resolves misses against one
-  `NSWorkspace` scan instead of two scans per pid, and the memo is
-  garbage-collected against the live-pid snapshot so a recycled pid can
-  never inherit a dead app's identity. Every consumer of identity asks
-  this one seam; the answer is also the consistency point — all checks
-  in a routing pass see the same resolution, not consecutive live
-  scans.
+  routing, placement capture, and menubar labels. Owned inside
+  `MacOsAdapter`'s unified per-PID resource table alongside each PID's
+  app-level `AXUIElementRef`, behind one memoized ask at the `OsAdapter`
+  seam (`app_identities` batched for a pass, `app_identity` for events):
+  resolved identities cache positively (60 s TTL), unresolved/non-AppKit
+  PIDs cache negatively (10 s TTL) and prune on miss resolution and
+  dead-PID sweeps (`cached_pids` + `forget_pid`) without entering
+  `observed_pids` (so identity-only PIDs are never polled for windows).
+  Every consumer of identity — including menubar labels — asks this one
+  seam directly.
 - **Placement memory** — The session's durable "where did this window
   live" record: bundle + title → workspace **name** (per window,
   projected from the seatbelt at every save by `SessionPersistence` in

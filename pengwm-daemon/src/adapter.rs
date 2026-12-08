@@ -195,9 +195,9 @@ pub trait ObserverRegistry {
         self.attach_observer(pid);
     }
     fn detach_observer(&mut self, pid: i32);
-    /// Pids with an attached observer — the dead-pid sweep's suspect set:
-    /// an observer whose app died without a termination notification is a
-    /// stranded `AXObserverRef` + app element + runloop-source retain.
+    /// Pids with an attached observer. Drives the 2 s window-polling safety
+    /// net and aged-observer renewal; never includes identity-only or
+    /// app-element-only pids (see `OsAdapter::cached_pids`).
     fn observed_pids(&self) -> Vec<i32>;
     /// Replace observers attached longer than `older_than` (ADR-0010).
     /// Window retirement omits `AXObserverRemoveNotification` RPCs to avoid
@@ -334,6 +334,14 @@ pub trait OsAdapter: ObserverRegistry {
     /// windows that closed during sleep between the resync and the
     /// untrack), so the tick prunes them here. Returns the eviction count.
     fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize;
+    /// All pids for which the adapter holds any per-pid OS-side resource
+    /// (attached observer, cached app element, or cached identity). The
+    /// 1 Hz dead-pid sweep queries this superset so identity-only and
+    /// app-element-only dead pids are evicted alongside observed pids,
+    /// without polling them on the 2 s window sweep.
+    fn cached_pids(&self) -> Vec<i32> {
+        self.observed_pids()
+    }
     /// Targeted non-AX liveness check for one pid (`proc_pidinfo` on macOS).
     /// Replaces full running-application scans on the 1 Hz dead-pid sweep.
     fn is_pid_alive(&self, pid: i32) -> bool;

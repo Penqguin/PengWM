@@ -1,4 +1,4 @@
-use crate::adapter::OsAdapter;
+use crate::adapter::{AppIdentity, OsAdapter};
 use crate::config::Settings;
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
@@ -74,16 +74,6 @@ pub struct StateManager {
     /// wins), so this affects windows discovered after the change.
     float_level_overlays: bool,
     new_window_placement: crate::config::NewWindowPlacement,
-    /// pid → menubar app label, cached. Labels resolve over synchronous
-    /// AX reads (each one drawing against the 250 ms message budget), so
-    /// the bar snapshot's cost must not scale with window count ×
-    /// publishes. Resolved answers are cached positively; an app the OS
-    /// could not name is cached *negatively* for `LABEL_NEG_TTL` — a
-    /// hiccup still retries (after the TTL), but a pid that never resolves
-    /// costs at most one lookup per TTL instead of two O(apps) NSWorkspace
-    /// scans on every publish. Entries live until the pid dies
-    /// (`on_app_terminated`).
-    app_labels: HashMap<i32, AppLabel>,
     /// Layout-write policy and the maps it reasons about (skip-if-unchanged,
     /// read-before-write, gone grace, pin backoff, hidden seeding). Owned by
     /// `LayoutWriter` — `StateManager` never touches the maps directly.
@@ -120,24 +110,6 @@ pub struct StateManager {
     /// the 2 s sweep (zero reaper threads).
     autostart_children: crate::child_reaper::ChildReaper,
 }
-
-use crate::adapter::AppIdentity;
-
-/// A menubar app label: a resolved name, or a timestamped "could not
-/// resolve" verdict. The negative side bounds the retry cost of a pid the
-/// OS refuses to name without giving up on it — after `LABEL_NEG_TTL` the
-/// pid is asked again, so an app that names itself late still gets its
-/// real label.
-#[derive(Debug, Clone)]
-enum AppLabel {
-    Pos(String),
-    Neg(Instant),
-}
-
-/// How long a failed label resolution silences retries. Long enough to
-/// absorb an AX hiccup spanning many publishes, short enough that a
-/// late-naming app is relabeled within a bar refresh or two.
-const LABEL_NEG_TTL: Duration = Duration::from_secs(30);
 
 /// A per-manager harness session path: unique within the process so
 /// parallel test threads never race on one file. Not `#[cfg(test)]`:
@@ -242,7 +214,6 @@ impl StateManager {
             float_apps: settings.windows.float_apps.clone(),
             float_level_overlays: settings.windows.float_level_overlays,
             new_window_placement: settings.windows.new_window_placement,
-            app_labels: HashMap::new(), // pid → AppLabel (positive or timestamped negative)
             layout_writer: LayoutWriter::new(),
             drag: DragState::new(),
             space_gate: space_gate::SpaceGate::default(),
@@ -628,58 +599,30 @@ impl StateManager {
         }
     }
 
-    pub(super) fn record_app_label(&mut self, pid: i32, identity: &AppIdentity, now: Instant) {
-        if matches!(self.app_labels.get(&pid), Some(AppLabel::Pos(_))) {
-            return;
-        }
-        let label = identity
-            .name
-            .as_deref()
-            .or(identity.bundle.as_deref())
-            .map(str::to_owned);
-        match label {
-            Some(label) => {
-                self.app_labels.insert(pid, AppLabel::Pos(label));
-            }
-            None => {
-                self.app_labels.insert(pid, AppLabel::Neg(now));
-            }
-        }
-    }
-
     /// Push the current UI state snapshot to the menubar.
     /// Primary-only bar over the global pool (#4/Q14): every workspace is
     /// listed, each output's visible workspace carries the active marker
     /// (`is_visible`, so two outputs → two markers); `active_workspace`
     /// is the focused one.
     fn publish_bar_state(&mut self) {
-        if !self.menubar_enabled || self.ui.is_headless() {
+        if !self.menubar_enabled || !self.ui.receives_bar_messages() {
             return;
         }
         let active_idx = self.active_workspace_idx();
 
-        // Batch one identity lookup across all missing/expired pids.
-        let mut missing_pids: Vec<i32> = self
+        let mut pids: Vec<i32> = self
             .workspaces
             .iter()
             .flat_map(|ws| ws.owned_iter())
             .filter_map(|wid| self.store.pid_for(wid))
-            .filter(|pid| match self.app_labels.get(pid) {
-                Some(AppLabel::Pos(_)) => false,
-                Some(AppLabel::Neg(when)) if when.elapsed() < LABEL_NEG_TTL => false,
-                _ => true,
-            })
             .collect();
-        missing_pids.sort_unstable();
-        missing_pids.dedup();
-        if !missing_pids.is_empty() {
-            let now = Instant::now();
-            let identities = self.os.app_identities(&missing_pids);
-            for pid in missing_pids {
-                let identity = identities.get(&pid).cloned().unwrap_or_default();
-                self.record_app_label(pid, &identity, now);
-            }
-        }
+        pids.sort_unstable();
+        pids.dedup();
+        let identities = if pids.is_empty() {
+            HashMap::new()
+        } else {
+            self.os.app_identities(&pids)
+        };
 
         let workspaces: Vec<BarWorkspace> = self
             .workspaces
@@ -690,11 +633,14 @@ impl StateManager {
                 let windows = ws
                     .owned_iter()
                     .filter_map(|wid| self.store.pid_for(wid))
-                    .map(|pid| match self.app_labels.get(&pid) {
-                        Some(AppLabel::Pos(label)) => label.clone(),
-                        // Unresolved (or awaiting retry): the bar shows the
-                        // placeholder either way.
-                        Some(AppLabel::Neg(_)) | None => "unknown".into(),
+                    .map(|pid| {
+                        identities
+                            .get(&pid)
+                            .and_then(|identity| {
+                                identity.name.as_deref().or(identity.bundle.as_deref())
+                            })
+                            .unwrap_or("unknown")
+                            .to_owned()
                     })
                     .collect();
                 BarWorkspace {

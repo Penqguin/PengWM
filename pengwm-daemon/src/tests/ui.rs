@@ -24,8 +24,14 @@ fn runtime_mode_classifies_all_four_ui_combinations() {
 #[test]
 fn ui_handle_distinguishes_headless_from_noop_and_test_channels() {
     assert!(UiHandle::headless().is_headless());
+    assert!(!UiHandle::headless().receives_bar_messages());
     assert!(!UiHandle::noop().is_headless());
+    assert!(!UiHandle::noop().receives_bar_messages());
     let (tx, _rx) = mpsc::sync_channel(1);
-    assert!(!UiHandle::from_channel(tx).is_headless());
-    assert!(!UiHandle::from_callback(Arc::new(|_| {})).is_headless());
+    let chan = UiHandle::from_channel(tx);
+    assert!(!chan.is_headless());
+    assert!(chan.receives_bar_messages());
+    let cb = UiHandle::from_callback(Arc::new(|_| {}));
+    assert!(!cb.is_headless());
+    assert!(cb.receives_bar_messages());
 }

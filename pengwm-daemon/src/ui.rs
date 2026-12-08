@@ -68,6 +68,13 @@ impl UiHandle {
         matches!(self.sink, UiSink::Headless)
     }
 
+    /// True when `BarMessage` payloads actually reach a consumer (channel or
+    /// callback). Both `Noop` and `Headless` drop bar state updates, so
+    /// `publish_bar_state` skips resolving labels for them.
+    pub fn receives_bar_messages(&self) -> bool {
+        !matches!(self.sink, UiSink::Noop | UiSink::Headless)
+    }
+
     /// Forward `BarMessage` payloads into a test channel.
     pub fn from_channel(tx: mpsc::SyncSender<BarMessage>) -> Self {
         Self {
