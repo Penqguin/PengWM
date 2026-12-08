@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.23 — Smaller daemon and faster layout (2026-12-08)
+
+- Stream split rectangles directly through the layout tree, reducing temporary allocations during layout and drag handling.
+- Reduce idle Native-Space, display, app discovery, and window classification work.
+- Run IPC, signal handling, and child reaping on the main run loop and trim the release binary.
+- Release macOS observer and per-app resources through unified lifecycle paths, and retire windows through synchronous membership updates.
+- Prevent stale layout writes from counting twice toward the learned top inset after display changes.
+
 ## v0.6.22 — Reliable focus watching, single-process UI, and low-memory runtime (2026-12-05)
 
 - **Fixed: click-focusing between applications and across displays (ADR-0013, Spec 0006).**
