@@ -31,7 +31,7 @@ _Avoid_: popup (workspace-bound), ignored window (not re-raised)
 
 **Workspace** — An independent window tree on a single monitor. The deepened interface exposes:
 - `layout(gap_inner, gap_outer) -> HashMap<WindowId, Rect>` — single method that computes global-coordinate rects for every window. Uses stored monitor geometry internally. Tiling is always computed; when `magnified` is set the pinned window is overwritten with a centered 75% overlay; popup members are emitted into the same map without joining the tree.
-- `apply_split_direction(direction)` — the split intent: re-orients the focused Split container, or — when a Window is focused — pends the direction for the next window added. The "only a Split container re-orients" invariant lives here with the tree.
+- `apply_split_direction(direction)` — records `pending_split` for the next window added (focus is always window-centric; split-container focus is unused).
 - Hiding — no workspace method: `StateManager::hide_workspace` sends `all_owned()` (tree members + popups) to `OsAdapter::hide_windows` (batch offscreen). The workspace owns *which* windows; the adapter owns *how* to hide.
 - Admitting — `StateManager::place_admitted` is the one placement tail every admission runs through (`admit_window`, `move_window_between`, the reveal funnel, `reveal_all` popups): a visible target tiles, a hidden target takes the workspace's hide placement via `hide_window_in_workspace` — the "member of a hidden workspace is offscreen" invariant is owned, not remembered by each funnel (the reveal funnel was the admit site that forgot; the tests `reveal_into_a_hidden_workspace_seeds_the_hide_placement` / `popup_reveal_...` pin it). Routing births get the tail inside the shared `admit_window`.
 - Tree internals (`root`, `arena`, `monitor_origin`, `monitor_size`) are private — `focused_node` and `magnified` remain public for daemon integration tests.
@@ -53,11 +53,12 @@ pub trait ObserverRegistry {
 }
 pub trait OsAdapter: ObserverRegistry {
     fn running_app_pids(&self) -> Vec<i32>;
-    fn running_pids_any_policy(&self) -> Vec<i32>;  // liveness for the dead-pid sweep (accessory apps own windows)
+    fn is_pid_alive(&self, pid: i32) -> bool;  // targeted dead-pid liveness (proc_pidinfo on macOS, 0 ObjC allocs)
     fn frontmost_pid(&self) -> Option<i32>;
-    fn poll_windows_for_pid(&self, pid: i32) -> Vec<WindowId>;  // &self interior mut (cache insert); was &mut — batched: poll_windows_for_pids, one call per sweep
+    fn poll_windows_for_pid(&self, pid: i32) -> Vec<WindowId>;  // &self interior mut (cache insert); batched: poll_windows_for_pids (lazy CGWindowList levels on miss)
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
-    fn active_displays(&self) -> Vec<DisplayInfo>;
+    fn active_displays(&self) -> Vec<DisplayInfo>;  // memoized in MacOsAdapter; invalidated on hotplug/clamp/wake and refreshed explicitly on the 2 s topology sweep
+    fn refresh_displays(&self) -> Vec<DisplayInfo>;  // explicit refresh for the 2 s topology sweep & hotplug/wake recovery
     fn primary_display_id(&self) -> u32;
     fn displays_on_first_desktop(&self) -> Option<HashMap<u32, bool>>;  // native-Space gate: per display "on its first user desktop"; None = detector unavailable (fail open); read-only SkyLight
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> WriteOutcome;  // &self interior (WindowElementCache); position/size/position x3 with readback; typed outcome, never string-matched
@@ -71,9 +72,8 @@ pub trait OsAdapter: ObserverRegistry {
     fn forget_window(&self, window_id: WindowId);   // per-window eviction funnel (destroyed/sweep/gone paths)
     fn forget_pid(&self, pid: i32) -> usize;        // eviction for cached-but-untracked members of a dying pid
     fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize;  // tick cache-vs-store diff
-    fn app_bundle_id(&self, pid: i32) -> Option<String>;
-    fn app_name(&self, pid: i32) -> Option<String>;
-    fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity>;  // batched + memoized identity ask (one NSWorkspace scan per miss wave; see GLOSSARY)
+    fn app_identity(&self, pid: i32) -> Option<AppIdentity>;
+    fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity>;  // batched + memoized identity ask (Arc<str> fields, evicted on forget_pid, targeted lookup for small miss sets; see GLOSSARY)
     // test vocabulary is inherent to TestAdapter/TestHandle, never on the trait:
     // inject_window / inject_app_name / inject_bundle_id + set_fault / clear_fault / displace / writes / rect.
     // Tests hold a TestHandle sharing the boxed adapter's cells (common::setup_with_handle).
@@ -150,10 +150,10 @@ One binary, in-process UI (ADR-0011, revised by ADR-0012). The `NSStatusItem` me
 - **Startup-selected runtime mode (`UI mode` vs `Headless mode`)** — In **UI mode**, `pengwm` enters `NSApplication.run()` and registers `AXObserver`, `CGEventTap`, and `NSTimer`s on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes` so keybinds, AX events, and timers stay responsive while `NSMenu` is tracking (`NSEventTrackingRunLoopMode`). In **Headless mode** (`!menubar.enabled && !pill_enabled` at startup), `pengwm` skips `NSApplication.run()` and pumps `CFRunLoopRunInMode`. Flipping `menubar.enabled` or `pill_enabled` to `true` via `reload-config` while in Headless mode requires restarting the daemon.
 - **Self-PID exclusion** — `EventLoop::assemble` passes `vec![std::process::id() as i32]` as `excluded_pids` so `StateManager` never observes, tracks, or tiles `pengwm`'s own transient pill `HudWindow`s.
 - **Resident degraded Accessibility mode** — if `is_process_trusted()` is false at startup, `pengwm` stays resident and polls trust every 1 s in both modes, activating the full daemon runtime automatically when granted: in **UI mode** it also shows `"PengWM needs Accessibility ⚠"` in the menubar (when enabled, opening System Settings → Accessibility); in **Headless mode** it prompts once via `request_trusted_access()`, logs to stderr, and polls every 1 s while handling `SIGINT`/`SIGTERM` cleanly.
-- **Live `[menubar] enabled` toggle (UI mode)** — in **UI mode**, `reload-config` calls `ui.set_menubar_enabled(...)` → `macos::menubar::set_enabled(...)` to add or remove the `NSStatusItem` live (and lazily start `update_check::ensure_started` on first enable).
+- **Live `[menubar] enabled` toggle (UI mode)** — in **UI mode**, `reload-config` calls `ui.set_menubar_enabled(...)` → `macos::menubar::set_enabled(...)` to add or remove the `NSStatusItem` live (and arm/disarm the thread-0 6-hour `update_check` cadence so disabling the menubar stops future checks).
 - **`ipc::send_command`** — one command-socket client shared by the `pengwm` CLI; `ipc::COMMAND_SOCKET_PATH` is the single socket-path constant (`ipc_server::DEFAULT_SOCKET_PATH`). The client **bounds its wait for the daemon's reply (3s read timeout)**.
-- **`launchd.rs`** — LaunchAgent awareness on the daemon side. On current macOS `KeepAlive { SuccessfulExit = false }` respawns the job even after a clean exit 0 (observed live), so "quit stays quit" cannot live in the plist: the daemon deregisters the job (`bootout`) on every clean shutdown (`pengwm quit`, menubar Quit, SIGTERM via the ctrlc handler). `RunAtLoad` re-registers at the next login. **Second daemon on a live daemon's socket:** bind-first refuses (probe says "live daemon"), so a launch can never steal the path — but two daemons still tile at once if a rogue `rm` let the second bind, so stop the old one first (`pengwm quit` / SIGTERM), then start. **Rogue `rm` while running is self-healing:** the server's accept loop runs a per-tick socket-identity check (`socket_guard.rs`) — it compares the bound path's inode against the identity captured at bind time, and on a missing or foreign file logs loudly (including whether a live peer answers on it) and rebinds, so the CLI recovers within one poll instead of hitting `ECONNREFUSED` forever against an unlinked vnode (the old ghost-daemon state).
-- **`BarMessage`** — `State(BarState)` (workspace names/window counts/active marker + split direction) and transient `Pill` / `PillHide` / `PillRetain`, delivered in-process through `UiHandle`.
+- **`launchd.rs`** — LaunchAgent awareness on the daemon side. On current macOS `KeepAlive { SuccessfulExit = false }` respawns the job even after a clean exit 0 (observed live), so "quit stays quit" cannot live in the plist: the daemon deregisters the job (`bootout`) on every clean shutdown (`pengwm quit`, menubar Quit, `SIGINT`/`SIGTERM` via GCD `DISPATCH_SOURCE_TYPE_SIGNAL`). `RunAtLoad` re-registers at the next login. **Second daemon on a live daemon's socket:** bind-first refuses (probe says "live daemon"), so a launch can never steal the path — but two daemons still tile at once if a rogue `rm` let the second bind, so stop the old one first (`pengwm quit` / SIGTERM), then start. **Rogue `rm` while running is self-healing:** `IpcServer` runs `SocketGuard::tick` (`socket_guard.rs`) on the 2 s sweep — comparing the bound path's inode against the identity captured at bind time, and on a missing or foreign file logging loudly (including whether a live peer answers on it) and rebinding onto the `CFRunLoop`, so the CLI recovers instead of hitting `ECONNREFUSED` forever against an unlinked vnode (the old ghost-daemon state).
+- **`BarMessage`** — strictly in-process (no serde derives since ADR-0011): `State(BarState)` (workspace names/window counts/active marker) and transient `Pill` / `PillHide` / `PillRetain`, delivered through `UiHandle`.
 - The custom status bar remains removed. The in-process menubar icon and transient workspace pills are PengWM's UI surfaces; workspace layout uses display bounds supplied by macOS and has no custom bar reservation.
 
 ## Command Vocabulary

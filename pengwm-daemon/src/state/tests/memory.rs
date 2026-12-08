@@ -1,4 +1,4 @@
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 use super::super::StateManager;
 use super::common::{make_adapter, setup_with_handle, test_dispatcher};
@@ -9,7 +9,7 @@ use crate::ui::UiHandle;
 /// Harness like `common::setup_with_handle`, with pids excluded from
 /// management (the menubar role).
 fn setup_with_excluded(display_count: u32, excluded: Vec<i32>) -> (StateManager, TestHandle) {
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     let dispatcher = test_dispatcher();
     let adapter: TestAdapter = make_adapter(display_count);
     let handle = TestHandle::new(adapter);
@@ -112,6 +112,26 @@ fn dead_pid_sweep_runs_the_termination_funnel() {
         handle.forgotten().is_empty() && handle.forgotten_pids().is_empty(),
         "cleanup is one-shot: the second reconcile finds nothing dead"
     );
+}
+
+#[test]
+fn dead_pid_sweep_queries_only_suspect_pids() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_running_app(99); // alive and running, but never observed or tracked
+    sm.on_window_created(100, 42);
+    handle.simulate_missed_termination(42);
+
+    handle.clear_pid_liveness_checks();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+
+    let checked = handle.pid_liveness_checks();
+    assert!(checked.contains(&42), "suspect pid 42 must be checked");
+    assert!(
+        !checked.contains(&99),
+        "unrelated running pid 99 must not be queried: {checked:?}"
+    );
+    assert!(!sm.store.contains(100));
 }
 
 #[test]

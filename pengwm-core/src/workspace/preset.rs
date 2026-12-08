@@ -41,17 +41,6 @@ impl LayoutPreset {
         }
     }
 
-    pub fn parse_name(s: &str) -> Option<Self> {
-        match s {
-            "even-horizontal" => Some(LayoutPreset::EvenHorizontal),
-            "even-vertical" => Some(LayoutPreset::EvenVertical),
-            "main-horizontal" => Some(LayoutPreset::MainHorizontal),
-            "main-vertical" => Some(LayoutPreset::MainVertical),
-            "tiled" => Some(LayoutPreset::Tiled),
-            _ => None,
-        }
-    }
-
     pub fn all() -> [LayoutPreset; 5] {
         [
             LayoutPreset::EvenHorizontal,
@@ -265,10 +254,7 @@ impl Workspace {
     }
 
     fn alloc_window(&mut self, window_id: WindowId) -> NodeId {
-        self.arena.alloc(NodeData::Window {
-            window_id,
-            is_focused: false,
-        })
+        self.arena.alloc(NodeData::Window { window_id })
     }
 
     /// Allocate a split with caller-chosen shares (the presets carry

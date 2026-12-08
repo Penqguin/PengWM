@@ -214,18 +214,18 @@ pub fn snapshot_from(
 }
 
 /// Atomically write the session to `path` (tmp+rename+fsync parent).
-pub fn save_to(session: &Session, path: &Path) -> anyhow::Result<()> {
+pub fn save_to(session: &Session, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let toml_str = toml::to_string_pretty(session)?;
+    let toml_str = toml::to_string_pretty(session).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, toml_str)?;
+    std::fs::write(&tmp, toml_str).map_err(|e| e.to_string())?;
     // Best-effort fsync the tmp file before rename.
     if let Ok(f) = std::fs::File::open(&tmp) {
         let _ = f.sync_all();
     }
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     // Fsync parent directory for durability (best-effort).
     if let Some(parent) = path.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {
@@ -383,5 +383,31 @@ mod tests {
         let bad_toml = toml_str.replace("42 = 3", "not-a-u32 = 3");
         assert_ne!(bad_toml, toml_str);
         assert!(toml::from_str::<Session>(&bad_toml).is_err());
+    }
+
+    #[test]
+    fn state_toml_v1_with_legacy_is_focused_deserializes() {
+        let mut ws = Workspace::new("Dev".into(), 1, (0, 0), (1920, 1080));
+        ws.add_window(101, None);
+        let sess = Session::new(vec![ws], BTreeMap::from([(1, 0)]), vec![], 10.0, 5.0);
+
+        // Inject legacy `is_focused = true` into the serialized TOML Window node.
+        let toml_str = toml::to_string_pretty(&sess).unwrap();
+        let legacy_toml = toml_str.replace("window_id = 101", "window_id = 101\nis_focused = true");
+        assert_ne!(legacy_toml, toml_str);
+        let loaded_toml: Session =
+            toml::from_str(&legacy_toml).expect("legacy state.toml v1 with is_focused must load");
+        assert_eq!(loaded_toml.workspaces[0].all_windows(), vec![101]);
+        assert_eq!(loaded_toml.workspaces[0].focused_window_id(), Some(101));
+
+        // Also verify legacy JSON payload containing `"is_focused": true`.
+        let json_str = serde_json::to_string(&sess).unwrap();
+        let legacy_json =
+            json_str.replace("\"window_id\":101", "\"window_id\":101,\"is_focused\":true");
+        assert_ne!(legacy_json, json_str);
+        let loaded_json: Session = serde_json::from_str(&legacy_json)
+            .expect("legacy JSON session with is_focused must load");
+        assert_eq!(loaded_json.workspaces[0].all_windows(), vec![101]);
+        assert_eq!(loaded_json.workspaces[0].focused_window_id(), Some(101));
     }
 }

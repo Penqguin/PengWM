@@ -92,40 +92,6 @@ impl Command {
                 .ok()
                 .map(|pixels| Command::SetGapInner { pixels });
         }
-        if let Some(dir) = s.strip_prefix("focus-display-") {
-            return match dir {
-                "left" => Some(Command::FocusDisplay {
-                    direction: Direction::Left,
-                }),
-                "right" => Some(Command::FocusDisplay {
-                    direction: Direction::Right,
-                }),
-                "up" => Some(Command::FocusDisplay {
-                    direction: Direction::Up,
-                }),
-                "down" => Some(Command::FocusDisplay {
-                    direction: Direction::Down,
-                }),
-                _ => None,
-            };
-        }
-        if let Some(dir) = s.strip_prefix("move-window-to-display-") {
-            return match dir {
-                "left" => Some(Command::MoveWindowToDisplay {
-                    direction: Direction::Left,
-                }),
-                "right" => Some(Command::MoveWindowToDisplay {
-                    direction: Direction::Right,
-                }),
-                "up" => Some(Command::MoveWindowToDisplay {
-                    direction: Direction::Up,
-                }),
-                "down" => Some(Command::MoveWindowToDisplay {
-                    direction: Direction::Down,
-                }),
-                _ => None,
-            };
-        }
         None
     }
 
@@ -348,7 +314,7 @@ pub struct WorkspaceInfo {
 }
 
 /// Messages the daemon pushes to the in-process UI layer (`menubar` + `hud`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum BarMessage {
     State(BarState),
     Pill {
@@ -362,7 +328,7 @@ pub enum BarMessage {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PillCard {
     pub display_id: u32,
     pub number: usize,
@@ -376,27 +342,22 @@ impl PillCard {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BarWorkspace {
     pub name: String,
-    pub monitor_id: u32,
     pub window_count: usize,
     pub active: bool,
     /// Display names of the apps owning each window in this workspace (e.g.
     /// `["Safari", "Terminal"]`). One entry per window; consumers that only
-    /// need counts ignore it. `#[serde(default)]` keeps old payloads readable.
-    #[serde(default)]
+    /// need counts ignore it.
     pub windows: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BarState {
     pub workspaces: Vec<BarWorkspace>,
     /// Index into `workspaces` of the currently focused workspace.
     pub active_workspace: usize,
-    /// Split direction of the active workspace's focused split container.
-    /// `None` when there is no split.
-    pub split_direction: Option<SplitDirection>,
 }
 
 #[cfg(test)]
@@ -523,21 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn bar_state_roundtrips() {
-        use crate::command::{BarMessage, BarState, BarWorkspace};
-        let state = BarState {
-            workspaces: vec![BarWorkspace {
-                name: "ws-1".into(),
-                monitor_id: 1,
-                window_count: 2,
-                active: true,
-                windows: vec!["Safari".into(), "Terminal".into()],
-            }],
-            active_workspace: 0,
-            split_direction: Some(SplitDirection::Vertical),
+    fn pill_card_label_formats_number_and_name() {
+        let card = PillCard {
+            display_id: 1,
+            number: 2,
+            name: "work".into(),
+            focused: true,
         };
-        let json = serde_json::to_string(&BarMessage::State(state)).unwrap();
-        let back: BarMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, BarMessage::State(_)));
+        assert_eq!(card.label(), "2 · work");
     }
 }

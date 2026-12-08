@@ -1,7 +1,7 @@
+use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 
 use pengwm_core::command::BarMessage;
-use tokio::sync::mpsc;
 
 use crate::config::Settings;
 
@@ -45,7 +45,7 @@ pub struct UiHandle {
 enum UiSink {
     Noop,
     Headless,
-    Channel(mpsc::Sender<BarMessage>),
+    Channel(mpsc::SyncSender<BarMessage>),
     Callback(Arc<dyn Fn(UiEvent) + Send + Sync>),
 }
 
@@ -69,7 +69,7 @@ impl UiHandle {
     }
 
     /// Forward `BarMessage` payloads into a test channel.
-    pub fn from_channel(tx: mpsc::Sender<BarMessage>) -> Self {
+    pub fn from_channel(tx: mpsc::SyncSender<BarMessage>) -> Self {
         Self {
             sink: UiSink::Channel(tx),
         }
@@ -146,7 +146,7 @@ mod tests {
     fn ui_handle_distinguishes_headless_from_noop_and_test_channels() {
         assert!(UiHandle::headless().is_headless());
         assert!(!UiHandle::noop().is_headless());
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = mpsc::sync_channel(1);
         assert!(!UiHandle::from_channel(tx).is_headless());
         assert!(!UiHandle::from_callback(Arc::new(|_| {})).is_headless());
     }

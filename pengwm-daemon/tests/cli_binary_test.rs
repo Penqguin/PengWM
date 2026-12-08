@@ -23,7 +23,7 @@ fn test_socket_path() -> String {
 fn cli_binary_dispatches_to_server() {
     let socket_path = test_socket_path();
     let _ = std::fs::remove_file(&socket_path);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let st = tx.clone();
     let server_socket = socket_path.clone();
     std::thread::spawn(move || ipc_server::start_ipc_server_with_path(st, &server_socket));
@@ -38,9 +38,7 @@ fn cli_binary_dispatches_to_server() {
     }
 
     let server = std::thread::spawn(move || {
-        if let Some(pengwm_daemon::event_loop::DaemonEvent::Command(_cmd, resp_tx)) =
-            rx.blocking_recv()
-        {
+        if let Ok(pengwm_daemon::event_loop::DaemonEvent::Command(_cmd, resp_tx)) = rx.recv() {
             let _ = resp_tx
                 .expect("IPC command carries a reply slot")
                 .try_send(pengwm_core::command::DaemonResponse::Ack);

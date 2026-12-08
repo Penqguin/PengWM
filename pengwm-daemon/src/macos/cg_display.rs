@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::mpsc;
 
 use pengwm_core::layout::Rect;
-use tokio::sync::mpsc;
 
 use crate::adapter::DisplayInfo;
 use crate::event_loop::DaemonEvent;
@@ -118,17 +118,18 @@ impl DisplayGeometryTracker {
     }
 
     /// Record WindowServer-verified top-row clamp evidence; promotes a learned
-    /// top band after repeated consistent observations.
+    /// top band after repeated consistent observations. Returns `true` when a
+    /// learned band changed effective display geometry.
     pub fn record_top_row_clamp(
         &mut self,
         snapshots: &[RawDisplaySnapshot],
         target: Rect,
         actual: Rect,
-    ) {
+    ) -> bool {
         let correction = actual.y - target.y;
         if !(MIN_BAND_CORRECTION..=MAX_BAND_CORRECTION).contains(&correction) {
             self.clear_pending_at(snapshots, target);
-            return;
+            return false;
         }
         let target_cx = target.x + target.width / 2.0;
         let target_cy = target.y + target.height / 2.0;
@@ -136,20 +137,24 @@ impl DisplayGeometryTracker {
             .iter()
             .find(|s| s.contains_point(target_cx, target_cy))
         else {
-            return;
+            return false;
         };
         let actual_cx = actual.x + actual.width / 2.0;
         let actual_cy = actual.y + actual.height / 2.0;
         if !snap.contains_point(actual_cx, actual_cy) {
             self.pending_evidence.remove(&snap.id);
-            return;
+            return false;
         }
 
-        let learned = self.learned_top_bands.get(&snap.id).copied().unwrap_or(0) as f64;
-        let candidate = snap.appkit_inset.max(learned) + correction;
+        // Measure the WindowServer-enforced floor directly from the display's
+        // raw physical top (`actual.y - raw_origin.1`) rather than adding
+        // `correction` on top of `learned`: stale writes emitted before the
+        // workspace reseats still carry the pre-learning `target.y`, so adding
+        // `correction` to `learned` double-counted the band (e.g. 25+26=51px).
+        let candidate = actual.y - snap.raw_origin.1 as f64;
         if !(0.0..=MAX_BAND_CORRECTION).contains(&candidate) {
             self.pending_evidence.remove(&snap.id);
-            return;
+            return false;
         }
 
         let candidate = candidate.round() as i32;
@@ -178,7 +183,7 @@ impl DisplayGeometryTracker {
                 entry.observations,
                 REQUIRED_BAND_OBSERVATIONS
             );
-            return;
+            return false;
         }
 
         let band = self
@@ -186,7 +191,7 @@ impl DisplayGeometryTracker {
             .remove(&snap.id)
             .map(|e| e.candidate)
             .unwrap_or(candidate);
-        self.learned_top_bands.insert(snap.id, band);
+        let prev = self.learned_top_bands.insert(snap.id, band);
         log::info!(
             "learned top band for display {}: {}px from {} consistent top-row tile readbacks (target y {}, actual y {}, correction {:.1}px)",
             snap.id,
@@ -196,6 +201,11 @@ impl DisplayGeometryTracker {
             actual.y,
             correction
         );
+        prev != Some(band)
+    }
+
+    pub fn has_pending_evidence(&self) -> bool {
+        !self.pending_evidence.is_empty()
     }
 
     /// Break any incomplete pending band evidence sequence on the display
@@ -332,7 +342,7 @@ const kCGDisplayRemoveFlag: CGDisplayChangeFlags = 1 << 1;
 #[allow(non_upper_case_globals)]
 const kCGDisplaySetModeFlag: CGDisplayChangeFlags = 1 << 3;
 
-pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
+pub fn register_hotplug_callback(event_tx: mpsc::SyncSender<DaemonEvent>) {
     let ctx = Box::into_raw(Box::new(event_tx)) as *mut c_void;
 
     unsafe {
@@ -343,13 +353,15 @@ pub fn register_hotplug_callback(event_tx: mpsc::Sender<DaemonEvent>) {
 /// Force AppKit's cached screen list to re-derive from the window server.
 pub fn refresh_appkit_screen_list() {
     use objc2_foundation::{NSNotificationCenter, NSString};
-    let center = NSNotificationCenter::defaultCenter();
-    unsafe {
-        center.postNotificationName_object(
-            &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
-            None,
-        );
-    }
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSNotificationCenter::defaultCenter();
+        unsafe {
+            center.postNotificationName_object(
+                &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
+                None,
+            );
+        }
+    });
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -372,7 +384,7 @@ unsafe extern "C" fn hotplug_callback(
     flags: CGDisplayChangeFlags,
     refcon: *mut c_void,
 ) {
-    let tx = &*(refcon as *const mpsc::Sender<DaemonEvent>);
+    let tx = &*(refcon as *const mpsc::SyncSender<DaemonEvent>);
 
     let mut reconfigured = false;
     if flags & kCGDisplayAddFlag != 0 {
@@ -391,6 +403,7 @@ unsafe extern "C" fn hotplug_callback(
         reconfigured = true;
     }
     if reconfigured {
+        crate::macos::spaces::invalidate_uuid_cache();
         refresh_appkit_screen_list();
         log::debug!("AppKit screen list refreshed after display reconfiguration");
         crate::ui::wake_main_loop();
@@ -546,5 +559,30 @@ mod tests {
         tracker.resolve(&[snap(2, (1920, 0), (1600, 900), 0.0)]);
         let replugged = tracker.resolve(&resized);
         assert_eq!(replugged[0].origin, (0, 25));
+    }
+
+    #[test]
+    fn repeated_stale_targets_after_learning_do_not_double_count_band() {
+        let mut tracker = DisplayGeometryTracker::new();
+        // Secondary display with 0px AppKit visibleFrame inset but a 30px
+        // WindowServer menu bar and 5px outer gap (target.y = 5, actual.y = 30).
+        let snaps = [snap(5, (-1135, 0), (1135, 789), 0.0)];
+        let stale_target = Rect::new(-1130.0, 5.0, 1125.0, 779.0);
+        let clamped_actual = Rect::new(-1130.0, 30.0, 1125.0, 754.0);
+
+        // First two observations learn the exact 30px menu-bar band.
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        assert!(tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        let first = tracker.resolve(&snaps);
+        assert_eq!(first[0].origin, (-1135, 30));
+        assert_eq!(first[0].size, (1135, 759));
+
+        // Additional writes sent with the pre-reseat target before `heal_topology`
+        // runs must remain idempotent at 30px, never compounding to 55-60px.
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        let second = tracker.resolve(&snaps);
+        assert_eq!(second[0].origin, (-1135, 30));
+        assert_eq!(second[0].size, (1135, 759));
     }
 }

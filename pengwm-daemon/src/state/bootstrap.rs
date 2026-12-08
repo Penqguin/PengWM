@@ -178,11 +178,14 @@ pub fn assemble(
 /// Spawn autostart commands for fresh init (not session restore). One run per
 /// global workspace regardless of its `monitor` hint (#4/Q16): the hint is
 /// placement, not a spawn gate, so undocked launches stay reproducible.
+/// Returns the spawned child handles so `StateManager` reaps them via
+/// `try_wait()` on the 2 s sweep without spawning reaper threads.
 /// No-op when `use_session` is true.
-pub fn maybe_autostart(entries: &[WorkspaceEntry], use_session: bool) {
+pub fn maybe_autostart(entries: &[WorkspaceEntry], use_session: bool) -> Vec<std::process::Child> {
     if use_session {
-        return;
+        return Vec::new();
     }
+    let mut children = Vec::new();
     // cfg(test) guard is now on the caller — this function is pure spawning
     // and can be tested by passing empty entries.
     for entry in entries {
@@ -191,25 +194,20 @@ pub fn maybe_autostart(entries: &[WorkspaceEntry], use_session: bool) {
         }
         for cmd in &entry.autostart {
             log::info!("Autostart for workspace '{}': {}", entry.name, cmd);
-            let _ = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .spawn()
-                .map(|mut child| {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                })
-                .map_err(|e| {
+            match std::process::Command::new("sh").arg("-c").arg(cmd).spawn() {
+                Ok(child) => children.push(child),
+                Err(e) => {
                     log::warn!(
                         "Failed to autostart '{}' for workspace '{}': {}",
                         cmd,
                         entry.name,
                         e
                     );
-                });
+                }
+            }
         }
     }
+    children
 }
 
 #[cfg(test)]

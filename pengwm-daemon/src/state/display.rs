@@ -4,7 +4,7 @@ use crate::config::WorkspaceEntry;
 use pengwm_core::tree::{Direction, WindowId};
 use pengwm_core::workspace::Workspace;
 
-use crate::adapter::{DisplayInfo, OsAdapter};
+use crate::adapter::DisplayInfo;
 
 /// Owns the display ↔ workspace registry: `active_workspaces` (which flat
 /// workspace index is visible per monitor) and the `workspace_entries` that
@@ -23,6 +23,7 @@ pub struct DisplaySet {
 }
 
 impl DisplaySet {
+    #[cfg(test)]
     pub fn new(entries: Vec<WorkspaceEntry>) -> Self {
         Self {
             active: BTreeMap::new(),
@@ -57,10 +58,6 @@ impl DisplaySet {
         &mut self.active
     }
 
-    pub fn entries(&self) -> &[WorkspaceEntry] {
-        &self.entries
-    }
-
     pub fn set_entries(&mut self, entries: Vec<WorkspaceEntry>) {
         self.entries = entries;
     }
@@ -74,16 +71,6 @@ impl DisplaySet {
     }
 
     // -- global pool helpers (one tree per name; `monitor_id` is assignment) --
-
-    /// Flat indices of workspaces assigned to `monitor`.
-    pub fn workspaces_on(&self, monitor: u32, workspaces: &[Workspace]) -> Vec<usize> {
-        workspaces
-            .iter()
-            .enumerate()
-            .filter(|(_, ws)| ws.monitor_id == monitor)
-            .map(|(i, _)| i)
-            .collect()
-    }
 
     /// Flat index of the visible workspace on `monitor`, if any.
     pub fn visible_on(&self, monitor: u32) -> Option<usize> {
@@ -118,54 +105,6 @@ impl DisplaySet {
             return None;
         }
         Some(n - 1)
-    }
-
-    /// First workspace after `start` (wrapping over the global pool) with
-    /// room for another window. `None` when every workspace is at capacity.
-    /// Global spill (#1/Q5): overflow is no longer confined to one monitor.
-    pub fn next_with_room(&self, workspaces: &[Workspace], start: usize) -> Option<usize> {
-        if start >= workspaces.len() || workspaces.is_empty() {
-            return None;
-        }
-        let n = workspaces.len();
-        for offset in 1..=n {
-            let idx = (start + offset) % n;
-            if workspaces[idx].window_count() < self.max_tiles {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    /// Overflow redirect: `target` itself when it has room, else the next
-    /// global workspace with room. `None` when the pool is full.
-    pub fn target_with_room(&self, workspaces: &[Workspace], target: usize) -> Option<usize> {
-        if target >= workspaces.len() {
-            return None;
-        }
-        if workspaces[target].window_count() < self.max_tiles {
-            return Some(target);
-        }
-        self.next_with_room(workspaces, target)
-    }
-
-    /// Decide a focused-window move onto `target`: `target` itself with room,
-    /// else the global overflow redirect. `None` when the move
-    /// is a no-op (`from == target`) or every workspace is full.
-    /// The caller moves the window and re-layouts visible ends — DisplaySet
-    /// answers, commands execute. (Moves to another output bypass the cap
-    /// via `move_window_to_display` — #2/Q10 — and never reach this funnel.)
-    pub fn plan_move(
-        &self,
-        workspaces: &[Workspace],
-        from: usize,
-        target: usize,
-    ) -> Option<MoveDecision> {
-        if from == target || from >= workspaces.len() {
-            return None;
-        }
-        self.target_with_room(workspaces, target)
-            .map(|to| MoveDecision { from, to })
     }
 
     /// Decide a switch to global workspace `target` from the focused output
@@ -213,8 +152,8 @@ impl DisplaySet {
                 let focus = Self::switch_focus(&workspaces[target], focus_first);
                 Some(SwitchDecision {
                     show: target,
-                    hide: vec![],
-                    relayout: vec![],
+                    hide: None,
+                    relayout: None,
                     focus,
                     focus_only: true,
                 })
@@ -228,8 +167,8 @@ impl DisplaySet {
                 let focus = Self::switch_focus(&workspaces[target], focus_first);
                 Some(SwitchDecision {
                     show: target,
-                    hide: vec![current],
-                    relayout: vec![target],
+                    hide: Some(current),
+                    relayout: Some(target),
                     focus,
                     focus_only: false,
                 })
@@ -450,13 +389,16 @@ impl DisplaySet {
     /// CG event each): a missed, dropped, or out-of-order event costs one
     /// call of this — a hotplug hint, the tick, or a wake resync — and the
     /// topology is healed. Answers a `TopologySync`; the caller executes.
-    pub fn sync(&mut self, workspaces: &mut [Workspace], os: &dyn OsAdapter) -> TopologySync {
-        let infos = os.active_displays();
-        let mut primary = os.primary_display_id();
+    pub fn sync(
+        &mut self,
+        workspaces: &mut [Workspace],
+        infos: &[DisplayInfo],
+        mut primary: u32,
+    ) -> TopologySync {
         if !infos.iter().any(|d| d.id == primary) {
             primary = infos.first().map(|d| d.id).unwrap_or(primary);
         }
-        self.sync_with(workspaces, &infos, primary)
+        self.sync_with(workspaces, infos, primary)
     }
 
     /// The pure planner behind `sync`, driven by an already-retrieved display
@@ -574,18 +516,9 @@ impl DisplaySet {
     }
 }
 
-/// A decided focused-window move: the `from` workspace loses the window,
-/// the `to` workspace gains it. Answered by `DisplaySet`, executed by the
-/// caller (tree mutation + visible-end re-layouts stay with `StateManager`).
-#[derive(Debug)]
-pub struct MoveDecision {
-    pub from: usize,
-    pub to: usize,
-}
-
 /// A decided workspace switch: `show` becomes visible on the focused output,
-/// `hide` are the now-hidden siblings to park offscreen, `relayout` the
-/// workspaces needing `apply_layout`, `focus` the window the caller must
+/// `hide` is the now-hidden sibling to park offscreen, `relayout` the
+/// workspace needing `apply_layout`, `focus` the window the caller must
 /// raise via the `OsAdapter` seam (`None` when the destination is empty).
 /// `focus_only` marks the i3 cross-output case: the workspace is visible on
 /// another output, so focus moves there and nothing is hidden, re-seated or
@@ -594,8 +527,8 @@ pub struct MoveDecision {
 #[derive(Debug)]
 pub struct SwitchDecision {
     pub show: usize,
-    pub hide: Vec<usize>,
-    pub relayout: Vec<usize>,
+    pub hide: Option<usize>,
+    pub relayout: Option<usize>,
     pub focus: Option<WindowId>,
     pub focus_only: bool,
 }
@@ -640,7 +573,7 @@ impl TopologySync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::DisplayInfo;
+    use crate::adapter::{DisplayInfo, OsAdapter};
     use crate::adapter_test::TestAdapter;
     use pengwm_core::workspace::Workspace;
 
@@ -709,7 +642,11 @@ mod tests {
         adapter.displays = test_displays_two();
         // One display shows entry 0; entry 1 is hidden → the new output
         // shows it, re-pointed at real geometry.
-        let sync = ds.sync(&mut wss, &adapter);
+        let sync = ds.sync(
+            &mut wss,
+            &adapter.active_displays(),
+            adapter.primary_display_id(),
+        );
         assert_eq!(sync.shown, vec![1]);
         assert!(sync.hidden.is_empty());
         assert_eq!(ds.active.get(&2), Some(&1));
@@ -743,7 +680,11 @@ mod tests {
         ];
         // Both workspaces are already visible; display 3 gets no seat rather
         // than claiming one whose output is another display.
-        let sync = ds.sync(&mut wss, &adapter);
+        let sync = ds.sync(
+            &mut wss,
+            &adapter.active_displays(),
+            adapter.primary_display_id(),
+        );
         assert!(sync.is_noop());
         assert!(!ds.active.contains_key(&3));
     }
@@ -758,7 +699,11 @@ mod tests {
         let mut adapter = TestAdapter::new();
         adapter.displays = test_displays_one();
         ds.set_focused_output(2);
-        let sync = ds.sync(&mut wss, &adapter);
+        let sync = ds.sync(
+            &mut wss,
+            &adapter.active_displays(),
+            adapter.primary_display_id(),
+        );
         assert!(wss.iter().all(|ws| ws.monitor_id == 1));
         assert_eq!(wss.len(), 2);
         assert!(!ds.active.contains_key(&2));
@@ -788,7 +733,11 @@ mod tests {
                 size: (1920, 1080),
             },
         ];
-        let sync = ds.sync(&mut wss, &adapter);
+        let sync = ds.sync(
+            &mut wss,
+            &adapter.active_displays(),
+            adapter.primary_display_id(),
+        );
         assert_eq!(wss[0].monitor_size(), (2560, 1440));
         assert_eq!(wss[1].monitor_size(), (1920, 1080));
         assert!(!sync.is_noop());
@@ -802,38 +751,15 @@ mod tests {
         ds.init_workspaces(&mut wss, &test_displays_two(), 1);
         let mut adapter = TestAdapter::new();
         adapter.displays = test_displays_two();
-        let sync = ds.sync(&mut wss, &adapter);
+        let sync = ds.sync(
+            &mut wss,
+            &adapter.active_displays(),
+            adapter.primary_display_id(),
+        );
         assert!(sync.is_noop());
     }
 
     // -- routing helpers (global pool) --
-
-    #[test]
-    fn next_with_room_spills_globally() {
-        let ds = DisplaySet::with_max_tiles(vec![], 2);
-        let mut wss = vec![
-            Workspace::new("a".into(), 1, (0, 0), (1920, 1080)),
-            Workspace::new("b".into(), 1, (0, 0), (1920, 1080)),
-            Workspace::new("c".into(), 2, (1920, 0), (1920, 1080)),
-        ];
-        wss[0].add_window(1, None);
-        wss[0].add_window(2, None);
-        assert_eq!(ds.next_with_room(&wss, 0), Some(1));
-        // Full workspace spills across outputs now: from 1 → 2, not None.
-        assert_eq!(ds.next_with_room(&wss, 1), Some(2));
-    }
-
-    #[test]
-    fn next_with_room_none_when_pool_full() {
-        let ds = DisplaySet::with_max_tiles(vec![], 1);
-        let mut wss = vec![
-            Workspace::new("a".into(), 1, (0, 0), (1920, 1080)),
-            Workspace::new("b".into(), 2, (1920, 0), (1920, 1080)),
-        ];
-        wss[0].add_window(1, None);
-        wss[1].add_window(2, None);
-        assert_eq!(ds.next_with_room(&wss, 0), None);
-    }
 
     #[test]
     fn resolve_workspace_is_global() {
@@ -846,15 +772,6 @@ mod tests {
         assert_eq!(ds.resolve_workspace(1, &wss), Some(0));
         assert_eq!(ds.resolve_workspace(3, &wss), None);
         assert_eq!(ds.resolve_workspace(0, &wss), None);
-    }
-
-    #[test]
-    fn workspaces_on_reflects_assignment() {
-        let mut ds = DisplaySet::new(entries_two());
-        let mut wss = Vec::new();
-        ds.init_workspaces(&mut wss, &test_displays_two(), 1);
-        assert_eq!(ds.workspaces_on(1, &wss), vec![0]);
-        assert_eq!(ds.workspaces_on(2, &wss), vec![1]);
     }
 
     #[test]
@@ -893,37 +810,6 @@ mod tests {
         assert_eq!(ds.active_workspace_idx(&wss), 0);
     }
 
-    // -- move decisions --
-
-    #[test]
-    fn plan_move_targets_with_room_and_rejects_noop() {
-        let ds = DisplaySet::with_max_tiles(vec![], 2);
-        let wss = vec![
-            Workspace::new("a".into(), 1, (0, 0), (1920, 1080)),
-            Workspace::new("b".into(), 1, (0, 0), (1920, 1080)),
-        ];
-        let dec = ds.plan_move(&wss, 0, 1).unwrap();
-        assert_eq!((dec.from, dec.to), (0, 1));
-        assert!(ds.plan_move(&wss, 0, 0).is_none());
-    }
-
-    #[test]
-    fn plan_move_redirects_overflow_and_fails_when_full() {
-        let ds = DisplaySet::with_max_tiles(vec![], 1);
-        let mut wss = vec![
-            Workspace::new("a".into(), 1, (0, 0), (1920, 1080)),
-            Workspace::new("b".into(), 1, (0, 0), (1920, 1080)),
-        ];
-        wss[1].add_window(9, None);
-        // Target 1 is full → overflow redirects onto 0 (here, back on `from`;
-        // the caller then moves the window onto itself, a harmless no-op).
-        let dec = ds.plan_move(&wss, 0, 1).unwrap();
-        assert_eq!((dec.from, dec.to), (0, 0));
-        // Both full → no decision.
-        wss[0].add_window(8, None);
-        assert!(ds.plan_move(&wss, 0, 1).is_none());
-    }
-
     // -- switch decisions (global pool pull/swap) --
 
     #[test]
@@ -936,8 +822,8 @@ mod tests {
             .plan_switch(1, &mut wss, &test_displays_one(), false)
             .unwrap();
         assert_eq!(dec.show, 1);
-        assert_eq!(dec.hide, vec![0]);
-        assert_eq!(dec.relayout, vec![1]);
+        assert_eq!(dec.hide, Some(0));
+        assert_eq!(dec.relayout, Some(1));
         assert_eq!(dec.focus, None, "empty destination answers no focus");
         assert_eq!(ds.active.get(&1), Some(&1));
     }
@@ -981,12 +867,9 @@ mod tests {
             .plan_switch(1, &mut wss, &test_displays_two(), false)
             .unwrap();
         assert_eq!(dec.show, 1);
+        assert!(dec.hide.is_none(), "nothing to hide: both keep their seats");
         assert!(
-            dec.hide.is_empty(),
-            "nothing to hide: both keep their seats"
-        );
-        assert!(
-            dec.relayout.is_empty(),
+            dec.relayout.is_none(),
             "nothing to re-seat: no rect rewrites"
         );
         assert!(dec.focus_only);

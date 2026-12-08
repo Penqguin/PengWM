@@ -31,16 +31,43 @@ pub enum SplitDirection {
     Vertical,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub enum NodeData {
     Window {
         window_id: WindowId,
-        is_focused: bool,
     },
     Split {
         direction: SplitDirection,
         ratios: Vec<f64>,
     },
+}
+
+impl<'de> Deserialize<'de> for NodeData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        enum NodeDataCompat {
+            Window {
+                window_id: WindowId,
+                // Accept legacy `state.toml` v1 files that persisted `is_focused`.
+                #[serde(default, rename = "is_focused")]
+                _is_focused: serde::de::IgnoredAny,
+            },
+            Split {
+                direction: SplitDirection,
+                ratios: Vec<f64>,
+            },
+        }
+
+        match NodeDataCompat::deserialize(deserializer)? {
+            NodeDataCompat::Window { window_id, .. } => Ok(NodeData::Window { window_id }),
+            NodeDataCompat::Split { direction, ratios } => {
+                Ok(NodeData::Split { direction, ratios })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,16 +76,6 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub data: NodeData,
-}
-
-impl Node {
-    /// The split's shares, when this node is a split.
-    pub fn ratios(&self) -> Option<&[f64]> {
-        match &self.data {
-            NodeData::Split { ratios, .. } => Some(ratios),
-            NodeData::Window { .. } => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,12 +125,8 @@ impl Arena {
         self.nodes.get_mut(&id)
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 
     pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
@@ -130,12 +143,6 @@ impl Arena {
         result
     }
 
-    pub fn is_leaf(&self, id: NodeId) -> bool {
-        self.nodes
-            .get(&id)
-            .is_some_and(|n| matches!(n.data, NodeData::Window { .. }))
-    }
-
     pub fn remove(&mut self, id: NodeId) -> Option<Node> {
         let descendants = self.descendants(id);
         if let Some(node) = self.nodes.get(&id) {
@@ -150,22 +157,6 @@ impl Arena {
             self.nodes.remove(&desc_id);
         }
         root_node
-    }
-
-    pub fn reparent(&mut self, child: NodeId, new_parent: NodeId) {
-        if let Some(node) = self.nodes.get(&child) {
-            if let Some(old_parent_id) = node.parent {
-                if let Some(old_parent) = self.nodes.get_mut(&old_parent_id) {
-                    old_parent.children.retain(|&c| c != child);
-                }
-            }
-        }
-        if let Some(child_node) = self.nodes.get_mut(&child) {
-            child_node.parent = Some(new_parent);
-        }
-        if let Some(parent_node) = self.nodes.get_mut(&new_parent) {
-            parent_node.children.push(child);
-        }
     }
 
     // -- child-list mutation ---------------------------------------------------
@@ -210,22 +201,6 @@ impl Arena {
             .get_mut(&parent)
             .expect("set_children: parent exists")
             .children = children.to_vec();
-    }
-
-    /// Wire `children` as children of `parent` and splice them into the
-    /// list at `pos` (replacing whatever child held `pos` — the caller has
-    /// already taken it). Share policy stays with the caller: an absorbed
-    /// slot's share dividing into the newcomers is the splice caller's
-    /// business, not this container's.
-    pub fn insert_children(&mut self, parent: NodeId, pos: usize, children: &[NodeId]) {
-        for &child in children {
-            self.nodes.get_mut(&child).unwrap().parent = Some(parent);
-        }
-        let node = self
-            .nodes
-            .get_mut(&parent)
-            .expect("insert_children: parent exists");
-        node.children.splice(pos..=pos, children.to_vec());
     }
 
     /// Re-equalize a split's shares across its children. The policy half
@@ -340,13 +315,17 @@ impl Arena {
 mod tests {
     use super::*;
 
+    fn split_ratios(node: &Node) -> Option<&[f64]> {
+        match &node.data {
+            NodeData::Split { ratios, .. } => Some(ratios),
+            NodeData::Window { .. } => None,
+        }
+    }
+
     #[test]
     fn arena_alloc_and_get() {
         let mut arena = Arena::new();
-        let id = arena.alloc(NodeData::Window {
-            window_id: 42,
-            is_focused: true,
-        });
+        let id = arena.alloc(NodeData::Window { window_id: 42 });
         assert_eq!(arena.len(), 1);
         let node = arena.get(id).unwrap();
         assert_eq!(node.id, id);
@@ -357,20 +336,9 @@ mod tests {
     #[test]
     fn arena_remove_leaf_updates_parent() {
         let mut arena = Arena::new();
-        let parent = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ratios: vec![0.5, 0.5],
-        });
-        let child_a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let child_b = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
-        arena.reparent(child_a, parent);
-        arena.reparent(child_b, parent);
+        let child_a = arena.alloc(NodeData::Window { window_id: 1 });
+        let child_b = arena.alloc(NodeData::Window { window_id: 2 });
+        let parent = arena.alloc_split(SplitDirection::Vertical, None, &[child_a, child_b]);
 
         arena.remove(child_a);
         assert_eq!(arena.len(), 2);
@@ -381,72 +349,21 @@ mod tests {
     #[test]
     fn arena_remove_subtree_removes_all() {
         let mut arena = Arena::new();
-        let a = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ratios: vec![0.5, 0.5],
-        });
-        let b = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let c = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
-        arena.reparent(b, a);
-        arena.reparent(c, a);
+        let b = arena.alloc(NodeData::Window { window_id: 1 });
+        let c = arena.alloc(NodeData::Window { window_id: 2 });
+        let a = arena.alloc_split(SplitDirection::Vertical, None, &[b, c]);
 
         arena.remove(a);
         assert_eq!(arena.len(), 0);
     }
 
     #[test]
-    fn arena_reparent_moves_child() {
-        let mut arena = Arena::new();
-        let p1 = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ratios: vec![0.5, 0.5],
-        });
-        let p2 = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Horizontal,
-            ratios: vec![0.5, 0.5],
-        });
-        let child = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        arena.reparent(child, p1);
-        assert_eq!(arena.get(p1).unwrap().children, vec![child]);
-        assert_eq!(arena.get(child).unwrap().parent, Some(p1));
-
-        arena.reparent(child, p2);
-        assert!(arena.get(p1).unwrap().children.is_empty());
-        assert_eq!(arena.get(p2).unwrap().children, vec![child]);
-        assert_eq!(arena.get(child).unwrap().parent, Some(p2));
-    }
-
-    #[test]
     fn arena_descendants_nested() {
         let mut arena = Arena::new();
-        let root = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ratios: vec![0.5, 0.5],
-        });
-        let inner = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Horizontal,
-            ratios: vec![0.5, 0.5],
-        });
-        let leaf_a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let leaf_b = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
-        arena.reparent(inner, root);
-        arena.reparent(leaf_a, inner);
-        arena.reparent(leaf_b, inner);
+        let leaf_a = arena.alloc(NodeData::Window { window_id: 1 });
+        let leaf_b = arena.alloc(NodeData::Window { window_id: 2 });
+        let inner = arena.alloc_split(SplitDirection::Horizontal, None, &[leaf_a, leaf_b]);
+        let root = arena.alloc_split(SplitDirection::Vertical, None, &[inner]);
 
         let desc = arena.descendants(root);
         assert_eq!(desc.len(), 3);
@@ -456,37 +373,16 @@ mod tests {
     }
 
     #[test]
-    fn arena_is_leaf() {
-        let mut arena = Arena::new();
-        let leaf = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let split = arena.alloc(NodeData::Split {
-            direction: SplitDirection::Vertical,
-            ratios: vec![0.5, 0.5],
-        });
-        assert!(arena.is_leaf(leaf));
-        assert!(!arena.is_leaf(split));
-    }
-
-    #[test]
     fn alloc_split_wires_parents_and_equal_shares() {
         let mut arena = Arena::new();
-        let a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let b = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
+        let a = arena.alloc(NodeData::Window { window_id: 1 });
+        let b = arena.alloc(NodeData::Window { window_id: 2 });
         let s = arena.alloc_split(SplitDirection::Vertical, None, &[a, b]);
         assert_eq!(arena.get(s).unwrap().children, vec![a, b]);
         assert!(arena.get(s).unwrap().parent.is_none());
         assert_eq!(arena.get(a).unwrap().parent, Some(s));
         assert_eq!(
-            arena.get(s).unwrap().ratios(),
+            split_ratios(arena.get(s).unwrap()),
             Some(&[0.5, 0.5][..]),
             "shares match the child count by construction"
         );
@@ -495,32 +391,20 @@ mod tests {
     #[test]
     fn attach_scales_shares_and_reparents() {
         let mut arena = Arena::new();
-        let a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
+        let a = arena.alloc(NodeData::Window { window_id: 1 });
         let s = arena.alloc_split(SplitDirection::Vertical, None, &[a]);
-        let c = arena.alloc(NodeData::Window {
-            window_id: 9,
-            is_focused: false,
-        });
+        let c = arena.alloc(NodeData::Window { window_id: 9 });
         arena.attach(s, c);
         assert_eq!(arena.get(c).unwrap().parent, Some(s));
         // Two equal children after the attach: survivors scaled, newcomer equal.
-        assert_eq!(arena.get(s).unwrap().ratios(), Some(&[0.5, 0.5][..]));
+        assert_eq!(split_ratios(arena.get(s).unwrap()), Some(&[0.5, 0.5][..]));
     }
 
     #[test]
     fn replace_child_swaps_slot_and_reparents() {
         let mut arena = Arena::new();
-        let a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let b = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
+        let a = arena.alloc(NodeData::Window { window_id: 1 });
+        let b = arena.alloc(NodeData::Window { window_id: 2 });
         let s = arena.alloc_split(SplitDirection::Vertical, None, &[a]);
         assert!(arena.replace_child(s, a, b));
         assert_eq!(arena.get(s).unwrap().children, vec![b]);
@@ -538,14 +422,8 @@ mod tests {
     #[test]
     fn set_children_wires_parents_without_touching_shares() {
         let mut arena = Arena::new();
-        let a = arena.alloc(NodeData::Window {
-            window_id: 1,
-            is_focused: false,
-        });
-        let b = arena.alloc(NodeData::Window {
-            window_id: 2,
-            is_focused: false,
-        });
+        let a = arena.alloc(NodeData::Window { window_id: 1 });
+        let b = arena.alloc(NodeData::Window { window_id: 2 });
         let s = arena.alloc(NodeData::Split {
             direction: SplitDirection::Vertical,
             ratios: vec![0.75],
@@ -553,11 +431,11 @@ mod tests {
         arena.set_children(s, &[a, b]);
         assert_eq!(arena.get(s).unwrap().children, vec![a, b]);
         assert_eq!(
-            arena.get(s).unwrap().ratios(),
+            split_ratios(arena.get(s).unwrap()),
             Some(&[0.75][..]),
             "wiring is not re-equalizing: share policy stays with the caller"
         );
         arena.equalize(s);
-        assert_eq!(arena.get(s).unwrap().ratios(), Some(&[0.5, 0.5][..]));
+        assert_eq!(split_ratios(arena.get(s).unwrap()), Some(&[0.5, 0.5][..]));
     }
 }

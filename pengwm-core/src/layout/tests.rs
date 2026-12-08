@@ -4,23 +4,14 @@ use std::collections::HashMap;
 
 fn single_window_arena() -> (Arena, NodeId) {
     let mut arena = Arena::new();
-    let id = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: true,
-    });
+    let id = arena.alloc(NodeData::Window { window_id: 1 });
     (arena, id)
 }
 
 fn two_window_arena() -> (Arena, NodeId) {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
     let split = arena.alloc(NodeData::Split {
         direction: SplitDirection::Vertical,
         ratios: vec![0.5, 0.5],
@@ -33,18 +24,9 @@ fn two_window_arena() -> (Arena, NodeId) {
 
 fn three_window_flattened_arena() -> (Arena, NodeId) {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
-    let c = arena.alloc(NodeData::Window {
-        window_id: 3,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
+    let c = arena.alloc(NodeData::Window { window_id: 3 });
     let split = arena.alloc(NodeData::Split {
         direction: SplitDirection::Vertical,
         ratios: vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
@@ -114,14 +96,8 @@ fn layout_two_vertical_with_gap() {
 #[test]
 fn layout_two_horizontal() {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
     let split = arena.alloc(NodeData::Split {
         direction: SplitDirection::Horizontal,
         ratios: vec![0.5, 0.5],
@@ -204,14 +180,8 @@ fn layout_three_vertical_with_gap() {
 #[test]
 fn layout_non_uniform_ratios() {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
     let split = arena.alloc(NodeData::Split {
         direction: SplitDirection::Vertical,
         ratios: vec![0.7, 0.3],
@@ -246,18 +216,9 @@ fn layout_non_uniform_ratios() {
 #[test]
 fn layout_nested() {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
-    let c = arena.alloc(NodeData::Window {
-        window_id: 3,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
+    let c = arena.alloc(NodeData::Window { window_id: 3 });
     let inner = arena.alloc(NodeData::Split {
         direction: SplitDirection::Horizontal,
         ratios: vec![0.5, 0.5],
@@ -291,22 +252,10 @@ fn layout_nested() {
 #[test]
 fn layout_four_alternating_nested_no_gap() {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
-    let c = arena.alloc(NodeData::Window {
-        window_id: 3,
-        is_focused: false,
-    });
-    let d = arena.alloc(NodeData::Window {
-        window_id: 4,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
+    let c = arena.alloc(NodeData::Window { window_id: 3 });
+    let d = arena.alloc(NodeData::Window { window_id: 4 });
 
     // Build the alternating tree: VSplit(A, HSplit(B, VSplit(C, D)))
     let inner_v = arena.alloc(NodeData::Split {
@@ -364,22 +313,10 @@ fn layout_four_alternating_nested_no_gap() {
 #[test]
 fn layout_four_flattened_vertical_with_gap() {
     let mut arena = Arena::new();
-    let a = arena.alloc(NodeData::Window {
-        window_id: 1,
-        is_focused: false,
-    });
-    let b = arena.alloc(NodeData::Window {
-        window_id: 2,
-        is_focused: false,
-    });
-    let c = arena.alloc(NodeData::Window {
-        window_id: 3,
-        is_focused: false,
-    });
-    let d = arena.alloc(NodeData::Window {
-        window_id: 4,
-        is_focused: false,
-    });
+    let a = arena.alloc(NodeData::Window { window_id: 1 });
+    let b = arena.alloc(NodeData::Window { window_id: 2 });
+    let c = arena.alloc(NodeData::Window { window_id: 3 });
+    let d = arena.alloc(NodeData::Window { window_id: 4 });
 
     let split = arena.alloc(NodeData::Split {
         direction: SplitDirection::Vertical,

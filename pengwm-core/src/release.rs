@@ -33,14 +33,6 @@ pub enum UpdateCheck {
     Failed { reason: String },
 }
 
-impl UpdateCheck {
-    /// `true` only when a strictly newer release was found. The convenience
-    /// the menubar poller wants; the CLI wants the full match.
-    pub fn is_update_available(&self) -> bool {
-        matches!(self, UpdateCheck::UpdateAvailable { .. })
-    }
-}
-
 /// Ask GitHub for the latest release and compare it against `current`.
 pub fn check(current: &str) -> UpdateCheck {
     let body = match fetch() {
@@ -161,18 +153,5 @@ mod tests {
         // what they already run, so do not ask them to pay a re-grant.
         assert!(!is_newer("v0.6.1", "0.6.1"));
         assert!(!is_newer("v0.6.1-rc.1", "0.6.1"));
-    }
-
-    #[test]
-    fn availability_convenience() {
-        assert!(UpdateCheck::UpdateAvailable {
-            latest: "v1.0.0".into()
-        }
-        .is_update_available());
-        assert!(!UpdateCheck::UpToDate {
-            latest: "v0.6.1".into()
-        }
-        .is_update_available());
-        assert!(!UpdateCheck::Failed { reason: "x".into() }.is_update_available());
     }
 }

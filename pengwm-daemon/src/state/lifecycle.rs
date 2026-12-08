@@ -32,6 +32,7 @@ impl StateManager {
             log::debug!("Ignoring window {} from excluded pid {}", window_id, pid);
             return;
         }
+        self.record_app_label(pid, identity, Instant::now());
         if self.store.is_parked(window_id) {
             return;
         }
@@ -42,9 +43,6 @@ impl StateManager {
             return;
         }
         self.store.register(window_id, pid);
-        if self.find_workspace_of_any(window_id).is_some() {
-            return;
-        }
 
         // The class rides the element cache — but routing is the moment
         // popup-vs-tile is DECIDED, so the subrole is re-read fresh here
@@ -481,24 +479,41 @@ impl StateManager {
         // Untrack dead members first, so the discovery layouts below
         // compute targets against a tree that no longer holds them.
         self.untrack_unlisted_windows_at(&listings, now);
-        self.discover_listed_windows(&pids, listings, "sync_untracked");
+        self.discover_listed_windows(listings, "sync_untracked");
     }
 
     /// Route every untracked window present in `listings`, batching
-    /// `App identity` once across `pids` so discovery passes (sweep and wake
-    /// resync) share one path.
+    /// `App identity` only for pids that actually own an untracked window
+    /// (zero work on steady-state sweeps).
     pub(super) fn discover_listed_windows(
         &mut self,
-        pids: &[i32],
         listings: Vec<(i32, WindowListing)>,
         source: &str,
     ) {
-        let identities = self.os.app_identities(pids);
+        let mut untracked_pids: Vec<i32> = listings
+            .iter()
+            .filter_map(|(pid, listing)| {
+                let listed = listing.as_answered()?;
+                listed
+                    .iter()
+                    .any(|wid| !self.store.contains(*wid))
+                    .then_some(*pid)
+            })
+            .collect();
+        if untracked_pids.is_empty() {
+            return;
+        }
+        untracked_pids.sort_unstable();
+        untracked_pids.dedup();
+        let identities = self.os.app_identities(&untracked_pids);
         for (pid, listing) in listings {
-            let identity = identities.get(&pid).cloned().unwrap_or_default();
-            let listed = listing.as_answered().unwrap_or(&[]);
-            for window_id in listed.iter().copied() {
+            let Some(listed) = listing.as_answered() else {
+                continue;
+            };
+            let identity = identities.get(&pid);
+            for &window_id in listed {
                 if !self.store.contains(window_id) {
+                    let identity = identity.cloned().unwrap_or_default();
                     log::info!(
                         "{}: discovered untracked window {} pid {}",
                         source,

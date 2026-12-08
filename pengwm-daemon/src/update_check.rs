@@ -1,11 +1,9 @@
-//! Background release check. Polls the release seam on a thread so the
-//! network never touches the UI thread; the menu reads the shared result on
-//! every open. A user's "Not now" verdict for one tag (`skip-update` in
-//! `$PENGWM_HOME`) keeps that tag quiet; a different tag re-arms the ask.
-//!
-//! All of the work — fetch, tag parse, version compare — lives in
-//! `pengwm_core::release` (the same module `pengwm update` asks); this file
-//! owns only the cadence and the shared `latest` cell.
+//! Release update check scheduled on thread 0 with zero idle threads.
+//! Polls `pengwm_core::release` on a short-lived ephemeral worker only when
+//! due (6-hour cadence while `menubar.enabled == true`), so the network never
+//! touches thread 0 and disabling the menubar stops future checks at once.
+//! A user's "Not now" verdict for one tag (`skip-update` in `$PENGWM_HOME`)
+//! keeps that tag quiet; a different tag re-arms the ask.
 //!
 //! Version source: this crate's own `CARGO_PKG_VERSION`. The workspace does
 //! NOT pin versions (`workspace.package` is unused), so pengwm-core and
@@ -13,12 +11,13 @@
 //! release tags and this comparison depend on that staying true.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pengwm_core::release;
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Name of the "Not now" verdict file in `$PENGWM_HOME`. One line: the
 /// skipped release tag. See `write_skipped_tag`.
 const SKIP_FILE_NAME: &str = "skip-update";
@@ -26,29 +25,68 @@ const SKIP_FILE_NAME: &str = "skip-update";
 /// Release tag of a strictly newer PengWM release, if the update check found one.
 pub type UpdateState = Arc<Mutex<Option<String>>>;
 
-static STARTED: Once = Once::new();
-
-/// Start the background 6-hour release check thread at most once.
-/// Called lazily only when `menubar.enabled` is `true`, so menubar-disabled
-/// (`menubar.enabled = false`) users pay zero threads and zero network.
-pub fn ensure_started(latest: UpdateState) {
-    STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new()
-            .name("update-check".into())
-            .spawn(move || watch(latest))
-        {
-            log::warn!("failed to spawn update-check thread: {e}");
-        }
-    });
+/// Thread-0 cadence tracker for release checks. Spawns a short-lived ephemeral
+/// `std::thread` only when `enabled` is true and [`CHECK_INTERVAL`] has elapsed.
+pub struct UpdateScheduler {
+    latest: UpdateState,
+    in_flight: Arc<AtomicBool>,
+    last_check: Option<Instant>,
 }
 
-/// Run the release check forever; on every tick it overwrites `latest` with
-/// the newest release tag whenever that release is strictly newer than this
-/// build, and leaves it untouched on network/parse trouble.
-fn watch(latest: UpdateState) {
-    loop {
-        check(&latest);
-        std::thread::sleep(CHECK_INTERVAL);
+impl UpdateScheduler {
+    pub fn new(latest: UpdateState) -> Self {
+        Self {
+            latest,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            last_check: None,
+        }
+    }
+
+    /// True when `enabled`, no check is currently in flight, and either no
+    /// check has run yet or at least [`CHECK_INTERVAL`] has elapsed.
+    pub fn is_due(&self, enabled: bool, now: Instant) -> bool {
+        if !enabled || self.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        self.last_check
+            .is_none_or(|at| now.saturating_duration_since(at) >= CHECK_INTERVAL)
+    }
+
+    /// Check if due at `Instant::now()` and, if so, dispatch one ephemeral worker.
+    pub fn tick(&mut self, enabled: bool) -> bool {
+        self.tick_at(enabled, Instant::now())
+    }
+
+    /// Check if due at `now` and spawn a short-lived worker thread for `release::check`.
+    pub fn tick_at(&mut self, enabled: bool, now: Instant) -> bool {
+        if !self.is_due(enabled, now) {
+            return false;
+        }
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.last_check = Some(now);
+        let latest = Arc::clone(&self.latest);
+        let in_flight = Arc::clone(&self.in_flight);
+        match std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                struct ResetInFlight(Arc<AtomicBool>);
+                impl Drop for ResetInFlight {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetInFlight(in_flight);
+                check(&latest);
+            }) {
+            Ok(_) => true,
+            Err(e) => {
+                self.in_flight.store(false, Ordering::Release);
+                log::warn!("failed to spawn update-check thread: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -139,5 +177,28 @@ mod tests {
         assert_eq!(read_skipped_tag(), Some("v0.7.0".to_string()));
         std::env::remove_var("PENGWM_HOME");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_gates_on_enabled_interval_and_in_flight() {
+        let state: UpdateState = Arc::new(Mutex::new(None));
+        let mut sched = UpdateScheduler::new(state);
+        let t0 = Instant::now();
+
+        // Disabled -> never due.
+        assert!(!sched.is_due(false, t0));
+        // Enabled with no prior run -> due immediately.
+        assert!(sched.is_due(true, t0));
+
+        // While in flight -> not due.
+        sched.in_flight.store(true, Ordering::SeqCst);
+        assert!(!sched.is_due(true, t0));
+        sched.in_flight.store(false, Ordering::SeqCst);
+
+        // Simulate check recorded at t0.
+        sched.last_check = Some(t0);
+        assert!(!sched.is_due(true, t0 + Duration::from_secs(60)));
+        assert!(!sched.is_due(false, t0 + CHECK_INTERVAL));
+        assert!(sched.is_due(true, t0 + CHECK_INTERVAL));
     }
 }

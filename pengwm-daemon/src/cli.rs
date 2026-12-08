@@ -268,7 +268,7 @@ fn install_release(dir: &std::path::Path, tag: &str) -> Result<(), String> {
     let script_path = dir.join("install.sh");
 
     println!("Downloading the installer…");
-    let script = curl(INSTALL_SCRIPT_URL, None)?;
+    let script = curl(INSTALL_SCRIPT_URL)?;
     if script.is_empty() {
         return Err(format!(
             "downloaded installer from {INSTALL_SCRIPT_URL} is empty"
@@ -299,14 +299,10 @@ fn install_release(dir: &std::path::Path, tag: &str) -> Result<(), String> {
 }
 
 /// Fetch `url` with the system curl (keeps the daemon dependency-free).
-fn curl(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut cmd = std::process::Command::new("/usr/bin/curl");
-    cmd.arg("-fsSL");
-    if let Some(accept) = accept {
-        cmd.arg("-H").arg(format!("Accept: {accept}"));
-    }
-    cmd.arg(url);
-    let out = cmd
+fn curl(url: &str) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("/usr/bin/curl")
+        .arg("-fsSL")
+        .arg(url)
         .output()
         .map_err(|e| format!("failed to run curl: {e}"))?;
     if !out.status.success() {

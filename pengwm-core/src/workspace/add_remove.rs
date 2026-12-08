@@ -5,10 +5,7 @@ use super::Workspace;
 impl Workspace {
     pub fn add_window(&mut self, window_id: WindowId, direction: Option<SplitDirection>) -> NodeId {
         if self.root.is_none() {
-            let id = self.arena.alloc(NodeData::Window {
-                window_id,
-                is_focused: true,
-            });
+            let id = self.arena.alloc(NodeData::Window { window_id });
             self.root = Some(id);
             self.focused_node = Some(id);
             return id;
@@ -40,20 +37,14 @@ impl Workspace {
 
         if flatten {
             let parent_id = self.arena.get(focused).and_then(|n| n.parent).unwrap();
-            let new_id = self.arena.alloc(NodeData::Window {
-                window_id,
-                is_focused: true,
-            });
+            let new_id = self.arena.alloc(NodeData::Window { window_id });
             self.arena.attach(parent_id, new_id);
             self.set_focused_node(new_id);
             return new_id;
         }
 
         let old_parent = self.arena.get(focused).and_then(|n| n.parent);
-        let new_id = self.arena.alloc(NodeData::Window {
-            window_id,
-            is_focused: true,
-        });
+        let new_id = self.arena.alloc(NodeData::Window { window_id });
         let split_id = self.arena.alloc_split(dir, old_parent, &[focused, new_id]);
         match old_parent {
             Some(pid) => {
@@ -78,10 +69,7 @@ impl Workspace {
             if !matches!(self.arena.get(root_id)?.data, NodeData::Window { .. }) {
                 return None;
             }
-            let new_id = self.arena.alloc(NodeData::Window {
-                window_id,
-                is_focused: true,
-            });
+            let new_id = self.arena.alloc(NodeData::Window { window_id });
             let split_id =
                 self.arena
                     .alloc_split(SplitDirection::Vertical, None, &[root_id, new_id]);
@@ -108,10 +96,7 @@ impl Workspace {
         }
         // Clone right data before mutable alloc to avoid borrow conflict
         let right_data = self.arena.get(right_id)?.data.clone();
-        let new_id = self.arena.alloc(NodeData::Window {
-            window_id,
-            is_focused: true,
-        });
+        let new_id = self.arena.alloc(NodeData::Window { window_id });
         match &right_data {
             NodeData::Window { .. } => {
                 // Right is single window → convert to Horizontal stack [right, new]
@@ -219,29 +204,6 @@ impl Workspace {
                 }
             } else {
                 *ratios = Arena::equal_shares(ratios.len());
-            }
-        }
-    }
-
-    /// Replace the ratio at `pos` with `count` equal slices of its share.
-    /// Used when a split's children are absorbed into its parent: the
-    /// absorbed slot's share is divided, every other share is untouched.
-    pub(super) fn split_ratio_slot(&mut self, split_id: NodeId, pos: usize, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let node = match self.arena.get_mut(split_id) {
-            Some(n) => n,
-            None => return,
-        };
-        if let NodeData::Split { ref mut ratios, .. } = &mut node.data {
-            if pos >= ratios.len() {
-                return;
-            }
-            let share = ratios.remove(pos);
-            let each = share / count as f64;
-            for i in 0..count {
-                ratios.insert(pos + i, each);
             }
         }
     }

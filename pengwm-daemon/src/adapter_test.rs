@@ -1,10 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry, OsAdapter, WindowClass, WindowListing,
+    AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry, OsAdapter, SpaceDesktopStates,
+    WindowClass, WindowListing,
 };
 use pengwm_core::layout::{HidePlacement, Rect, WriteOutcome};
 use pengwm_core::tree::WindowId;
@@ -91,6 +93,10 @@ pub struct TestAdapter {
     pub fresh_window_classes: RefCell<HashMap<WindowId, WindowClass>>,
     /// Number of `app_identities` calls served (verifies batched identity asks).
     pub app_identities_calls: Cell<usize>,
+    /// Number of `refresh_displays` calls served (verifies single-fetch topology sync).
+    pub refresh_displays_calls: Cell<usize>,
+    /// Pids tested via `is_pid_alive` in order.
+    pub pid_liveness_checks: RefCell<Vec<i32>>,
     /// Native-Space gate snapshot: `display id → on first user desktop`.
     /// `Some(empty)` (the default) = detector answered, all displays
     /// allowed; `None` = detector unavailable (fail-open path).
@@ -137,6 +143,8 @@ impl Default for TestAdapter {
             refreshes: Cell::new(0),
             fresh_window_classes: RefCell::new(HashMap::new()),
             app_identities_calls: Cell::new(0),
+            refresh_displays_calls: Cell::new(0),
+            pid_liveness_checks: RefCell::new(Vec::new()),
             first_desktop: RefCell::new(Some(HashMap::new())),
             ensure_observer_calls: RefCell::new(Vec::new()),
             click_target: Cell::new(ClickTarget::SystemUi),
@@ -635,12 +643,16 @@ impl OsAdapter for SharedTestAdapter {
         self.0.active_displays()
     }
 
+    fn refresh_displays(&self) -> Vec<DisplayInfo> {
+        self.0.refresh_displays()
+    }
+
     fn primary_display_id(&self) -> u32 {
         self.0.primary_display_id()
     }
 
-    fn displays_on_first_desktop(&self) -> Option<HashMap<u32, bool>> {
-        self.0.first_desktop.borrow().clone()
+    fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates> {
+        self.0.displays_on_first_desktop()
     }
 
     fn set_window_rect(
@@ -704,16 +716,8 @@ impl OsAdapter for SharedTestAdapter {
         self.0.prune_untracked_elements(keep)
     }
 
-    fn running_pids_any_policy(&self) -> Vec<i32> {
-        self.0.running_pids_any_policy()
-    }
-
-    fn app_bundle_id(&self, pid: i32) -> Option<String> {
-        self.0.app_bundle_id(pid)
-    }
-
-    fn app_name(&self, pid: i32) -> Option<String> {
-        self.0.app_name(pid)
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        self.0.is_pid_alive(pid)
     }
 
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
@@ -797,12 +801,21 @@ impl OsAdapter for TestAdapter {
         self.displays.clone()
     }
 
+    fn refresh_displays(&self) -> Vec<DisplayInfo> {
+        self.refresh_displays_calls
+            .set(self.refresh_displays_calls.get() + 1);
+        self.active_displays()
+    }
+
     fn primary_display_id(&self) -> u32 {
         self.active_displays().first().map(|d| d.id).unwrap_or(0)
     }
 
-    fn displays_on_first_desktop(&self) -> Option<HashMap<u32, bool>> {
-        self.first_desktop.borrow().clone()
+    fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates> {
+        self.first_desktop
+            .borrow()
+            .as_ref()
+            .map(|m| m.iter().map(|(&id, &v)| (id, v)).collect())
     }
 
     fn set_window_rect(
@@ -956,25 +969,10 @@ impl OsAdapter for TestAdapter {
         self.pruned.borrow_mut().extend(evicted);
         count
     }
-    fn running_pids_any_policy(&self) -> Vec<i32> {
-        // Liveness = the running list plus every pid with listed windows:
-        // a real app with windows is running regardless of activation
-        // policy, which is exactly what the prod list answers.
-        let mut pids: HashSet<i32> = self.running_apps.borrow().iter().copied().collect();
-        pids.extend(self.window_pids.borrow().values().copied());
-        pids.into_iter().collect()
-    }
-
-    fn app_bundle_id(&self, pid: i32) -> Option<String> {
-        self.bundle_ids.borrow().get(&pid).cloned()
-    }
-
-    fn app_name(&self, pid: i32) -> Option<String> {
-        self.app_names
-            .borrow()
-            .get(&pid)
-            .cloned()
-            .or_else(|| self.bundle_ids.borrow().get(&pid).cloned())
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        self.pid_liveness_checks.borrow_mut().push(pid);
+        self.running_apps.borrow().contains(&pid)
+            || self.window_pids.borrow().values().any(|&p| p == pid)
     }
 
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
@@ -984,12 +982,16 @@ impl OsAdapter for TestAdapter {
         // inject after an ask still see the fresh answer.
         pids.iter()
             .map(|&pid| {
-                let bundle = self.bundle_ids.borrow().get(&pid).cloned();
+                let bundle = self
+                    .bundle_ids
+                    .borrow()
+                    .get(&pid)
+                    .map(|s| Arc::<str>::from(s.as_str()));
                 let name = self
                     .app_names
                     .borrow()
                     .get(&pid)
-                    .cloned()
+                    .map(|s| Arc::<str>::from(s.as_str()))
                     .or_else(|| bundle.clone());
                 (pid, AppIdentity { bundle, name })
             })
@@ -1027,6 +1029,18 @@ impl TestHandle {
 
     pub fn app_identities_calls(&self) -> usize {
         self.0.app_identities_calls.get()
+    }
+
+    pub fn refresh_displays_calls(&self) -> usize {
+        self.0.refresh_displays_calls.get()
+    }
+
+    pub fn pid_liveness_checks(&self) -> Vec<i32> {
+        self.0.pid_liveness_checks.borrow().clone()
+    }
+
+    pub fn clear_pid_liveness_checks(&self) {
+        self.0.pid_liveness_checks.borrow_mut().clear();
     }
 
     /// Toggle the frontmost app mid-life (the focus-settle tests).

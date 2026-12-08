@@ -1,8 +1,8 @@
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pengwm_core::command::{Command, DaemonResponse};
 use pengwm_core::tree::{Direction, WindowId};
-use tokio::sync::mpsc;
 
 use super::StateManager;
 
@@ -17,7 +17,7 @@ impl StateManager {
     /// Handle one `Command` from any surface (IPC, keybind, config watcher).
     /// `tx` is `None` for fire-and-forget sources; the reply is only sent when
     /// a caller is waiting on it.
-    pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::Sender<DaemonResponse>>) {
+    pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::SyncSender<DaemonResponse>>) {
         let now = Instant::now();
         // Commands cannot afford the tick throttle: a swipe that just
         // landed on Desktop 2 must refuse the next keybind immediately.
@@ -103,7 +103,7 @@ impl StateManager {
                                 let focus = carried_focus
                                     .or(dec.focus)
                                     .or_else(|| self.workspaces[dec.show].focused_window_id());
-                                for &idx in &dec.hide {
+                                if let Some(idx) = dec.hide {
                                     self.hide_workspace(idx);
                                 }
                                 // Record the answered focus in the tree, then
@@ -112,7 +112,7 @@ impl StateManager {
                                 if let Some(wid) = focus {
                                     self.workspaces[dec.show].focus_window(wid);
                                 }
-                                for &idx in &dec.relayout {
+                                if let Some(idx) = dec.relayout {
                                     self.apply_layout(idx);
                                 }
                                 if dec.focus_only {
@@ -125,20 +125,12 @@ impl StateManager {
                                 } else if focus.is_none() && retained_overlay.is_none() {
                                     self.note_empty_output_selected();
                                 }
-                                // Stacking for every monitor whose visible
-                                // workspace changed: normally the focused
-                                // output shows `dec.show`. A focus-only
-                                // cross-output switch changed nothing
-                                // visible — both outputs already show what
-                                // they showed. ADR-0002's raise funnel
-                                // covers every said monitor.
+                                // Stacking for the monitor whose visible
+                                // workspace changed: a focus-only cross-output
+                                // switch changed nothing visible — both outputs
+                                // already show what they showed.
                                 if !dec.focus_only {
                                     self.reveal_stack(Some(self.workspaces[dec.show].monitor_id));
-                                    if let Some(other) =
-                                        dec.relayout.iter().copied().find(|&i| i != dec.show)
-                                    {
-                                        self.reveal_stack(Some(self.workspaces[other].monitor_id));
-                                    }
                                 }
                                 if let Some(wid) = retained_overlay {
                                     // AXRaise restores stacking but doesn't guarantee

@@ -2,7 +2,7 @@ use super::common::*;
 use crate::state::store::RoutingVerdict;
 use pengwm_core::command::Command;
 use pengwm_core::layout::Rect;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
 
 #[test]
 fn on_window_created_tracks_pid_and_adds_to_workspace() {
@@ -172,7 +172,7 @@ fn reveal_all_clears_tracker_and_retiles() {
     sm.on_window_hidden(100);
     assert!(sm.store.is_hidden(100));
     assert!(sm.workspaces[0].find_window(100).is_none());
-    let (rtx, _) = mpsc::channel(1);
+    let (rtx, _) = mpsc::sync_channel(1);
     sm.on_command(Command::RevealAll, Some(rtx));
     assert!(
         !sm.store.is_hidden(100),
@@ -183,7 +183,7 @@ fn reveal_all_clears_tracker_and_retiles() {
         "window should be re-tiled"
     );
     // Second reveal is idempotent
-    let (rtx2, _) = mpsc::channel(1);
+    let (rtx2, _) = mpsc::sync_channel(1);
     sm.on_command(Command::RevealAll, Some(rtx2));
     assert!(!sm.store.is_hidden(100));
 }
@@ -512,4 +512,33 @@ fn popup_reveal_into_a_hidden_workspace_seeds_the_hide_placement() {
         (rect.x - 1919.0).abs() < 0.01 && (rect.y - 1079.0).abs() < 0.01,
         "popup must sit at the hidden placement while its workspace is hidden"
     );
+}
+
+#[test]
+fn discover_listed_windows_skips_app_identities_when_all_windows_tracked() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let calls_after_create = handle.app_identities_calls();
+
+    // Steady-state 2 s sweep with all windows already tracked: 0 identity asks.
+    sm.force_window_sweep_for_test();
+    sm.on_tick();
+    assert_eq!(
+        handle.app_identities_calls(),
+        calls_after_create,
+        "steady-state sweep must not call app_identities when every window is tracked"
+    );
+
+    // Inject an untracked window on pid 77: exactly one batched ask for [77].
+    handle.inject_running_app(77);
+    handle.inject_window(77, 300);
+    sm.force_window_sweep_for_test();
+    sm.on_tick();
+    assert_eq!(
+        handle.app_identities_calls() - calls_after_create,
+        1,
+        "discovery sweep must batch app_identities once when untracked windows exist"
+    );
+    assert!(sm.store.contains(300));
 }

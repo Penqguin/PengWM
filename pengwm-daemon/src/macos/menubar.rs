@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
@@ -13,31 +14,17 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use pengwm_core::command::{BarState, Command};
-use tokio::sync::mpsc;
 
 use crate::event_loop::DaemonEvent;
-use crate::update_check::{self, UpdateState};
-
-#[repr(C)]
-struct DispatchQueueS {
-    _opaque: [u8; 0],
-}
-
-extern "C" {
-    static _dispatch_main_q: DispatchQueueS;
-    fn dispatch_async_f(
-        queue: *const DispatchQueueS,
-        context: *mut core::ffi::c_void,
-        work: extern "C" fn(*mut core::ffi::c_void),
-    );
-}
+use crate::macos::cf;
+use crate::update_check::{self, UpdateScheduler, UpdateState};
 
 static DESIRED_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub struct MenuTargetIvars {
     state: Arc<Mutex<Option<BarState>>>,
     update: UpdateState,
-    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     wake_fn: fn(),
     stop_fn: fn(),
 }
@@ -155,7 +142,7 @@ impl MenuTarget {
         mtm: MainThreadMarker,
         state: Arc<Mutex<Option<BarState>>>,
         update: UpdateState,
-        event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+        event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
         wake_fn: fn(),
         stop_fn: fn(),
     ) -> Retained<Self> {
@@ -203,7 +190,8 @@ struct MenubarController {
     mtm: MainThreadMarker,
     state: Arc<Mutex<Option<BarState>>>,
     update: UpdateState,
-    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    scheduler: UpdateScheduler,
+    event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     wake_fn: fn(),
     stop_fn: fn(),
     active: Option<ActiveMenubar>,
@@ -218,48 +206,50 @@ extern "C" fn sync_enabled_trampoline(_context: *mut core::ffi::c_void) {
 }
 
 fn sync_enabled_on_main() {
-    let desired = DESIRED_ENABLED.load(Ordering::SeqCst);
-    MENUBAR.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(ctrl) = borrow.as_mut() else {
-            return;
-        };
-        if desired {
-            if ctrl.active.is_some() {
+    objc2::rc::autoreleasepool(|_| {
+        let desired = DESIRED_ENABLED.load(Ordering::SeqCst);
+        MENUBAR.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(ctrl) = borrow.as_mut() else {
                 return;
-            }
-            update_check::ensure_started(Arc::clone(&ctrl.update));
-            let target = MenuTarget::new(
-                ctrl.mtm,
-                Arc::clone(&ctrl.state),
-                Arc::clone(&ctrl.update),
-                Arc::clone(&ctrl.event_tx),
-                ctrl.wake_fn,
-                ctrl.stop_fn,
-            );
-            let menu = NSMenu::new(ctrl.mtm);
-            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-            menu.setAutoenablesItems(false);
-            rebuild_menu(&menu, &ctrl.state, &ctrl.update, &ctrl.event_tx, &target);
+            };
+            if desired {
+                ctrl.scheduler.tick(true);
+                if ctrl.active.is_some() {
+                    return;
+                }
+                let target = MenuTarget::new(
+                    ctrl.mtm,
+                    Arc::clone(&ctrl.state),
+                    Arc::clone(&ctrl.update),
+                    Arc::clone(&ctrl.event_tx),
+                    ctrl.wake_fn,
+                    ctrl.stop_fn,
+                );
+                let menu = NSMenu::new(ctrl.mtm);
+                menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+                menu.setAutoenablesItems(false);
+                rebuild_menu(&menu, &ctrl.state, &ctrl.update, &ctrl.event_tx, &target);
 
-            let item =
-                NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-            item.setMenu(Some(&menu));
-            if let Some(button) = item.button(ctrl.mtm) {
-                let image = build_menubar_icon();
-                button.setImage(Some(&image));
-                button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
+                let item =
+                    NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+                item.setMenu(Some(&menu));
+                if let Some(button) = item.button(ctrl.mtm) {
+                    let image = build_menubar_icon();
+                    button.setImage(Some(&image));
+                    button.setToolTip(Some(&NSString::from_str("PengWM workspaces")));
+                }
+                ctrl.active = Some(ActiveMenubar {
+                    _target: target,
+                    menu,
+                    status_item: item,
+                });
+            } else if let Some(active) = ctrl.active.take() {
+                active.menu.setDelegate(None);
+                active.status_item.setMenu(None);
+                NSStatusBar::systemStatusBar().removeStatusItem(&active.status_item);
             }
-            ctrl.active = Some(ActiveMenubar {
-                _target: target,
-                menu,
-                status_item: item,
-            });
-        } else if let Some(active) = ctrl.active.take() {
-            active.menu.setDelegate(None);
-            active.status_item.setMenu(None);
-            NSStatusBar::systemStatusBar().removeStatusItem(&active.status_item);
-        }
+        });
     });
 }
 
@@ -270,16 +260,18 @@ pub fn init(
     mtm: MainThreadMarker,
     state: Arc<Mutex<Option<BarState>>>,
     update: UpdateState,
-    event_tx: Arc<Mutex<Option<mpsc::Sender<DaemonEvent>>>>,
+    event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     enabled: bool,
     wake_fn: fn(),
     stop_fn: fn(),
 ) {
     MENUBAR.with(|cell| {
+        let scheduler = UpdateScheduler::new(Arc::clone(&update));
         *cell.borrow_mut() = Some(MenubarController {
             mtm,
             state,
             update,
+            scheduler,
             event_tx,
             wake_fn,
             stop_fn,
@@ -290,19 +282,27 @@ pub fn init(
     set_enabled(enabled);
 }
 
-/// Live-toggle the status bar item (and lazily start `update_check` on first enable).
+/// Drive the 6-hour release check cadence from thread 0 while the menubar is enabled.
+pub fn tick_update_check() {
+    if !DESIRED_ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+    MENUBAR.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(ctrl) = borrow.as_mut() {
+                ctrl.scheduler.tick(true);
+            }
+        }
+    });
+}
+
+/// Live-toggle the status bar item (stopping/starting scheduled update checks).
 pub fn set_enabled(enabled: bool) {
     DESIRED_ENABLED.store(enabled, Ordering::SeqCst);
     if MainThreadMarker::new().is_some() {
         sync_enabled_on_main();
     } else {
-        unsafe {
-            dispatch_async_f(
-                core::ptr::addr_of!(_dispatch_main_q),
-                core::ptr::null_mut(),
-                sync_enabled_trampoline,
-            );
-        }
+        cf::dispatch_main_async(sync_enabled_trampoline);
     }
 }
 
@@ -310,7 +310,7 @@ fn rebuild_menu(
     menu: &NSMenu,
     state: &Mutex<Option<BarState>>,
     update: &UpdateState,
-    event_tx: &Mutex<Option<mpsc::Sender<DaemonEvent>>>,
+    event_tx: &Mutex<Option<mpsc::SyncSender<DaemonEvent>>>,
     target: &MenuTarget,
 ) {
     let mtm = target.mtm();

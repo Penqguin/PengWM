@@ -10,8 +10,11 @@ members = ["pengwm-core", "pengwm-daemon"]
 # Kept at "thin" rather than "fat": the daemon links a large amount of
 # system frameworks, and fat LTO's incremental link cost buys nothing
 # measurable over thin for this dependency shape.
+# `panic = "abort"` (ADR-0014) strips unwind tables (~250-350 KB); zero
+# `catch_unwind` sites exist and launchd handles crash restarts.
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 

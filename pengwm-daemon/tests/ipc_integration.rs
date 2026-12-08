@@ -1,10 +1,9 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-use tokio::sync::mpsc;
 
 use pengwm_core::command::{Command, DaemonResponse};
 use pengwm_core::tree::SplitDirection;
@@ -75,7 +74,7 @@ fn ipc_send_command_receives_event() {
     // mid-startup and make it invisible forever (observed flaky on CI).
     let _ = std::fs::remove_file(TEST_SOCKET);
 
-    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (event_tx, event_rx) = mpsc::sync_channel(256);
 
     // Start the IPC server on a background thread with a test socket.
     let server_tx = event_tx.clone();
@@ -99,7 +98,7 @@ fn ipc_send_command_receives_event() {
 
     // Read the event off the mpsc channel (blocks until received).
     let event = event_rx
-        .blocking_recv()
+        .recv()
         .expect("channel closed before event received");
 
     match event {
@@ -135,7 +134,7 @@ fn ipc_send_command_receives_event() {
 fn cli_roundtrip_receives_ack() {
     let _ = std::fs::remove_file(TEST_SOCKET_2);
 
-    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (event_tx, event_rx) = mpsc::sync_channel(256);
 
     // Start the IPC server on a background thread with a test socket.
     let server_tx = event_tx.clone();
@@ -147,7 +146,7 @@ fn cli_roundtrip_receives_ack() {
     // Spawn a consumer that mirrors StateManager::on_command: handle the
     // command and send an Ack back through the response channel.
     let consumer = thread::spawn(move || {
-        if let Some(DaemonEvent::Command(_cmd, resp_tx)) = event_rx.blocking_recv() {
+        if let Ok(DaemonEvent::Command(_cmd, resp_tx)) = event_rx.recv() {
             let _ = resp_tx
                 .expect("IPC command carries a reply slot")
                 .try_send(DaemonResponse::Ack);
@@ -184,7 +183,7 @@ fn daemon_probe_answers_liveness() {
         TEST_SOCKET_PROBE
     ));
 
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     thread::spawn(move || {
         pengwm_daemon::ipc_server::start_ipc_server_with_path(tx, TEST_SOCKET_PROBE);
     });
@@ -203,7 +202,7 @@ fn ipc_server_never_steals_a_live_socket() {
     let _ = std::fs::remove_file(path);
 
     // First daemon binds and stays alive.
-    let (tx, _) = mpsc::channel(64);
+    let (tx, _) = mpsc::sync_channel(64);
     thread::spawn(move || {
         pengwm_daemon::ipc_server::start_ipc_server_with_path(tx, path);
     });
@@ -212,7 +211,7 @@ fn ipc_server_never_steals_a_live_socket() {
 
     // A second server on the same path must refuse to start (probe says
     // "live daemon") and must NOT have unlinked the winner's socket file.
-    let (tx2, _) = mpsc::channel(64);
+    let (tx2, _) = mpsc::sync_channel(64);
     pengwm_daemon::ipc_server::start_ipc_server_with_path(tx2, path);
     assert!(
         pengwm_daemon::ipc_server::daemon_already_running_at(path),
@@ -228,7 +227,7 @@ fn ipc_server_never_steals_a_live_socket() {
     let _ = std::fs::remove_file(TEST_SOCKET_STALE);
     // Re-create an unlinked-behind file: bind then drop the listener.
     drop(UnixListener::bind(TEST_SOCKET_STALE).unwrap());
-    let (tx3, _) = mpsc::channel(64);
+    let (tx3, _) = mpsc::sync_channel(64);
     thread::spawn(move || {
         pengwm_daemon::ipc_server::start_ipc_server_with_path(tx3, TEST_SOCKET_STALE);
     });
@@ -247,7 +246,7 @@ fn ipc_server_self_heals_after_a_rogue_rm() {
     // ECONNREFUSED while the WM keeps tiling. The per-tick identity check
     // must rebind and the fresh listener must dispatch commands.
     let _ = std::fs::remove_file(TEST_SOCKET_HEAL);
-    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (event_tx, event_rx) = mpsc::sync_channel(256);
     let server_tx = event_tx.clone();
     thread::spawn(move || {
         ipc_server::start_ipc_server_with_path(server_tx, TEST_SOCKET_HEAL);
@@ -268,7 +267,7 @@ fn ipc_server_self_heals_after_a_rogue_rm() {
     stream.write_all(body.as_bytes()).unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let event = event_rx
-        .blocking_recv()
+        .recv()
         .expect("channel closed before event received");
     assert!(
         matches!(event, DaemonEvent::Command(Command::QueryState, _)),
@@ -285,7 +284,7 @@ fn ipc_server_reclaims_a_stolen_socket() {
     // our server runs. The identity check must notice the foreign socket
     // and take the path back.
     let _ = std::fs::remove_file(TEST_SOCKET_FOREIGN);
-    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (event_tx, event_rx) = mpsc::sync_channel(256);
     let server_tx = event_tx.clone();
     thread::spawn(move || {
         ipc_server::start_ipc_server_with_path(server_tx, TEST_SOCKET_FOREIGN);
@@ -314,7 +313,7 @@ fn ipc_server_reclaims_a_stolen_socket() {
     //
     // Bounded by try_recv polling, never blocking: while the path still
     // belongs to the rival, a connect "succeeds" into ITS backlog and no
-    // event ever comes — blocking_recv there would hang forever. A
+    // event ever comes — recv there would hang forever. A
     // connect that reaches us is proven ours only by the event arriving.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = false;
@@ -336,4 +335,55 @@ fn ipc_server_reclaims_a_stolen_socket() {
     );
 
     let _ = std::fs::remove_file(TEST_SOCKET_FOREIGN);
+}
+
+#[test]
+fn ipc_server_rejects_oversize_payload_with_error_and_serves_split_writes() {
+    let path = "/tmp/pengwm_test_limits.sock";
+    let _ = std::fs::remove_file(path);
+
+    let (event_tx, event_rx) = mpsc::sync_channel(64);
+    let server_tx = event_tx.clone();
+    thread::spawn(move || {
+        ipc_server::start_ipc_server_with_path(server_tx, path);
+    });
+    wait_until_alive(path, Duration::from_secs(5));
+
+    // 1. Oversize (> 64 KiB) returns DaemonResponse::Error and closes without queuing.
+    let mut big_stream = connect_with_retry(path, Duration::from_secs(2)).unwrap();
+    let big = vec![b'x'; ipc_server::MAX_REQUEST_BYTES + 128];
+    let _ = big_stream.write_all(&big);
+    let _ = big_stream.shutdown(std::net::Shutdown::Write);
+    let mut resp = String::new();
+    big_stream.read_to_string(&mut resp).unwrap();
+    let parsed: DaemonResponse = serde_json::from_str(&resp).expect("valid error JSON");
+    assert!(
+        matches!(parsed, DaemonResponse::Error { ref message } if message == "Request exceeds 64 KiB limit"),
+        "unexpected response: {parsed:?}"
+    );
+    assert!(matches!(
+        event_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    // 2. Partial/split writes assemble cleanly and receive Ack.
+    let consumer = thread::spawn(move || {
+        if let Ok(DaemonEvent::Command(Command::QueryState, Some(rtx))) = event_rx.recv() {
+            let _ = rtx.try_send(DaemonResponse::Ack);
+        }
+    });
+    let json = serde_json::to_string(&Command::QueryState).unwrap();
+    let mid = json.len() / 2;
+    let mut split_stream = connect_with_retry(path, Duration::from_secs(2)).unwrap();
+    split_stream.write_all(&json.as_bytes()[..mid]).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    split_stream.write_all(&json.as_bytes()[mid..]).unwrap();
+    split_stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let mut split_resp = String::new();
+    split_stream.read_to_string(&mut split_resp).unwrap();
+    assert_eq!(split_resp, "\"Ack\"");
+    consumer.join().unwrap();
+
+    let _ = std::fs::remove_file(path);
 }

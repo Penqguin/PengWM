@@ -102,13 +102,6 @@ impl Workspace {
         })
     }
 
-    pub fn focus_first(&mut self) -> Option<WindowId> {
-        let root = self.root?;
-        let leaf = self.leftmost_leaf(root);
-        self.set_focused_node(leaf);
-        self.focused_window_id()
-    }
-
     /// Spatial-first window id without mutating focus. Lets `DisplaySet`
     /// answer a switch's focus target while tree mutation stays with the
     /// caller (answers vs executes seam).
@@ -124,25 +117,7 @@ impl Workspace {
 
     pub(super) fn set_focused_node(&mut self, node_id: NodeId) {
         self.focused_overlay = None;
-        if let Some(old_id) = self.focused_node {
-            if let Some(old) = self.arena.get_mut(old_id) {
-                if let NodeData::Window {
-                    ref mut is_focused, ..
-                } = old.data
-                {
-                    *is_focused = false;
-                }
-            }
-        }
         self.focused_node = Some(node_id);
-        if let Some(node) = self.arena.get_mut(node_id) {
-            if let NodeData::Window {
-                ref mut is_focused, ..
-            } = node.data
-            {
-                *is_focused = true;
-            }
-        }
     }
 
     pub(super) fn focus_nearest_leaf(&mut self) {

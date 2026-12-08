@@ -435,11 +435,39 @@ monitor = "Built-in Retina Display"
     }
 
     #[test]
-    fn settings_default_serializes_without_keybind_collision() {
-        let toml_str = toml::to_string(&Settings::default()).unwrap();
-        let path = temp_config("serialized-defaults.toml", &toml_str);
-        let (settings, keybinds) = load_from(&path)
-            .expect("serialized Settings::default() must never collide with keybinds");
+    fn default_settings_keys_do_not_collide_with_keybinds() {
+        let toml_str = r#"
+gap_outer = 10
+gap_inner = 5
+max_tiles = 4
+restricted_apps = []
+restore_last_session = true
+focus_first_on_switch = false
+pill_enabled = true
+pill_duration_ms = 500
+main_ratio = 0.6
+prefix = "alt-space"
+prefix_timeout_ms = 1000
+
+[menubar]
+enabled = true
+
+[windows]
+new_window_placement = "current-workspace"
+hidden_strategy = "bottom_edge"
+fullscreen = "park"
+popup_ratio = 0.75
+magnify_ratio = 0.75
+float_apps = ["Calculator"]
+float_level_overlays = true
+
+[[workspaces]]
+name = "ws-1"
+apps = ["Ghostty"]
+"#;
+        let path = temp_config("default-keys.toml", toml_str);
+        let (settings, keybinds) =
+            load_from(&path).expect("default settings keys must never collide with keybinds");
         assert_eq!(settings.prefix, "alt-space");
         assert_eq!(settings.gap_outer, 10);
         assert!(
@@ -447,7 +475,7 @@ monitor = "Built-in Retina Display"
                 .bindings
                 .iter()
                 .any(|b| matches!(b.action, Command::Workspace { id: 1 })),
-            "serialized Settings::default() carries default keybinds"
+            "keybindless settings file carries default keybinds"
         );
         let _ = std::fs::remove_file(&path);
     }

@@ -7,29 +7,29 @@ use pengwm_core::command::{BarMessage, BarState, BarWorkspace};
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::Workspace;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
-pub mod blackout;
-pub mod bootstrap;
-pub mod commands;
-pub mod display;
-pub mod drag;
+mod blackout;
+mod bootstrap;
+mod commands;
+mod display;
+mod drag;
 mod focus;
-pub mod layout_writer;
-pub mod lifecycle;
+mod layout_writer;
+mod lifecycle;
 mod membership;
 mod persistence;
 mod pill;
-pub mod reconcile;
+mod reconcile;
 pub mod session;
-pub mod space_gate;
-pub mod store;
+mod space_gate;
+mod store;
 #[cfg(test)]
 mod tests;
-pub mod untracked;
+mod untracked;
 use self::display::DisplaySet;
 use self::drag::DragState;
 use self::layout_writer::LayoutWriter;
@@ -54,7 +54,7 @@ pub struct StateManager {
     displays: DisplaySet,
     store: WindowStore,
     os: Box<dyn OsAdapter>,
-    event_tx: mpsc::Sender<DaemonEvent>,
+    event_tx: mpsc::SyncSender<DaemonEvent>,
     gap_outer: f64,
     gap_inner: f64,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
@@ -97,11 +97,11 @@ pub struct StateManager {
     /// Set when `Command::Quit` is handled; the event loop polls this and
     /// returns so the daemon process can exit.
     shutdown_requested: bool,
-    cached_hidden_strategy: Option<crate::config::HiddenStrategy>,
+    cached_hidden_strategy: crate::config::HiddenStrategy,
     /// `[windows] fullscreen` strategy, cached from the last config load.
     /// `Park` untitles native-fullscreen windows (the probe + parking
     /// machinery); `Tile` disables every probe and parks nothing.
-    cached_fullscreen_strategy: Option<crate::config::FullscreenStrategy>,
+    cached_fullscreen_strategy: crate::config::FullscreenStrategy,
     focus_first_on_switch: bool,
     pill_enabled: bool,
     pill_duration_ms: u64,
@@ -117,6 +117,9 @@ pub struct StateManager {
     persistence: persistence::SessionPersistence,
     /// Quiet work, switch protection, and settled observation memory.
     focus: focus::FocusState,
+    /// Spawned autostart child handles reaped non-blockingly via `try_wait` on
+    /// the 2 s sweep (zero reaper threads).
+    autostart_children: Vec<std::process::Child>,
 }
 
 use crate::adapter::AppIdentity;
@@ -153,7 +156,7 @@ fn test_session_path() -> std::path::PathBuf {
 
 impl StateManager {
     pub fn new(
-        event_tx: mpsc::Sender<DaemonEvent>,
+        event_tx: mpsc::SyncSender<DaemonEvent>,
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         mut os: Box<dyn OsAdapter>,
@@ -190,19 +193,20 @@ impl StateManager {
         set_popup_ratio(&mut workspaces, settings.windows.popup_ratio);
         set_magnify_ratio(&mut workspaces, settings.windows.magnify_ratio);
 
-        if !use_session && !cfg!(test) {
-            crate::state::bootstrap::maybe_autostart(&entries, use_session);
-        }
+        let autostart_children = if !use_session && !cfg!(test) {
+            crate::state::bootstrap::maybe_autostart(&entries, use_session)
+        } else {
+            Vec::new()
+        };
 
         let mut boot_pids = os.running_app_pids();
         if let Some(session) = maybe_session.as_ref() {
-            let running: HashSet<_> = os.running_pids_any_policy().into_iter().collect();
             boot_pids.extend(
                 session
                     .live_windows
                     .iter()
                     .map(|record| record.identity.pid)
-                    .filter(|pid| running.contains(pid)),
+                    .filter(|&pid| os.is_pid_alive(pid)),
             );
         }
         boot_pids.sort_unstable();
@@ -242,8 +246,8 @@ impl StateManager {
             drag: DragState::new(),
             space_gate: space_gate::SpaceGate::default(),
             shutdown_requested: false,
-            cached_hidden_strategy: Some(settings.windows.hidden_strategy),
-            cached_fullscreen_strategy: Some(settings.windows.fullscreen),
+            cached_hidden_strategy: settings.windows.hidden_strategy,
+            cached_fullscreen_strategy: settings.windows.fullscreen,
             focus_first_on_switch: settings.focus_first_on_switch,
             pill_enabled,
             pill_duration_ms: settings.pill_duration_ms,
@@ -268,6 +272,7 @@ impl StateManager {
                 Instant::now(),
             ),
             focus: focus::FocusState::default(),
+            autostart_children,
         };
 
         // Arm the native-space gate before the first hide/layout: starting
@@ -383,8 +388,8 @@ impl StateManager {
         self.main_ratio = pengwm_core::workspace::clamp_main_ratio(updated_settings.main_ratio);
         self.displays.set_max_tiles(updated_settings.max_tiles);
         self.restricted_apps = updated_settings.restricted_apps;
-        self.cached_hidden_strategy = Some(updated_settings.windows.hidden_strategy);
-        self.cached_fullscreen_strategy = Some(updated_settings.windows.fullscreen);
+        self.cached_hidden_strategy = updated_settings.windows.hidden_strategy;
+        self.cached_fullscreen_strategy = updated_settings.windows.fullscreen;
         self.float_apps = updated_settings.windows.float_apps.clone();
         self.float_level_overlays = updated_settings.windows.float_level_overlays;
         self.new_window_placement = updated_settings.windows.new_window_placement;
@@ -496,7 +501,7 @@ impl StateManager {
     }
 
     fn windows_hidden_strategy(&self) -> crate::config::HiddenStrategy {
-        self.cached_hidden_strategy.unwrap_or_default()
+        self.cached_hidden_strategy
     }
 
     /// True when native-fullscreen windows should park (leave the tree).
@@ -505,7 +510,7 @@ impl StateManager {
     /// a genuine unfullscreen).
     pub(super) fn fullscreen_parking_enabled(&self) -> bool {
         matches!(
-            self.cached_fullscreen_strategy.unwrap_or_default(),
+            self.cached_fullscreen_strategy,
             crate::config::FullscreenStrategy::Park
         )
     }
@@ -524,7 +529,7 @@ impl StateManager {
 
     #[cfg(test)]
     fn set_hidden_strategy_for_test(&mut self, s: crate::config::HiddenStrategy) {
-        self.cached_hidden_strategy = Some(s);
+        self.cached_hidden_strategy = s;
     }
 
     #[cfg(test)]
@@ -532,7 +537,7 @@ impl StateManager {
         &mut self,
         s: crate::config::FullscreenStrategy,
     ) {
-        self.cached_fullscreen_strategy = Some(s);
+        self.cached_fullscreen_strategy = s;
     }
 
     #[cfg(test)]
@@ -551,7 +556,6 @@ impl StateManager {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     fn set_focus_first_for_test(&mut self, v: bool) {
         self.focus_first_on_switch = v;
     }
@@ -619,6 +623,25 @@ impl StateManager {
         }
     }
 
+    pub(super) fn record_app_label(&mut self, pid: i32, identity: &AppIdentity, now: Instant) {
+        if matches!(self.app_labels.get(&pid), Some(AppLabel::Pos(_))) {
+            return;
+        }
+        let label = identity
+            .name
+            .as_deref()
+            .or(identity.bundle.as_deref())
+            .map(str::to_owned);
+        match label {
+            Some(label) => {
+                self.app_labels.insert(pid, AppLabel::Pos(label));
+            }
+            None => {
+                self.app_labels.insert(pid, AppLabel::Neg(now));
+            }
+        }
+    }
+
     /// Push the current UI state snapshot to the menubar.
     /// Primary-only bar over the global pool (#4/Q14): every workspace is
     /// listed, each output's visible workspace carries the active marker
@@ -629,34 +652,27 @@ impl StateManager {
             return;
         }
         let active_idx = self.active_workspace_idx();
-        let split_direction = self.workspaces[active_idx].focused_split_direction();
 
-        // One label resolution per pid, not per window × publish: the
-        // cache holds every pid represented in the bar (positive answers,
-        // plus negative verdicts for LABEL_NEG_TTL — an unnamed pid falls
-        // back to "unknown" and retries after the TTL, not next publish).
-        let mut pids: Vec<i32> = self
+        // Batch one identity lookup across all missing/expired pids.
+        let mut missing_pids: Vec<i32> = self
             .workspaces
             .iter()
             .flat_map(|ws| ws.all_owned())
             .filter_map(|wid| self.store.pid_for(wid))
+            .filter(|pid| match self.app_labels.get(pid) {
+                Some(AppLabel::Pos(_)) => false,
+                Some(AppLabel::Neg(when)) if when.elapsed() < LABEL_NEG_TTL => false,
+                _ => true,
+            })
             .collect();
-        pids.sort_unstable();
-        pids.dedup();
-        for pid in pids {
-            match self.app_labels.get(&pid) {
-                // Resolved, or negatively cached and still fresh: no lookups.
-                Some(AppLabel::Pos(_)) => {}
-                Some(AppLabel::Neg(when)) if when.elapsed() < LABEL_NEG_TTL => {}
-                _ => {
-                    if let Some(label) =
-                        self.os.app_name(pid).or_else(|| self.os.app_bundle_id(pid))
-                    {
-                        self.app_labels.insert(pid, AppLabel::Pos(label));
-                    } else {
-                        self.app_labels.insert(pid, AppLabel::Neg(Instant::now()));
-                    }
-                }
+        missing_pids.sort_unstable();
+        missing_pids.dedup();
+        if !missing_pids.is_empty() {
+            let now = Instant::now();
+            let identities = self.os.app_identities(&missing_pids);
+            for pid in missing_pids {
+                let identity = identities.get(&pid).cloned().unwrap_or_default();
+                self.record_app_label(pid, &identity, now);
             }
         }
 
@@ -679,7 +695,6 @@ impl StateManager {
                     .collect();
                 BarWorkspace {
                     name: ws.name.clone(),
-                    monitor_id: ws.monitor_id,
                     window_count: ws.all_owned().len(),
                     active: is_active,
                     windows,
@@ -690,7 +705,6 @@ impl StateManager {
         self.ui.send(BarMessage::State(BarState {
             workspaces,
             active_workspace: active_idx,
-            split_direction,
         }));
     }
 }

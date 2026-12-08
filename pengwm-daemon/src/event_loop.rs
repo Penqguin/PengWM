@@ -2,11 +2,14 @@ use crate::adapter::OsAdapter;
 use crate::adapter_macos::MacOsAdapter;
 use crate::config::watcher::ConfigWatcher;
 use crate::config::Settings;
+use crate::ipc_server::IpcServer;
 use crate::key_dispatch::KeyDispatcher;
 use crate::state::StateManager;
 use crate::ui::UiHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use std::time::Instant;
 
 #[derive(Debug)]
 pub enum DaemonEvent {
@@ -52,7 +55,7 @@ pub enum DaemonEvent {
     /// sources (keybinds, config watcher) that don't get a reply slot.
     Command(
         pengwm_core::command::Command,
-        Option<mpsc::Sender<pengwm_core::command::DaemonResponse>>,
+        Option<mpsc::SyncSender<pengwm_core::command::DaemonResponse>>,
     ),
 }
 
@@ -60,19 +63,21 @@ pub struct EventLoop {
     rx: mpsc::Receiver<DaemonEvent>,
     state: StateManager,
     config_watcher: Option<ConfigWatcher>,
+    ipc: Option<IpcServer>,
+    quit_flag: Option<&'static AtomicBool>,
 }
 
 impl EventLoop {
     /// Allocate the daemon event channel so callers can attach early observers
     /// (such as `ns_workspace::observe`) before `StateManager::new` runs.
-    pub fn channel() -> (mpsc::Sender<DaemonEvent>, mpsc::Receiver<DaemonEvent>) {
-        mpsc::channel(256)
+    pub fn channel() -> (mpsc::SyncSender<DaemonEvent>, mpsc::Receiver<DaemonEvent>) {
+        mpsc::sync_channel(256)
     }
 
     pub fn new(
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
-    ) -> (Self, mpsc::Sender<DaemonEvent>) {
+    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
         Self::new_with_ui(settings, dispatcher, UiHandle::noop())
     }
 
@@ -80,7 +85,7 @@ impl EventLoop {
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         ui: UiHandle,
-    ) -> (Self, mpsc::Sender<DaemonEvent>) {
+    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
         let (tx, rx) = Self::channel();
         Self::new_with_ui_channel(settings, dispatcher, ui, rx, tx)
     }
@@ -90,8 +95,8 @@ impl EventLoop {
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         ui: UiHandle,
         rx: mpsc::Receiver<DaemonEvent>,
-        tx: mpsc::Sender<DaemonEvent>,
-    ) -> (Self, mpsc::Sender<DaemonEvent>) {
+        tx: mpsc::SyncSender<DaemonEvent>,
+    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
         let event_tx = tx.clone();
         let os: Box<dyn OsAdapter> =
             Box::new(MacOsAdapter::with_callback(Box::new(move |event| {
@@ -103,28 +108,16 @@ impl EventLoop {
         Self::assemble(settings, dispatcher, os, rx, tx, ui, watcher)
     }
 
-    /// Test seam: inject a pre-built adapter (e.g. `TestAdapter`) so the loop
-    /// can be exercised without macOS FFI using the caller-provided `settings`.
-    pub fn new_with_adapter(
-        settings: Settings,
-        dispatcher: Arc<Mutex<KeyDispatcher>>,
-        os: Box<dyn OsAdapter>,
-        rx: mpsc::Receiver<DaemonEvent>,
-        tx: mpsc::Sender<DaemonEvent>,
-    ) -> (Self, mpsc::Sender<DaemonEvent>) {
-        Self::assemble(settings, dispatcher, os, rx, tx, UiHandle::noop(), None)
-    }
-
     /// The construction both entry points share.
     fn assemble(
         settings: Settings,
         dispatcher: Arc<Mutex<KeyDispatcher>>,
         os: Box<dyn OsAdapter>,
         rx: mpsc::Receiver<DaemonEvent>,
-        tx: mpsc::Sender<DaemonEvent>,
+        tx: mpsc::SyncSender<DaemonEvent>,
         ui: UiHandle,
         config_watcher: Option<ConfigWatcher>,
-    ) -> (Self, mpsc::Sender<DaemonEvent>) {
+    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
         // Exclude our own pid so StateManager never tries to manage, observe,
         // or tile the daemon's own transient pill `HudWindow`s.
         let excluded_pids = vec![std::process::id() as i32];
@@ -134,12 +127,27 @@ impl EventLoop {
                 rx,
                 state,
                 config_watcher,
+                ipc: None,
+                quit_flag: None,
             },
             tx,
         )
     }
 
-    /// Drain all queued mpsc messages, run `on_tick()`, and poll `ConfigWatcher`.
+    /// Attach a thread-0 [`IpcServer`] so [`drain_and_tick`] flushes replies,
+    /// evicts idle clients, and drives `SocketGuard::tick`.
+    pub fn attach_ipc_server(&mut self, ipc: IpcServer) {
+        self.ipc = Some(ipc);
+    }
+
+    /// Register an external quit flag polled by [`run_sync`] (used by the
+    /// non-macOS `sigaction` signal handler).
+    pub fn set_quit_flag(&mut self, flag: &'static AtomicBool) {
+        self.quit_flag = Some(flag);
+    }
+
+    /// Drain all queued mpsc messages, run `on_tick()`, poll `ConfigWatcher`,
+    /// and tick any attached `IpcServer`.
     /// Returns `false` if the channel is disconnected or a shutdown was requested.
     pub fn drain_and_tick(&mut self) -> bool {
         loop {
@@ -147,25 +155,35 @@ impl EventLoop {
                 Ok(event) => {
                     self.dispatch(event);
                     if self.state.shutdown_requested() {
+                        if let Some(ipc) = self.ipc.as_mut() {
+                            ipc.tick(Instant::now());
+                        }
                         return false;
                     }
                 }
-                Err(mpsc::error::TryRecvError::Empty) => {
+                Err(mpsc::TryRecvError::Empty) => {
                     self.state.on_tick();
                     if self.state.shutdown_requested() {
+                        if let Some(ipc) = self.ipc.as_mut() {
+                            ipc.tick(Instant::now());
+                        }
                         return false;
                     }
+                    let now = Instant::now();
                     if let Some(watcher) = self.config_watcher.as_mut() {
-                        if watcher.poll(std::time::Instant::now()) {
+                        if watcher.poll(now) {
                             self.dispatch(DaemonEvent::Command(
                                 pengwm_core::command::Command::ReloadConfig,
                                 None,
                             ));
                         }
                     }
+                    if let Some(ipc) = self.ipc.as_mut() {
+                        ipc.tick(now);
+                    }
                     return !self.state.shutdown_requested();
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     log::error!("Event loop channel closed");
                     return false;
                 }
@@ -187,7 +205,23 @@ impl EventLoop {
     /// and drains the mpsc channel between each run loop iteration. Returns when
     /// the channel disconnects or a shutdown was requested (`Command::Quit`).
     pub fn run_sync(&mut self) {
-        while self.pump() {}
+        loop {
+            if self
+                .quit_flag
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                if !self.state.shutdown_requested() {
+                    self.dispatch(DaemonEvent::Command(
+                        pengwm_core::command::Command::Quit,
+                        None,
+                    ));
+                }
+                break;
+            }
+            if !self.pump() {
+                break;
+            }
+        }
     }
 
     fn dispatch(&mut self, event: DaemonEvent) {

@@ -22,12 +22,6 @@ pub struct KeybindConfig {
     pub bindings: Vec<Keybind>,
 }
 
-impl KeybindConfig {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 pub fn find_keybind(
     keycode: u16,
     modifiers: ModifierFlags,

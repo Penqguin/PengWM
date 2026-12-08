@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::{mpsc, Arc};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSString};
-use tokio::sync::mpsc;
 
+use crate::adapter::AppIdentity;
 use crate::event_loop::DaemonEvent;
 
 #[allow(non_upper_case_globals)]
 static NSApplicationProcessIdentifier: &str = "NSApplicationProcessIdentifier";
 
-pub fn observe(event_tx: mpsc::Sender<DaemonEvent>) {
+pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) {
     // NSWorkspace notifications are posted to the workspace's own
     // notification center, NOT the default notification center.
     let ws = NSWorkspace::sharedWorkspace();
@@ -60,72 +61,41 @@ pub fn running_app_pids() -> Vec<i32> {
     })
 }
 
-/// Every pid NSWorkspace reports as running, regardless of activation
-/// policy. `running_app_pids` filters to Regular apps because routing
-/// cares about real apps; liveness checks must not — accessory-policy apps
-/// own windows too, and the dead-pid sweep reading their absence as death
-/// would untrack them every tick.
-pub fn running_pids_any_policy() -> Vec<i32> {
+fn identity_from_running_app(app: &NSRunningApplication) -> AppIdentity {
+    let bundle = app
+        .bundleIdentifier()
+        .map(|s| Arc::<str>::from(s.to_string()));
+    let name = app
+        .localizedName()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .map(Arc::<str>::from);
+    AppIdentity { bundle, name }
+}
+
+/// Targeted identity lookup for small miss sets (`runningApplicationWithProcessIdentifier`)
+/// so a single window event never scans every running application.
+pub fn app_identities_for_pids(pids: &[i32]) -> Vec<(i32, AppIdentity)> {
     objc2::rc::autoreleasepool(|_pool| {
-        let ws = NSWorkspace::sharedWorkspace();
-        ws.runningApplications()
-            .into_iter()
-            .map(|app| app.processIdentifier())
+        pids.iter()
+            .map(|&pid| {
+                let identity = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    .map(|app| identity_from_running_app(&app))
+                    .unwrap_or_default();
+                (pid, identity)
+            })
             .collect()
     })
 }
 
-/// Resolve a process ID to its bundle identifier (e.g. "com.spotify.client").
-pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
-    objc2::rc::autoreleasepool(|_pool| {
-        let ws = NSWorkspace::sharedWorkspace();
-        for app in ws.runningApplications() {
-            if app.processIdentifier() == pid {
-                return app.bundleIdentifier().map(|s| s.to_string());
-            }
-        }
-        None
-    })
-}
-
-/// Resolve a process ID to its human-readable display name (e.g. "Spotify"),
-/// as shown in the Dock. Falls back to the bundle id when the localized name
-/// is unavailable.
-pub fn localized_name_for_pid(pid: i32) -> Option<String> {
-    objc2::rc::autoreleasepool(|_pool| {
-        let ws = NSWorkspace::sharedWorkspace();
-        for app in ws.runningApplications() {
-            if app.processIdentifier() == pid {
-                return Some(
-                    app.localizedName()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default(),
-                )
-                .filter(|s| !s.is_empty());
-            }
-        }
-        None
-    })
-}
-
 /// One scan of `runningApplications`, answering every pid's identity at
-/// once: `(bundle id, display name)` per running pid. The shape the
-/// identity memo resolves misses against — a sweep that needs identities
-/// for A pids pays this single O(apps) scan instead of two scans per pid.
-pub fn running_app_identities() -> HashMap<i32, (Option<String>, Option<String>)> {
+/// once. Used when resolving larger miss batches and GC'ing the memo.
+pub fn running_app_identities() -> HashMap<i32, AppIdentity> {
     objc2::rc::autoreleasepool(|_pool| {
         let ws = NSWorkspace::sharedWorkspace();
         ws.runningApplications()
             .into_iter()
-            .map(|app| {
-                let pid = app.processIdentifier();
-                let bundle = app.bundleIdentifier().map(|s| s.to_string());
-                let name = app
-                    .localizedName()
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty());
-                (pid, (bundle, name))
-            })
+            .map(|app| (app.processIdentifier(), identity_from_running_app(&app)))
             .collect()
     })
 }
@@ -145,7 +115,7 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
                     _ => DaemonEvent::AppTerminated(pid),
                 };
                 log::debug!("NSWorkspace notification: {:?}", event);
-                let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+                let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
                 if tx.try_send(event).is_ok() {
                     crate::ui::wake_main_loop();
                 }
@@ -168,7 +138,7 @@ fn add_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString
 fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
         log::info!("NSWorkspace wake notification — resyncing");
-        let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SystemWoke).is_ok() {
             crate::ui::wake_main_loop();
         }
@@ -184,7 +154,7 @@ fn add_wake_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSS
 /// detector refresh (ADR-0007) without waiting for the tick poll.
 fn add_space_observer(center: &NSNotificationCenter, ctx: *mut c_void, name: &NSString) {
     let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        let tx = unsafe { &*(ctx as *const mpsc::Sender<DaemonEvent>) };
+        let tx = unsafe { &*(ctx as *const mpsc::SyncSender<DaemonEvent>) };
         if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
             crate::ui::wake_main_loop();
         }
@@ -217,59 +187,64 @@ fn extract_pid(notification: &NSNotification) -> Option<i32> {
 }
 
 use objc2::msg_send;
-use objc2::runtime::{AnyClass, NSObject};
+use objc2::runtime::NSObject;
 
-/// Per-display menu-bar top inset, in points, keyed by CG display id
-/// (`NSScreenNumber`, the id in each screen's device description). Reads
-/// *every* screen's `visibleFrame` — macOS shows a menu bar on secondaries
-/// too (incl. Sidecar/iPad panels and the "display has separate Spaces"
-/// menu bar), and tiling that ignores it gets renormalized by the OS on
-/// every write. Auto-hidden menu bars and screens with no bar report 0 and
-/// are best dropped by the caller. Wrapped in a pool: the screens
-/// enumeration autoreleases on the daemon's pool-less CFRunLoop thread.
 #[cfg(target_os = "macos")]
-pub fn screen_top_insets() -> Vec<(u32, f64)> {
+pub struct ScreenGeometry {
+    pub display_id: u32,
+    pub frame: objc2_foundation::NSRect,
+    pub visible_frame: objc2_foundation::NSRect,
+}
+
+/// Unified typed `NSScreen` + `NSScreenNumber` reader on the main thread.
+/// Caches the `"NSScreenNumber"` `NSString` key once per thread instead of
+/// allocating per screen per call.
+#[cfg(target_os = "macos")]
+pub fn screen_geometries_on_main(mtm: objc2::MainThreadMarker) -> Vec<ScreenGeometry> {
+    thread_local! {
+        static SCREEN_NUMBER_KEY: Retained<NSString> = NSString::from_str("NSScreenNumber");
+    }
     let mut out = Vec::new();
     objc2::rc::autoreleasepool(|_pool| {
-        let cls = match AnyClass::get(c"NSScreen") {
-            Some(c) => c,
-            None => return,
-        };
-        unsafe {
-            let screens: *mut NSObject = msg_send![cls, screens];
-            if screens.is_null() {
-                return;
+        let screens = objc2_app_kit::NSScreen::screens(mtm);
+        SCREEN_NUMBER_KEY.with(|key| {
+            for screen in screens {
+                let desc = screen.deviceDescription();
+                let display_id = desc
+                    .objectForKey(&**key)
+                    .and_then(|obj| obj.downcast::<NSNumber>().ok())
+                    .map(|num| num.unsignedIntValue())
+                    .unwrap_or(0);
+                out.push(ScreenGeometry {
+                    display_id,
+                    frame: screen.frame(),
+                    visible_frame: screen.visibleFrame(),
+                });
             }
-            let count: usize = msg_send![screens, count];
-            for i in 0..count {
-                let screen: *mut objc2::runtime::AnyObject = msg_send![screens, objectAtIndex: i];
-                if screen.is_null() {
-                    continue;
-                }
-                let desc: *mut objc2::runtime::AnyObject = msg_send![screen, deviceDescription];
-                if desc.is_null() {
-                    continue;
-                }
-                let key = NSString::from_str("NSScreenNumber");
-                let value: Option<Retained<NSNumber>> = msg_send![desc, objectForKey: &*key];
-                let Some(num) = value else { continue };
-                let display_id: u32 = msg_send![&num, unsignedIntValue];
-                let frame: objc2_foundation::NSRect = msg_send![screen, frame];
-                let visible: objc2_foundation::NSRect = msg_send![screen, visibleFrame];
-                // Both rects are in *global* (bottom-left origin) display
-                // space; only their difference is screen-local. Subtracting
-                // the frame's own origin was skipped by the old primary-only
-                // helper because the primary sits at y=0 — on any other
-                // screen, `visible.origin.y` is its global position, not a
-                // dock inset.
-                let bottom_inset = visible.origin.y - frame.origin.y;
-                let total_inset = frame.size.height - visible.size.height;
-                let top_inset = total_inset - bottom_inset;
-                out.push((display_id, top_inset.max(0.0)));
-            }
-        }
+        });
     });
     out
+}
+
+/// Per-display menu-bar top inset, in points, keyed by CG display id
+/// (`NSScreenNumber`, the id in each screen's device description).
+#[cfg(target_os = "macos")]
+pub fn screen_top_insets() -> Vec<(u32, f64)> {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    screen_geometries_on_main(mtm)
+        .into_iter()
+        .filter(|s| s.display_id != 0)
+        .map(|s| {
+            // Both rects are in *global* (bottom-left origin) display space;
+            // only their difference is screen-local.
+            let bottom_inset = s.visible_frame.origin.y - s.frame.origin.y;
+            let total_inset = s.frame.size.height - s.visible_frame.size.height;
+            let top_inset = total_inset - bottom_inset;
+            (s.display_id, top_inset.max(0.0))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -286,7 +261,7 @@ mod tests {
 
     #[test]
     fn observe_function_signature() {
-        fn _type_check(_f: fn(mpsc::Sender<DaemonEvent>)) {}
+        fn _type_check(_f: fn(mpsc::SyncSender<DaemonEvent>)) {}
         _type_check(observe);
     }
 

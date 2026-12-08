@@ -1,5 +1,4 @@
 use super::rect::Rect;
-use serde::{Deserialize, Serialize};
 
 /// Global-coordinate 1×1 rect at the bottom-right corner of the *globally
 /// rightmost* display (the caller picks the monitor whose frame ends where
@@ -32,7 +31,7 @@ pub fn far_offscreen_rect() -> Rect {
 /// variant; the `OsAdapter` matches on it instead of inspecting raw coordinates.
 /// `BottomEdge` keeps the title bar clamped in Mission Control as a daemon-down
 /// escape hatch; `FarOffscreen` is truly invisible.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HidePlacement {
     /// 1×1 at the bottom-right corner of the globally rightmost monitor.
     BottomEdge(Rect),
@@ -46,9 +45,5 @@ impl HidePlacement {
             HidePlacement::BottomEdge(r) => r,
             HidePlacement::FarOffscreen => far_offscreen_rect(),
         }
-    }
-
-    pub fn is_far_offscreen(&self) -> bool {
-        matches!(self, HidePlacement::FarOffscreen)
     }
 }

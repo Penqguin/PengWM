@@ -57,12 +57,13 @@ mod imp {
         NSWindowStyleMask,
     };
     use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSRunLoop,
-        NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+        NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+        NSSize, NSString, NSTimer,
     };
     use pengwm_core::command::PillCard;
 
     use super::{HudSlot, HudSlotRef};
+    use crate::macos::{cf, ns_workspace};
 
     /// Fixed pill geometry (points). Monospaced, CPU-drawn dark translucent capsule, centered.
     const PADDING_X: f64 = 14.0;
@@ -76,20 +77,6 @@ mod imp {
     /// never cause a tight reschedule spin right around `expires`.
     const MIN_TIMER_INTERVAL_SECS: f64 = 0.005;
 
-    #[repr(C)]
-    struct DispatchQueueS {
-        _opaque: [u8; 0],
-    }
-
-    extern "C" {
-        static _dispatch_main_q: DispatchQueueS;
-        fn dispatch_async_f(
-            queue: *const DispatchQueueS,
-            context: *mut core::ffi::c_void,
-            work: extern "C" fn(*mut core::ffi::c_void),
-        );
-    }
-
     static DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn drain_trampoline(_context: *mut core::ffi::c_void) {
@@ -102,13 +89,7 @@ mod imp {
     /// Wake the main thread to drain `HudSlot` (coalesced; safe from any thread).
     pub fn notify_main_thread() {
         if !DRAIN_PENDING.swap(true, Ordering::SeqCst) {
-            unsafe {
-                dispatch_async_f(
-                    core::ptr::addr_of!(_dispatch_main_q),
-                    core::ptr::null_mut(),
-                    drain_trampoline,
-                );
-            }
+            cf::dispatch_main_async(drain_trampoline);
         }
     }
 
@@ -280,10 +261,7 @@ mod imp {
             };
             let Some(panel) = self.panels.get_mut(&card.display_id) else {
                 let label = build_label(mtm, &card.label(), card.focused);
-                let Some((window, pill_view, label)) = build_panel(mtm, label, center) else {
-                    log::warn!("hud panel creation failed for display {}", card.display_id);
-                    return;
-                };
+                let (window, pill_view, label) = build_panel(mtm, label, center);
                 self.panels.insert(
                     card.display_id,
                     HudPanel {
@@ -366,11 +344,11 @@ mod imp {
         mtm: MainThreadMarker,
         label: Retained<NSTextField>,
         center: (f64, f64),
-    ) -> Option<(
+    ) -> (
         Retained<HudWindow>,
         Retained<HudPillView>,
         Retained<NSTextField>,
-    )> {
+    ) {
         let text_size = label.frame().size;
         let width = text_size.width + PADDING_X * 2.0;
         let height = text_size.height + PADDING_Y * 2.0;
@@ -406,7 +384,7 @@ mod imp {
         window.setIgnoresMouseEvents(true);
         window.setContentView(Some(&pill_view));
         window.orderFrontRegardless();
-        Some((window, pill_view, label.clone()))
+        (window, pill_view, label)
     }
 
     struct DrainState {
@@ -460,23 +438,9 @@ mod imp {
                 }
 
                 // Active and unexpired: read live AppKit screens once inside autoreleasepool.
-                let geometry: Vec<(u32, NSRect)> = NSScreen::screens(mtm)
-                    .iter()
-                    .map(|screen| {
-                        let description: *mut objc2::runtime::AnyObject =
-                            unsafe { msg_send![&*screen, deviceDescription] };
-                        let id: u32 = if description.is_null() {
-                            0
-                        } else {
-                            let key = NSString::from_str("NSScreenNumber");
-                            let number: Option<Retained<NSNumber>> =
-                                unsafe { msg_send![description, objectForKey: &*key] };
-                            number
-                                .map(|n| unsafe { msg_send![&*n, unsignedIntValue] })
-                                .unwrap_or(0)
-                        };
-                        (id, screen.frame())
-                    })
+                let geometry: Vec<(u32, NSRect)> = ns_workspace::screen_geometries_on_main(mtm)
+                    .into_iter()
+                    .map(|screen| (screen.display_id, screen.frame))
                     .collect();
 
                 let display_ids: Vec<u32> = geometry.iter().map(|(id, _)| *id).collect();

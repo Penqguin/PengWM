@@ -12,7 +12,28 @@ use pengwm_daemon::key_dispatch::KeyDispatcher;
 use pengwm_daemon::macos::ax_element;
 use pengwm_daemon::state::StateManager;
 use pengwm_daemon::ui::UiHandle;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
+
+fn all_running_pids() -> Vec<i32> {
+    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let cap = (bytes as usize / std::mem::size_of::<i32>()) + 64;
+    let mut pids = vec![0i32; cap];
+    let actual_bytes = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if actual_bytes <= 0 {
+        return Vec::new();
+    }
+    let count = (actual_bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
+    pids.truncate(count);
+    pids.into_iter().filter(|&p| p > 0).collect()
+}
 
 struct Fixture(Child);
 
@@ -101,7 +122,7 @@ app.run()
 }
 
 fn query(state: &mut StateManager) -> Vec<WorkspaceInfo> {
-    let (tx, mut rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::sync_channel(1);
     state.on_command(Command::QueryState, Some(tx));
     match rx.try_recv().unwrap() {
         DaemonResponse::State { workspaces } => workspaces,
@@ -319,7 +340,7 @@ name = "Fixture C"
     .unwrap();
     std::env::set_var("XDG_CONFIG_HOME", &root);
     std::env::set_var("XDG_STATE_HOME", &root);
-    let (events_tx, mut events_rx) = mpsc::channel(512);
+    let (events_tx, mut events_rx) = mpsc::sync_channel(512);
     let mut adapter = MacOsAdapter::with_callback(Box::new(move |event| {
         let _ = events_tx.try_send(event);
     }));
@@ -339,12 +360,12 @@ name = "Fixture C"
             Some(pengwm_daemon::adapter::WindowClass::Untracked)
         );
     }
-    let (tx, _rx) = mpsc::channel(512);
-    let excluded: Vec<_> = pengwm_daemon::macos::ns_workspace::running_pids_any_policy()
+    let (tx, _rx) = mpsc::sync_channel(512);
+    let excluded: Vec<_> = all_running_pids()
         .into_iter()
         .filter(|other| *other != pid)
         .collect();
-    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(256);
     let mut bar_catcher = BarStateCatcher {
         rx: bar_rx,
         last: None,
@@ -479,8 +500,8 @@ name = "Fixture C"
         "restore_last_session = true",
     );
     std::fs::write(config_path, config).unwrap();
-    let (tx, _rx) = mpsc::channel(512);
-    let (bar_tx, bar_rx) = mpsc::channel(256);
+    let (tx, _rx) = mpsc::sync_channel(512);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(256);
     let mut bar_catcher = BarStateCatcher {
         rx: bar_rx,
         last: None,

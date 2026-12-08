@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use pengwm_core::layout::{HidePlacement, Rect, WriteOutcome};
@@ -104,14 +105,75 @@ const AX_FLOATING_WINDOW_SUBROLE: &str = "AXFloatingWindow";
 const AX_SHEET_SUBROLE: &str = "AXSheet";
 
 /// The NSWorkspace identity reads for one pid: bundle id and display name.
-/// Resolution is expensive — each read costs a linear scan of
-/// `runningApplications` (and each `processIdentifier()` in that scan a
-/// LaunchServices XPC round trip) — so it lives behind one adapter ask,
-/// memoized per pid, instead of being re-scanned per pid per pass.
+/// Stored as `Arc<str>` so memo reads clone only atomic refcounts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppIdentity {
-    pub bundle: Option<String>,
-    pub name: Option<String>,
+    pub bundle: Option<Arc<str>>,
+    pub name: Option<Arc<str>>,
+}
+
+/// Inline-backed per-display native-Space gate statuses (zero heap
+/// allocations for up to 8 displays).
+#[derive(Debug, Clone)]
+pub struct SpaceDesktopStates {
+    inline: [(u32, bool); 8],
+    len: usize,
+    overflow: Vec<(u32, bool)>,
+}
+
+impl Default for SpaceDesktopStates {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpaceDesktopStates {
+    pub fn new() -> Self {
+        Self {
+            inline: [(0, true); 8],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, display_id: u32, on_first_desktop: bool) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = (display_id, on_first_desktop);
+            self.len += 1;
+        } else {
+            self.overflow.push((display_id, on_first_desktop));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+
+    pub fn get(&self, display_id: u32) -> Option<bool> {
+        self.iter()
+            .find_map(|(id, on_first)| (id == display_id).then_some(on_first))
+    }
+
+    pub fn all_on_first_desktop(&self) -> bool {
+        self.iter().all(|(_, on_first)| on_first)
+    }
+}
+
+impl FromIterator<(u32, bool)> for SpaceDesktopStates {
+    fn from_iter<T: IntoIterator<Item = (u32, bool)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for (id, on_first) in iter {
+            out.push(id, on_first);
+        }
+        out
+    }
 }
 
 /// Coarse OS hit-test target for a passive left mouse-down click.
@@ -194,12 +256,17 @@ pub trait OsAdapter: ObserverRegistry {
     }
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
     fn active_displays(&self) -> Vec<DisplayInfo>;
+    /// Force-refresh display geometry from the OS (invalidating any cached
+    /// snapshot). Used by the 2 s topology sweep, hotplug, and wake recovery.
+    fn refresh_displays(&self) -> Vec<DisplayInfo> {
+        self.active_displays()
+    }
     fn primary_display_id(&self) -> u32;
     /// Per-display native-Space gate: `display id → on its first user
     /// desktop`. `None` when the private detector is unavailable — the
     /// state layer then leaves every display fully managed (fail open).
     /// Read-only SkyLight query; see `macos::spaces` and ADR-0007.
-    fn displays_on_first_desktop(&self) -> Option<HashMap<u32, bool>>;
+    fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates>;
     /// Write a layout rect. `top_edge_tile` marks a normal tiled window
     /// placed on the workspace's top row; adapters may use it for display
     /// boundary diagnostics, never for popups or overlays.
@@ -267,24 +334,13 @@ pub trait OsAdapter: ObserverRegistry {
     /// windows that closed during sleep between the resync and the
     /// untrack), so the tick prunes them here. Returns the eviction count.
     fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize;
-    /// Every pid NSWorkspace reports as running, regardless of activation
-    /// policy. `running_app_pids` filters to Regular apps because routing
-    /// cares about real apps; the dead-pid sweep must not — accessory-policy
-    /// apps own windows too, and reading their absence as death would
-    /// untrack them every tick. One authoritative liveness list per call.
-    fn running_pids_any_policy(&self) -> Vec<i32>;
-    fn app_bundle_id(&self, pid: i32) -> Option<String>;
-    /// Human-readable display name for the app owning `pid` (e.g. "Safari"),
-    /// distinct from its bundle id ("com.apple.Safari"). Drives the menubar's
-    /// per-window app labels.
-    fn app_name(&self, pid: i32) -> Option<String>;
-    /// Identity reads for a batch of pids, resolved against one snapshot of
-    /// the running-app list. Callers sweeping several pids (the discovery
-    /// loop) use this; the adapter memoizes per-pid answers, so A pids cost
-    /// one scan total instead of two scans per pid. Pid reuse can never
-    /// serve a stale identity: an entry for a pid that vanished from the
-    /// snapshot is dropped, so the next ask of a recycled pid resolves
-    /// fresh.
+    /// Targeted non-AX liveness check for one pid (`proc_pidinfo` on macOS).
+    /// Replaces full running-application scans on the 1 Hz dead-pid sweep.
+    fn is_pid_alive(&self, pid: i32) -> bool;
+    /// Identity reads for a batch of pids, memoized per pid. Callers sweeping
+    /// several pids (the discovery loop, bar publish) use this; small miss sets
+    /// query `NSRunningApplication` by pid directly while larger batches scan
+    /// once and GC the memo against live pids.
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity>;
     /// The single-pid shape of `app_identities` — the per-event paths
     /// (window routing, placement capture) that never batch.

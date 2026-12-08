@@ -156,8 +156,10 @@ impl StateManager {
     /// always on wake commit).
     fn heal_topology(&mut self, mode: TopologyHealMode, now: Instant) -> Option<Vec<usize>> {
         let previous: Vec<_> = self.workspaces.iter().map(|ws| ws.monitor_id).collect();
-        let mut sync = self.displays.sync(&mut self.workspaces, &*self.os);
-        if let Some(target) = self.relocate_detached_overflow(&previous) {
+        let displays = self.os.refresh_displays();
+        let primary = self.os.primary_display_id();
+        let mut sync = self.displays.sync(&mut self.workspaces, &displays, primary);
+        if let Some(target) = self.relocate_detached_overflow(&previous, &displays, primary) {
             if !sync.relayout.contains(&target) {
                 sync.relayout.push(target);
             }
@@ -248,7 +250,7 @@ impl StateManager {
         let _ = self.heal_topology(TopologyHealMode::WakeCommit, now);
         self.last_window_sweep = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
         self.refresh_os_focus_baseline();
-        self.discover_listed_windows(&pids, polled, "wake resync");
+        self.discover_listed_windows(polled, "wake resync");
 
         let visible: Vec<usize> = self.displays.active().values().copied().collect();
         for idx in visible {
@@ -374,10 +376,10 @@ mod tests {
 
     #[test]
     fn wake_resync_retains_pills_and_batches_app_identity_across_discovered_windows() {
+        use std::sync::mpsc;
         use std::sync::{Arc, Mutex};
-        use tokio::sync::mpsc;
 
-        let (tx, _) = mpsc::channel(64);
+        let (tx, _) = mpsc::sync_channel(64);
         let dispatcher = Arc::new(Mutex::new(crate::key_dispatch::KeyDispatcher::new(
             crate::config::keybinds::KeybindConfig::default(),
             crate::key_dispatch::PrefixConfig::default(),
@@ -393,7 +395,7 @@ mod tests {
         adapter.windows.borrow_mut().insert(42, vec![100]);
         adapter.window_pids.borrow_mut().insert(100, 42);
         let handle = crate::adapter_test::TestHandle::new(adapter);
-        let (bar_tx, mut bar_rx) = mpsc::channel(64);
+        let (bar_tx, bar_rx) = mpsc::sync_channel(64);
         let mut sm = StateManager::new(
             tx,
             crate::config::Settings::default(),

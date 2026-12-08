@@ -2,11 +2,13 @@ use std::ffi::c_void;
 use std::ptr;
 
 use accessibility_sys::*;
-use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-use core_foundation::base::{CFTypeRef, TCFType};
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::string::{CFString, CFStringRef};
+use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
+use core_foundation_sys::base::{CFGetTypeID, CFTypeRef};
+use core_foundation_sys::dictionary::{
+    kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
+    CFDictionaryRef,
+};
+use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
 
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
@@ -20,10 +22,19 @@ pub fn is_process_trusted() -> bool {
 /// Show the system Accessibility permission prompt dialog.
 pub fn is_process_trusted_with_prompt() -> bool {
     unsafe {
-        let key = CFString::new("AXTrustedCheckOptionPrompt");
-        let val = CFNumber::from(1i32);
-        let dict = CFDictionary::from_CFType_pairs(&[(key, val)]);
-        AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef())
+        let keys = [intern("AXTrustedCheckOptionPrompt") as *const c_void];
+        let values = [cf::cf_bool(true)];
+        let Some(dict) = CFRef::from_create(CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )) else {
+            return false;
+        };
+        AXIsProcessTrustedWithOptions(dict.ptr() as CFDictionaryRef)
     }
 }
 
@@ -137,21 +148,21 @@ pub unsafe fn set_window_position_raw(
     element: AXUIElementRef,
     x: f64,
     y: f64,
-) -> anyhow::Result<()> {
+) -> Result<(), String> {
     let pos_name = intern(kAXPositionAttribute);
     let mut point = CGPoint { x, y };
     let Some(pos_value) = CFRef::from_create(AXValueCreate(
         kAXValueTypeCGPoint,
         &mut point as *mut _ as *mut c_void,
     )) else {
-        anyhow::bail!("AXValueCreate failed for position");
+        return Err("AXValueCreate failed for position".to_string());
     };
     let err = AXUIElementSetAttributeValue(element, pos_name, pos_value.ptr() as CFTypeRef);
     if err != kAXErrorSuccess {
-        anyhow::bail!(
+        return Err(format!(
             "AXUIElementSetAttributeValue position error: {}",
             error_string(err)
-        );
+        ));
     }
     Ok(())
 }
@@ -162,21 +173,21 @@ pub unsafe fn set_window_size_raw(
     element: AXUIElementRef,
     width: f64,
     height: f64,
-) -> anyhow::Result<()> {
+) -> Result<(), String> {
     let size_name = intern(kAXSizeAttribute);
     let mut size = CGSize { width, height };
     let Some(size_value) = CFRef::from_create(AXValueCreate(
         kAXValueTypeCGSize,
         &mut size as *mut _ as *mut c_void,
     )) else {
-        anyhow::bail!("AXValueCreate failed for size");
+        return Err("AXValueCreate failed for size".to_string());
     };
     let err = AXUIElementSetAttributeValue(element, size_name, size_value.ptr() as CFTypeRef);
     if err != kAXErrorSuccess {
-        anyhow::bail!(
+        return Err(format!(
             "AXUIElementSetAttributeValue size error: {}",
             error_string(err)
-        );
+        ));
     }
     Ok(())
 }
@@ -243,10 +254,13 @@ fn activate_app(pid: i32) -> bool {
 
 /// # Safety
 ///
-/// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
-/// element is valid for the duration of the call and that `pid` references a running
-/// process with Accessibility permissions.
-pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
+/// `element` must be a valid, retained `AXUIElementRef`. If `app` is `Some`,
+/// it must be a valid, retained application `AXUIElementRef` for `pid`.
+pub unsafe fn focus_window_with_app(
+    element: AXUIElementRef,
+    app: Option<AXUIElementRef>,
+    pid: i32,
+) {
     // i3 principle: focus the container, not the application. Blanket
     // `activate_app` re-raises every window of the process — on a
     // workspace swap whose old side holds windows of the same app, that
@@ -265,11 +279,21 @@ pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
     let main_name = intern(kAXMainAttribute);
     AXUIElementSetAttributeValue(element, main_name, cf::cf_bool(true));
 
-    let Some(app) = create_app_element(pid) else {
-        return;
-    };
     let focused_name = intern(kAXFocusedWindowAttribute);
-    AXUIElementSetAttributeValue(app.ptr(), focused_name, element as CFTypeRef);
+    if let Some(app) = app {
+        AXUIElementSetAttributeValue(app, focused_name, element as CFTypeRef);
+    } else if let Some(app) = create_app_element(pid) {
+        AXUIElementSetAttributeValue(app.ptr(), focused_name, element as CFTypeRef);
+    }
+}
+
+/// # Safety
+///
+/// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
+/// element is valid for the duration of the call and that `pid` references a running
+/// process with Accessibility permissions.
+pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
+    focus_window_with_app(element, None, pid);
 }
 
 /// # Safety
@@ -343,40 +367,24 @@ pub fn frontmost_pid() -> Option<i32> {
     }
 }
 
-/// Returns owned element refs (`CFRef`, +1 each) with their window id.
-/// Classification is the *caller's* job — the element cache's owner
-/// classifies (and level-gates) exactly once per window id, at
-/// first sight, and reuses the cached class for ids it already knows;
-/// sheets and unknowns are the caller's filter, same fate as the old
-/// binary gate. Borrowed candidates whose window id check fails are
-/// simply never retained — dropping the vector releases the survivors,
-/// and nothing owned is ever left behind.
-///
-/// Poll an app's windows through AX. The buy side of the `WindowListing`
-/// seam: `None` is the no-answer case (the app element could not be
-/// created, or the `AXWindows` read errored — the blackout signature);
-/// `Some` is an actual answer, empty included (a closed-only-window app's
-/// legitimate "I have no windows").
-///
-/// Each listed window carries the element the poll copied, so the caller
-/// can cache it; the window id comes from the private `_AXUIElementGetWindow`
+/// Poll an existing app element's windows through AX. Reuses the caller's
+/// memoized app element to avoid recreating an `AXUIElementRef` per poll.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `pid` references a valid running process and that
-/// the Accessibility API is called from a trusted process with the necessary permissions.
-pub unsafe fn windows_for_pid(pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
-    let app = create_app_element(pid)?;
-
+/// `app` must be a valid, retained application `AXUIElementRef` with
+/// Accessibility permissions.
+pub unsafe fn windows_for_app_element(
+    app: AXUIElementRef,
+) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
     let windows_attr = intern(kAXWindowsAttribute);
     let mut windows_array: CFTypeRef = ptr::null();
     let err = AXUIElementCopyAttributeValue(
-        app.ptr(),
+        app,
         windows_attr,
         &mut windows_array as *mut _ as *mut CFTypeRef,
     );
     if err != kAXErrorSuccess {
-        // `app` drops here; nothing else was created.
         return None;
     }
     let windows_array = CFRef::from_create(windows_array as CFArrayRef)?;
@@ -401,6 +409,33 @@ pub unsafe fn windows_for_pid(pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, Wi
     }
 
     Some(result)
+}
+
+/// Returns owned element refs (`CFRef`, +1 each) with their window id.
+/// Classification is the *caller's* job — the element cache's owner
+/// classifies (and level-gates) exactly once per window id, at
+/// first sight, and reuses the cached class for ids it already knows;
+/// sheets and unknowns are the caller's filter, same fate as the old
+/// binary gate. Borrowed candidates whose window id check fails are
+/// simply never retained — dropping the vector releases the survivors,
+/// and nothing owned is ever left behind.
+///
+/// Poll an app's windows through AX. The buy side of the `WindowListing`
+/// seam: `None` is the no-answer case (the app element could not be
+/// created, or the `AXWindows` read errored — the blackout signature);
+/// `Some` is an actual answer, empty included (a closed-only-window app's
+/// legitimate "I have no windows").
+///
+/// Each listed window carries the element the poll copied, so the caller
+/// can cache it; the window id comes from the private `_AXUIElementGetWindow`
+///
+/// # Safety
+///
+/// The caller must ensure that `pid` references a valid running process and that
+/// the Accessibility API is called from a trusted process with the necessary permissions.
+pub unsafe fn windows_for_pid(pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
+    let app = create_app_element(pid)?;
+    windows_for_app_element(app.ptr())
 }
 
 /// # Safety
@@ -552,10 +587,14 @@ pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str)
     let name = intern(attribute);
     let mut value: CFTypeRef = ptr::null();
     let err = AXUIElementCopyAttributeValue(element, name, &mut value);
-    if err != kAXErrorSuccess || value.is_null() {
+    if err != kAXErrorSuccess {
         return None;
     }
-    Some(CFString::wrap_under_create_rule(value as CFStringRef).to_string())
+    let value = CFRef::from_create(value)?;
+    if CFGetTypeID(value.ptr()) != CFStringGetTypeID() {
+        return None;
+    }
+    cf::cf_string_to_string(value.ptr() as CFStringRef)
 }
 
 /// # Safety
