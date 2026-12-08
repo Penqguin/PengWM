@@ -146,8 +146,12 @@ impl DisplayGeometryTracker {
             return false;
         }
 
-        let learned = self.learned_top_bands.get(&snap.id).copied().unwrap_or(0) as f64;
-        let candidate = snap.appkit_inset.max(learned) + correction;
+        // Measure the WindowServer-enforced floor directly from the display's
+        // raw physical top (`actual.y - raw_origin.1`) rather than adding
+        // `correction` on top of `learned`: stale writes emitted before the
+        // workspace reseats still carry the pre-learning `target.y`, so adding
+        // `correction` to `learned` double-counted the band (e.g. 25+26=51px).
+        let candidate = actual.y - snap.raw_origin.1 as f64;
         if !(0.0..=MAX_BAND_CORRECTION).contains(&candidate) {
             self.pending_evidence.remove(&snap.id);
             return false;
@@ -555,5 +559,30 @@ mod tests {
         tracker.resolve(&[snap(2, (1920, 0), (1600, 900), 0.0)]);
         let replugged = tracker.resolve(&resized);
         assert_eq!(replugged[0].origin, (0, 25));
+    }
+
+    #[test]
+    fn repeated_stale_targets_after_learning_do_not_double_count_band() {
+        let mut tracker = DisplayGeometryTracker::new();
+        // Secondary display with 0px AppKit visibleFrame inset but a 30px
+        // WindowServer menu bar and 5px outer gap (target.y = 5, actual.y = 30).
+        let snaps = [snap(5, (-1135, 0), (1135, 789), 0.0)];
+        let stale_target = Rect::new(-1130.0, 5.0, 1125.0, 779.0);
+        let clamped_actual = Rect::new(-1130.0, 30.0, 1125.0, 754.0);
+
+        // First two observations learn the exact 30px menu-bar band.
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        assert!(tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        let first = tracker.resolve(&snaps);
+        assert_eq!(first[0].origin, (-1135, 30));
+        assert_eq!(first[0].size, (1135, 759));
+
+        // Additional writes sent with the pre-reseat target before `heal_topology`
+        // runs must remain idempotent at 30px, never compounding to 55-60px.
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        assert!(!tracker.record_top_row_clamp(&snaps, stale_target, clamped_actual));
+        let second = tracker.resolve(&snaps);
+        assert_eq!(second[0].origin, (-1135, 30));
+        assert_eq!(second[0].size, (1135, 759));
     }
 }
