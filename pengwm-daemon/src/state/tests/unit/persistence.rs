@@ -92,16 +92,16 @@ fn tombstone_cap_evicts_oldest_while_retaining_live_windows() {
 
     // All 3 live windows survive.
     for live in 1..=3u64 {
-        assert!(p.rediscovery_hint(live, 42, 4, true).is_some());
+        assert!(p.rediscovery_hint(live, 42, 4).is_some());
     }
     // Only the newest SEATBELT_CAP_PER_PID (8) tombstones (104..112) survive.
-    assert!(p.rediscovery_hint(103, 42, 4, false).is_none());
-    assert!(p.rediscovery_hint(104, 42, 4, false).is_some());
-    assert!(p.rediscovery_hint(111, 42, 4, false).is_some());
+    assert!(p.rediscovery_hint(103, 42, 4).is_none());
+    assert!(p.rediscovery_hint(104, 42, 4).is_some());
+    assert!(p.rediscovery_hint(111, 42, 4).is_some());
 }
 
 #[test]
-fn confirmed_destroy_blocks_rediscovery_while_unconfirmed_admits_it() {
+fn confirmed_destroy_removes_seatbelt_entry_while_unconfirmed_admits_rediscovery() {
     let t0 = Instant::now();
     let mut p = SessionPersistence::new(PathBuf::from("/tmp/unused"), t0);
     p.note_placement(100, placement(42, 2, 7), t0, |_| true);
@@ -109,7 +109,7 @@ fn confirmed_destroy_blocks_rediscovery_while_unconfirmed_admits_it() {
 
     p.note_closed(100, 42, false, |wid| wid != 100);
     assert_eq!(
-        p.rediscovery_hint(100, 42, 4, false),
+        p.rediscovery_hint(100, 42, 4),
         Some(RediscoveryHint {
             workspace_idx: 2,
             pending: None,
@@ -118,19 +118,44 @@ fn confirmed_destroy_blocks_rediscovery_while_unconfirmed_admits_it() {
     );
 
     p.note_closed(200, 42, true, |_| false);
-    assert_eq!(p.rediscovery_hint(200, 42, 4, false), None);
+    assert_eq!(p.rediscovery_hint(200, 42, 4), None);
+    let ws = vec![
+        Workspace::new("ws-1".into(), 1, (0, 0), (1920, 1080)),
+        Workspace::new("ws-2".into(), 1, (0, 0), (1920, 1080)),
+        Workspace::new("ws-3".into(), 1, (0, 0), (1920, 1080)),
+        Workspace::new("ws-4".into(), 1, (0, 0), (1920, 1080)),
+    ];
+    let captured = p.capture_placements(&ws);
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].title.as_deref(), Some("win-7"));
 }
 
 #[test]
 fn expire_pid_removes_only_matching_pid_records() {
+    let dir = tmp_dir("expire_pid_dirty");
+    let path = dir.join("state.toml");
     let t0 = Instant::now();
-    let mut p = SessionPersistence::new(PathBuf::from("/tmp/unused"), t0);
+    let mut p = SessionPersistence::new(path.clone(), t0);
     p.note_placement(100, placement(42, 1, 1), t0, |_| true);
     p.note_placement(200, placement(99, 2, 2), t0, |_| true);
+    p.save_to(
+        &Session::new(Vec::new(), BTreeMap::new(), Vec::new(), 0.0, 0.0),
+        &path,
+        t0,
+    )
+    .unwrap();
+    assert!(!p.should_drain(t0 + Duration::from_secs(10)));
 
+    // Non-matching pid leaves dirty == false.
+    p.expire_pid(777);
+    assert!(!p.should_drain(t0 + Duration::from_secs(10)));
+
+    // Matching pid removes only pid 42's record and marks dirty.
     p.expire_pid(42);
-    assert!(p.rediscovery_hint(100, 42, 4, false).is_none());
-    assert!(p.rediscovery_hint(200, 99, 4, true).is_some());
+    assert!(p.rediscovery_hint(100, 42, 4).is_none());
+    assert!(p.rediscovery_hint(200, 99, 4).is_some());
+    assert!(p.should_drain(t0 + Duration::from_secs(10)));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -143,7 +168,7 @@ fn forget_removes_record_and_marks_dirty() {
     p.save_to(&empty_session(), &path, t0).unwrap();
 
     p.forget(100);
-    assert!(p.rediscovery_hint(100, 42, 4, false).is_none());
+    assert!(p.rediscovery_hint(100, 42, 4).is_none());
     assert!(p.should_drain(t0 + SESSION_SAVE_INTERVAL));
     let _ = std::fs::remove_dir_all(&dir);
 }

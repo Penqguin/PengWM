@@ -156,6 +156,11 @@ impl SpaceGate {
         self.deferred_hides.remove(&window_id);
     }
 
+    #[cfg(test)]
+    pub(super) fn has_deferred_hide(&self, window_id: WindowId) -> bool {
+        self.deferred_hides.contains_key(&window_id)
+    }
+
     /// Partition deferred hides according to `classify`, removing `Drop` and `Hide`
     /// entries while preserving `Keep` entries, grouped by `workspace_idx`.
     fn take_ready_deferred_hides(

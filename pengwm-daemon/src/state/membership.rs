@@ -69,9 +69,7 @@ impl StateManager {
             self.space_gate.cancel_deferred_hide(id);
             // No home while popped out, including in restart/rediscovery data.
             self.forget_placement(id);
-            if self.drag.drag_window() == Some(id) || self.drag.overlap_target() == Some(id) {
-                self.drag.clear();
-            }
+            self.drag.clear_for_window(id);
             self.apply_layout(source);
             self.os.raise_window(id);
         }
@@ -287,6 +285,9 @@ impl StateManager {
             self.store.park(id, &self.workspaces, reason)?;
         }
         self.detach_member(idx, id);
+        self.drag.clear_for_window(id);
+        self.layout_writer.forget(id);
+        self.space_gate.cancel_deferred_hide(id);
         Some(idx)
     }
 
@@ -460,14 +461,59 @@ impl StateManager {
         }
         if let Some(pid) = self.store.unregister(window_id) {
             self.note_placement_closed(window_id, pid, confirmed_destroy);
+        } else if confirmed_destroy {
+            self.note_placement_closed(window_id, 0, true);
         }
+        self.drag.clear_for_window(window_id);
         self.layout_writer.forget(window_id);
         self.space_gate.cancel_deferred_hide(window_id);
         // One funnel for OS-side eviction: destroyed notification, missed
-        // notification sweep, gone-grace, and app termination all reach
-        // here, so the cached element and its registrations never outlive
-        // the window on any path.
+        // notification sweep, and gone-grace all reach here, so the cached
+        // element and its registrations never outlive the window on any path.
         self.os.forget_window(window_id);
+    }
+
+    /// Synchronously retire a terminated or dead PID and all of its windows
+    /// in one atomic transaction without bouncing through `event_tx`.
+    pub(super) fn retire_pid(&mut self, pid: i32) {
+        self.os.detach_observer(pid);
+        let windows = self.store.remove_pid(pid);
+        // The seatbelt dies with the pid: a recycled pid must not inherit
+        // the dead app's homes.
+        self.expire_pid(pid);
+
+        // Detach every window owned by `pid` before running `apply_layout` so
+        // a dying pending window is never momentarily promoted into a freed
+        // slot, while surviving windows from other apps still promote cleanly.
+        let mut affected_visible = Vec::new();
+        for &window_id in &windows {
+            if let Some(idx) = self.find_workspace_of_any(window_id) {
+                if self.displays.is_visible(idx, &self.workspaces) {
+                    affected_visible.push(idx);
+                }
+                self.detach_member(idx, window_id);
+            }
+            self.drag.clear_for_window(window_id);
+            self.space_gate.cancel_deferred_hide(window_id);
+            self.layout_writer.forget(window_id);
+            self.os.forget_window(window_id);
+        }
+        // Evict what the per-window loop can't see: elements the observer
+        // cached for windows the store never tracked (an excluded app's
+        // post-bootstrap windows route out before `register`). Without
+        // this, those refs outlive the app forever.
+        self.os.forget_pid(pid);
+
+        affected_visible.sort_unstable();
+        affected_visible.dedup();
+        for idx in affected_visible {
+            self.apply_layout(idx);
+        }
+        #[cfg(test)]
+        self.assert_identity_invariant();
+        if !windows.is_empty() {
+            self.publish_bar_state();
+        }
     }
 
     pub(super) fn return_all_members(&mut self) -> bool {

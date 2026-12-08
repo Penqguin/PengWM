@@ -111,3 +111,23 @@ fn clear_resets_all_fields() {
     assert!(d.is_idle());
     assert_eq!(d.overlap_target, None);
 }
+
+#[test]
+fn clear_for_window_clears_matching_drag_or_target_only() {
+    let (wss, rects) = two_window_workspaces_and_rects();
+    let mut d = DragState::new();
+    let now = Instant::now();
+
+    d.on_moved(1, 400.0, 0.0, &wss, &rects, now);
+    d.clear_for_window(999);
+    assert!(!d.is_idle(), "unrelated window must leave drag intact");
+
+    d.clear_for_window(1);
+    assert!(d.is_idle(), "dragged window clears drag");
+
+    d.on_moved(1, 400.0, 0.0, &wss, &rects, now);
+    assert_eq!(d.overlap_target, Some(2));
+    d.clear_for_window(2);
+    assert!(d.is_idle(), "overlap target clears drag");
+    assert_eq!(d.overlap_target, None);
+}

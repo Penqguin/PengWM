@@ -226,6 +226,14 @@ impl LayoutWriter {
         self.layout_fail_logged.contains_key(&window_id)
     }
 
+    #[cfg(test)]
+    pub(super) fn has_state_for_test(&self, window_id: WindowId) -> bool {
+        self.applied_rects.contains_key(&window_id)
+            || self.layout_fail_logged.contains_key(&window_id)
+            || self.gone_since.contains_key(&window_id)
+            || self.pin_state.contains_key(&window_id)
+    }
+
     fn pin_would_backoff(&self, window_id: WindowId, target: Rect, now: Instant) -> bool {
         self.pin_state
             .get(&window_id)

@@ -234,3 +234,46 @@ fn aged_observer_refresh_is_suppressed_while_wake_resync_pending() {
         "aged observer refresh runs normally after wake resync commits"
     );
 }
+
+#[test]
+fn dead_pid_sweep_expires_pid_with_only_unconfirmed_seatbelt_entry() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_running_app(77);
+    handle.inject_bundle_id(77, "com.test.ephemeral".into());
+    handle.inject_window(77, 300);
+    handle.inject_title(300, "W300".into());
+
+    sm.on_window_created(300, 77);
+    sm.move_focused_to_workspace(1);
+    // Unconfirmed untrack leaves only the seatbelt entry for pid 77 once store
+    // and adapter caches are gone.
+    sm.on_window_unlisted(300);
+    sm.os.detach_observer(77);
+    sm.os.forget_pid(77);
+    handle.simulate_missed_termination(77);
+
+    assert!(!sm.store.all_pids().contains_key(&77));
+    assert!(!handle.observers().contains(&77));
+    assert!(
+        sm.rediscovery_hint(300, 77).is_some(),
+        "precondition: unconfirmed seatbelt record still exists for dead pid 77"
+    );
+
+    handle.clear_pid_liveness_checks();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+
+    assert!(handle.pid_liveness_checks().contains(&77));
+    assert!(
+        sm.rediscovery_hint(300, 77).is_none(),
+        "dead-pid sweep must expire the unconfirmed seatbelt entry"
+    );
+    assert!(sm.capture_placements().is_empty());
+
+    // A recycled pid 77 reusing window id 300 routes fresh to active workspace 0.
+    handle.inject_running_app(77);
+    handle.inject_window(77, 300);
+    sm.on_window_created(300, 77);
+    assert!(sm.workspaces[0].find_window(300).is_some());
+    assert!(sm.workspaces[1].find_window(300).is_none());
+}

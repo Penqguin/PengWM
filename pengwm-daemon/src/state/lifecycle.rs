@@ -33,16 +33,17 @@ impl StateManager {
             return;
         }
         self.record_app_label(pid, identity, Instant::now());
-        if self.store.is_parked(window_id) {
-            return;
-        }
         if self.store.pid_for(window_id).is_some_and(|old| old != pid) {
             self.on_window_destroyed(window_id);
         }
-        if self.store.is_popped_out(window_id) || self.find_workspace_of_any(window_id).is_some() {
+        if self.store.is_parked(window_id) {
             return;
         }
-        self.store.register(window_id, pid);
+        if self.store.is_cross_workspace_overlay(window_id)
+            || self.find_workspace_of_any(window_id).is_some()
+        {
+            return;
+        }
 
         // The class rides the element cache — but routing is the moment
         // popup-vs-tile is DECIDED, so the subrole is re-read fresh here
@@ -57,6 +58,9 @@ impl StateManager {
             .or_else(|| self.os.window_kind(window_id))
             .unwrap_or(WindowClass::Standard);
         if !class.is_manageable() {
+            if self.store.routing_verdict(window_id).is_none() {
+                self.store.unregister(window_id);
+            }
             log::debug!(
                 "WindowCreated {} class {:?} dropped at routing (unmanageable)",
                 window_id,
@@ -74,6 +78,7 @@ impl StateManager {
                     class,
                     restricted
                 );
+                self.store.register(window_id, pid);
                 self.store.note_routed(window_id, RoutingVerdict::Popup);
                 self.add_popup_to_workspace(window_id);
                 self.publish_bar_state();
@@ -92,9 +97,13 @@ impl StateManager {
                 // The verdict is the store's now: the class rode the
                 // evictable element cache, and fallback re-classification
                 // can lose the original CG-level evidence.
+                self.store.register(window_id, pid);
                 self.store.note_routed(window_id, RoutingVerdict::Untracked);
                 self.publish_bar_state();
                 return;
+            }
+            if self.store.routing_verdict(window_id).is_none() {
+                self.store.unregister(window_id);
             }
             log::debug!(
                 "WindowCreated {} class {:?} rejected by placement policy",
@@ -111,10 +120,11 @@ impl StateManager {
         // app *is*). Then the active workspace — unassigned windows
         // open where the user is.
         let rediscovery = self.rediscovery_hint(window_id, pid);
+        self.store.register(window_id, pid);
         // The stale record's pending intent and opening order ride the
-        // seatbelt answer only: an expired tombstone (confirmed destroy)
-        // means this is a new window, which opens with a fresh order and
-        // the placement policy's kind, not the dead window's.
+        // seatbelt answer only: a confirmed destroy was already removed,
+        // so a new window opens with a fresh order and the placement
+        // policy's kind, not the dead window's.
         if let Some(hint) = rediscovery {
             self.store.restore_order(window_id, hint.order);
         }
@@ -715,31 +725,10 @@ impl StateManager {
 
     pub fn on_app_terminated(&mut self, pid: i32) {
         log::info!("App terminated: pid={}", pid);
-        self.os.detach_observer(pid);
         // The label cache is pid-keyed and dies with the pid; lingering
         // entries would mislabel a recycled pid forever.
         self.app_labels.remove(&pid);
-        let windows = self.store.remove_pid(pid);
-        // The seatbelt dies with the pid, like the label cache: a
-        // recycled pid must not inherit the dead app's homes.
-        self.expire_pid(pid);
-        for window_id in windows {
-            // Synchronous eviction: the queued WindowDestroyed dispatches
-            // reach the same funnel later, but the observer (and with it
-            // every per-window AX registration) is already gone — nothing
-            // needs the cached elements from here on.
-            self.os.forget_window(window_id);
-            self.layout_writer.forget(window_id);
-            let _ = self
-                .event_tx
-                .try_send(DaemonEvent::WindowDestroyed(window_id));
-        }
-        // Evict what the per-window loop can't see: elements the observer
-        // cached for windows the store never tracked (an excluded app's
-        // post-bootstrap windows route out before `register`). Without
-        // this, those refs outlive the app forever.
-        self.os.forget_pid(pid);
-        self.publish_bar_state();
+        self.retire_pid(pid);
     }
 
     pub fn on_app_activated(&mut self, pid: i32) {

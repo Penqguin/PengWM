@@ -134,6 +134,7 @@ impl StateManager {
         // track (a stranded tree entry is the symptom).
         let mut suspect: HashSet<i32> = self.os.observed_pids().into_iter().collect();
         suspect.extend(self.store.all_pids().keys().copied());
+        suspect.extend(self.persistence.seatbelt_pids());
         let dead: Vec<i32> = suspect
             .into_iter()
             .filter(|&pid| !self.os.is_pid_alive(pid))

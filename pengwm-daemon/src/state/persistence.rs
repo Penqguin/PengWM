@@ -4,8 +4,8 @@
 //! - **Placement seatbelt**: `window -> (pid, workspace idx, bundle, title, pending, order)`
 //!   captured at every placement change so a misjudged untrack returns to its
 //!   current-session home rather than falling back to config or active workspace.
-//!   Confirmed OS destroy tombstones block same-id rediscovery; indirect untracks
-//!   retain rediscovery trust; all records die with their pid.
+//!   Confirmed OS destroys remove the record immediately; indirect untracks
+//!   retain a capped stale entry for rediscovery; all records die with their pid.
 //! - **Session snapshot drain**: projects diagnostic `WindowPlacement` (ADR-0005)
 //!   and `LivePlacement` (ADR-0008) records atomically at shutdown or once per
 //!   [`SESSION_SAVE_INTERVAL`] when dirty.
@@ -60,9 +60,6 @@ struct PlacementRecord {
     /// When the record was last confirmed as the window's current placement.
     /// Used by the per-pid stale tombstone cap so newest K survive.
     noted_at: Instant,
-    /// `true` only when an authoritative destroy (AX destroyed notification or
-    /// recycled WindowId owned by another pid) was observed.
-    confirmed_destroyed: bool,
 }
 
 /// Owns the placement seatbelt and throttled atomic session persistence.
@@ -97,30 +94,26 @@ impl SessionPersistence {
         window_id: WindowId,
         pid: i32,
         workspace_count: usize,
-        is_tracked: bool,
     ) -> Option<RediscoveryHint> {
         let rec = self.seatbelt.get(&window_id)?;
         if rec.pid != pid || rec.idx >= workspace_count {
             return None;
         }
-        if is_tracked || !rec.confirmed_destroyed {
-            log::info!(
-                "Placement seatbelt: rediscovered window {} pid {} returns to workspace {}",
-                window_id,
-                pid,
-                rec.idx
-            );
-            return Some(RediscoveryHint {
-                workspace_idx: rec.idx,
-                pending: rec.pending,
-                order: rec.order,
-            });
-        }
-        log::debug!(
-            "Placement seatbelt: window {} tombstone is a confirmed destroy — a same-id birth routes fresh",
-            window_id
+        log::info!(
+            "Placement seatbelt: rediscovered window {} pid {} returns to workspace {}",
+            window_id,
+            pid,
+            rec.idx
         );
-        None
+        Some(RediscoveryHint {
+            workspace_idx: rec.idx,
+            pending: rec.pending,
+            order: rec.order,
+        })
+    }
+
+    pub(super) fn seatbelt_pids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.seatbelt.values().map(|rec| rec.pid)
     }
 
     pub(super) fn note_placement(
@@ -140,9 +133,6 @@ impl SessionPersistence {
                 && rec.order == input.order
             {
                 rec.noted_at = now;
-                // Demonstrably alive and placed again: retire any prior
-                // unconfirmed-untrack judgment.
-                rec.confirmed_destroyed = false;
                 self.dirty = true;
                 return;
             }
@@ -157,7 +147,6 @@ impl SessionPersistence {
                 pending: input.pending,
                 order: input.order,
                 noted_at: now,
-                confirmed_destroyed: false,
             },
         );
         Self::prune_stale_in(&mut self.seatbelt, pid, &is_tracked);
@@ -171,8 +160,11 @@ impl SessionPersistence {
         confirmed: bool,
         is_tracked: impl Fn(WindowId) -> bool,
     ) {
-        if let Some(rec) = self.seatbelt.get_mut(&window_id) {
-            rec.confirmed_destroyed |= confirmed;
+        if confirmed {
+            if self.seatbelt.remove(&window_id).is_some() {
+                self.dirty = true;
+            }
+            return;
         }
         Self::prune_stale_in(&mut self.seatbelt, pid, &is_tracked);
         self.dirty = true;
@@ -184,7 +176,11 @@ impl SessionPersistence {
     }
 
     pub(super) fn expire_pid(&mut self, pid: i32) {
+        let before = self.seatbelt.len();
         self.seatbelt.retain(|_, rec| rec.pid != pid);
+        if self.seatbelt.len() != before {
+            self.dirty = true;
+        }
     }
 
     fn prune_stale_in(
@@ -319,12 +315,8 @@ impl StateManager {
         window_id: WindowId,
         pid: i32,
     ) -> Option<RediscoveryHint> {
-        self.persistence.rediscovery_hint(
-            window_id,
-            pid,
-            self.workspaces.len(),
-            self.store.contains(window_id),
-        )
+        self.persistence
+            .rediscovery_hint(window_id, pid, self.workspaces.len())
     }
 
     pub(super) fn note_where(&mut self, window_id: WindowId) {

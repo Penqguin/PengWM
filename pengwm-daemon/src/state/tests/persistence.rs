@@ -226,3 +226,74 @@ fn seatbelt_caps_stale_records_per_pid() {
         "the most recent placement must survive the cap and return to workspace 1"
     );
 }
+
+#[test]
+fn confirmed_destroy_deletes_seatbelt_while_unconfirmed_retains_rediscovery() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_bundle_id(42, "com.test".into());
+    handle.inject_title(100, "W100".into());
+    handle.inject_title(200, "W200".into());
+
+    // Window 100 moves to ws 1, then receives a confirmed OS destroy.
+    sm.on_window_created(100, 42);
+    sm.move_focused_to_workspace(1);
+    assert_eq!(sm.capture_placements().len(), 1);
+
+    sm.on_window_destroyed(100);
+    assert!(
+        sm.capture_placements().is_empty(),
+        "confirmed destroy must delete the seatbelt entry immediately"
+    );
+    assert!(sm.rediscovery_hint(100, 42).is_none());
+
+    // A same-ID birth routes fresh to the active workspace (ws 0).
+    sm.on_window_created(100, 42);
+    assert!(sm.workspaces[0].find_window(100).is_some());
+    assert!(sm.workspaces[1].find_window(100).is_none());
+
+    // Window 200 moves to ws 1, then suffers an unconfirmed untrack (listing-diff).
+    sm.on_window_created(200, 42);
+    sm.move_focused_to_workspace(1);
+    sm.on_window_unlisted(200);
+    assert!(
+        sm.rediscovery_hint(200, 42).is_some(),
+        "unconfirmed untrack retains seatbelt entry"
+    );
+    assert!(sm
+        .capture_placements()
+        .iter()
+        .any(|p| p.title.as_deref() == Some("W200") && p.workspace == sm.workspaces[1].name));
+
+    // Rediscovery returns 200 to ws 1.
+    sm.on_window_created(200, 42);
+    assert!(sm.workspaces[1].find_window(200).is_some());
+}
+
+#[test]
+fn confirmed_destroy_after_unconfirmed_untrack_deletes_stale_seatbelt() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_bundle_id(42, "com.test".into());
+    handle.inject_title(300, "W300".into());
+
+    sm.on_window_created(300, 42);
+    sm.move_focused_to_workspace(1);
+
+    // Unconfirmed untrack removes 300 from WindowStore but retains seatbelt.
+    sm.on_window_unlisted(300);
+    assert!(!sm.store.contains(300));
+    assert!(sm.rediscovery_hint(300, 42).is_some());
+
+    // Delayed confirmed OS destroy arrives after 300 already left WindowStore:
+    // it must still delete the stale seatbelt entry.
+    sm.on_window_destroyed(300);
+    assert!(
+        sm.rediscovery_hint(300, 42).is_none(),
+        "delayed confirmed destroy must delete retained seatbelt entry"
+    );
+    assert!(sm.capture_placements().is_empty());
+
+    // A same-ID fresh birth routes to the active workspace (ws 0), not dead ws 1.
+    sm.on_window_created(300, 42);
+    assert!(sm.workspaces[0].find_window(300).is_some());
+    assert!(sm.workspaces[1].find_window(300).is_none());
+}

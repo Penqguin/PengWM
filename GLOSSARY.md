@@ -33,9 +33,13 @@ comes from the design skill, not this file.
 
 - **Membership transition** — A window entering, leaving, or changing its
   Workspace membership, including admission, transfer, parking, return,
-  and removal. A transition preserves or deliberately changes placement
-  intent according to its cause; it does not reclassify the window's
-  routing verdict.
+  and synchronous single-window or PID-wide retirement. Admission registers
+  only managed windows after classification and rediscovery checks;
+  retirement and parking clear `WindowStore`, `Workspace`, `LayoutWriter`,
+  `SpaceGate`, `DragState`, `Placement seatbelt`, and `OsAdapter` state
+  atomically without bouncing through the bounded event channel. A
+  transition preserves or deliberately changes placement intent according
+  to its cause; it does not reclassify the window's routing verdict.
 
 - **Native-Space gate / Space limbo** — The per-display transition between
   the first user desktop, which PengWM manages, and later user desktops,
@@ -71,15 +75,15 @@ comes from the design skill, not this file.
   `note_where`/`rediscovery_hint`):
   window → (pid, workspace index, bundle, title, pending intent, order),
   noted at every placement change including park time via memoized
-  `App identity`. Consulted at rediscovery before anything else (a pid
-  match and non-confirmed-destroyed tombstone admit `RediscoveryHint` —
-  the one remembered home a window may return to, since it is the same
-  window), and projected into the session snapshot with explicit `Instant`
-  throttling — so placement survives sleep, crashes, and the listing-diff
-  misjudgments the hidden-member shield can't cover. Also restore input
-  only — never a second membership owner (ADR-0003). A birth never
-  re-homes to a remembered workspace, not even a re-created window's
-  predecessor's home (ADR-0005 removed the successor ask).
+  `App identity`. Confirmed destroys remove the record immediately;
+  unconfirmed untracks (listing-diff misjudgments or gone-grace) retain a
+  capped stale entry (swept on app termination and dead-PID sweeps) so
+  rediscovery can return the same window to its remembered home
+  (`RediscoveryHint`). Projected into the session snapshot with explicit
+  `Instant` throttling — restore input only, never a second membership
+  owner (ADR-0003). A birth never re-homes to a remembered workspace, not
+  even a re-created window's predecessor's home (ADR-0005 removed the
+  successor ask).
 - **Live recovery** — Same-boot, same-process restart recovery owned by
   `SessionPersistence` in `state::persistence` (`Session.live_windows`,
   ADR-0008). Restores verified tiled, overflow, and parked window homes

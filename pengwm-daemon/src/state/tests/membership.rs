@@ -150,6 +150,91 @@ fn layout_triggered_removal_promotes_pending_and_retires_the_gone_element() {
 }
 
 #[test]
+fn remove_member_clears_active_drag_state() {
+    let (mut sm, _handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let now = std::time::Instant::now();
+    let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
+
+    // Drag window 100 onto overlap target 200, then destroy 100.
+    sm.on_window_moved_at(100, target_rect, now);
+    assert_eq!(sm.drag.drag_window(), Some(100));
+    assert_eq!(sm.drag.overlap_target(), Some(200));
+    sm.remove_member(100, true);
+    assert!(
+        sm.drag.is_idle(),
+        "removing dragged window must clear active drag state"
+    );
+
+    // Re-create 100 (200 is now left tile, 100 is right tile), drag 100 onto
+    // overlap target 200, then destroy overlap target 200.
+    sm.on_window_created(100, 42);
+    let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
+    sm.on_window_moved_at(100, target_rect, now);
+    assert_eq!(sm.drag.drag_window(), Some(100));
+    assert_eq!(sm.drag.overlap_target(), Some(200));
+    sm.remove_member(200, true);
+    assert!(
+        sm.drag.is_idle(),
+        "removing overlap target must clear active drag state"
+    );
+}
+
+#[test]
+fn park_current_member_forgets_layout_writer_pin_state_across_fullscreen() {
+    let (mut sm, handle) = setup_with_handle(1);
+    // Create 200 first (left tile) and 100 second (right tile) so that when
+    // 100 parks and unparks, it returns to the exact same right-tile target.
+    sm.on_window_created(200, 42);
+    sm.on_window_created(100, 42);
+    let expected_tile = sm.workspaces[0]
+        .layout(sm.gap_inner, sm.gap_outer)
+        .get(&100)
+        .copied()
+        .unwrap();
+
+    // Drive window 100 into LayoutWriter pin backoff at its tile target.
+    handle.set_fault(100, Fault::Pinned);
+    handle.displace(100, 500.0, 500.0);
+    sm.layout_writer.invalidate(100);
+    for _ in 0..3 {
+        sm.apply_layout(0);
+    }
+    let backed_off_writes = handle.writes();
+    sm.apply_layout(0);
+    assert_eq!(
+        handle.writes(),
+        backed_off_writes,
+        "precondition: window 100 is in pin backoff"
+    );
+
+    // Park 100 as fullscreen: LayoutWriter state (including pin_state) must be forgotten.
+    handle.inject_fullscreen_window(100);
+    sm.on_window_focused(100);
+    assert!(sm.store.is_fullscreen_parked(100));
+    assert!(
+        !sm.layout_writer.has_state_for_test(100),
+        "park_current_member must forget LayoutWriter state"
+    );
+
+    // Exit fullscreen with the fault cleared and OS rect displaced (fullscreen geometry):
+    // 100 returns to the same target rect and must re-tile immediately rather than
+    // being skipped by stale pin_state backoff.
+    handle.clear_fault(100);
+    handle.displace(100, 0.0, 0.0);
+    handle.clear_fullscreen_window(100);
+    sm.on_fullscreen_exit(100);
+
+    assert!(sm.workspaces[0].find_window(100).is_some());
+    assert_eq!(
+        handle.rect(100),
+        Some(expected_tile),
+        "unfullscreened window must re-tile immediately without stale pin backoff"
+    );
+}
+
+#[test]
 fn multi_monitor_apply_layout_on_monitor_2_preserves_drag_hit_testing_on_monitor_1() {
     let (mut sm, handle) = setup_with_handle(2);
     sm.on_window_created(100, 42);

@@ -383,8 +383,7 @@ fn app_termination_evicts_every_window_of_the_pid() {
     let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
-    // AppTerminated sends WindowDestroyed events per window; near the
-    // dispatch they drain through the same funnel.
+    // AppTerminated retires the pid synchronously through `retire_pid`.
     handle.clear_forgotten_for_test();
     sm.on_app_terminated(42);
     let forgotten = handle.forgotten();
@@ -541,4 +540,179 @@ fn discover_listed_windows_skips_app_identities_when_all_windows_tracked() {
         "discovery sweep must batch app_identities once when untracked windows exist"
     );
     assert!(sm.store.contains(300));
+}
+
+#[test]
+fn on_app_terminated_retires_multi_window_pid_synchronously_when_event_tx_full() {
+    use pengwm_core::command::BarMessage;
+    use pengwm_core::tree::Direction;
+    use pengwm_core::workspace::PendingKind;
+
+    let (tx, _rx) = mpsc::sync_channel(2);
+    let (bar_tx, bar_rx) = mpsc::sync_channel(64);
+    let adapter = make_adapter(2);
+    let handle = crate::adapter_test::TestHandle::new(adapter);
+    let mut sm = crate::state::StateManager::new(
+        tx.clone(),
+        crate::config::Settings::default(),
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        crate::ui::UiHandle::from_channel(bar_tx),
+        vec![],
+    );
+    sm.displays.set_max_tiles(2);
+
+    // Pid 42 owns tiled 100 (left tile) and pid 99 owns tiled 400 (right tile) on ws 0.
+    sm.on_window_created(100, 42);
+    handle.inject_window(99, 400);
+    sm.on_window_created(400, 99);
+    // Pid 42 also owns pending overflow 200 (ahead of surviving pid 99's pending 300)
+    // and popup 201 on ws 0.
+    sm.on_window_created(200, 42);
+    handle.inject_window(99, 300);
+    sm.on_window_created(300, 99);
+    handle.inject_window(42, 201);
+    handle.inject_window_kind(201, crate::adapter::WindowClass::Dialog);
+    handle.inject_rect(201, Rect::new(500.0, 500.0, 400.0, 300.0));
+    sm.on_window_created(201, 42);
+
+    // Switch display 2 to ws 2, put display 2 in Space limbo, and admit pid 42's 202
+    // onto hidden ws 1 (homed on monitor 2) so SpaceGate holds a deferred hide for 202.
+    sm.on_command(
+        Command::FocusDisplay {
+            direction: Direction::Right,
+        },
+        None,
+    );
+    sm.on_command(Command::Workspace { id: 3 }, None);
+    sm.on_command(
+        Command::FocusDisplay {
+            direction: Direction::Left,
+        },
+        None,
+    );
+    handle.set_first_desktop(2, false);
+    sm.refresh_space_gate_for_test();
+    handle.inject_window(42, 202);
+    sm.store.register(202, 42);
+    sm.admit_window(202, 1, PendingKind::Explicit);
+    assert!(
+        sm.space_gate.has_deferred_hide(202),
+        "precondition: deferred hide armed for 202"
+    );
+
+    // Arm active drag and LayoutWriter state for 100.
+    assert!(sm.layout_writer.has_state_for_test(100));
+    sm.on_window_moved(100, Rect::new(400.0, 0.0, 500.0, 800.0));
+    assert!(!sm.drag.is_idle());
+
+    // Drain any existing events, then fill event_tx completely so try_send would fail.
+    while _rx.try_recv().is_ok() {}
+    while tx
+        .try_send(crate::event_loop::DaemonEvent::SpaceChanged)
+        .is_ok()
+    {}
+    assert!(matches!(
+        tx.try_send(crate::event_loop::DaemonEvent::SpaceChanged),
+        Err(mpsc::TrySendError::Full(_))
+    ));
+    while bar_rx.try_recv().is_ok() {}
+    handle.clear_forgotten_for_test();
+    let writes_before = handle.writes();
+
+    sm.on_app_terminated(42);
+
+    // All of pid 42's windows are retired synchronously with zero orphaned entries.
+    for wid in [100, 200, 201, 202] {
+        assert!(!sm.store.contains(wid), "window {wid} must be untracked");
+        assert!(
+            sm.workspaces.iter().all(|ws| !ws.owns(wid)),
+            "window {wid} must not remain in any workspace"
+        );
+        assert!(
+            !sm.space_gate.has_deferred_hide(wid),
+            "window {wid} must have no deferred hide"
+        );
+        assert!(
+            !sm.layout_writer.has_state_for_test(wid),
+            "window {wid} must have no LayoutWriter state"
+        );
+        assert!(
+            handle.forgotten().contains(&wid),
+            "forget_window must be called for {wid}"
+        );
+    }
+    assert!(sm.store.windows_for(42).is_none());
+    assert!(sm.drag.is_idle(), "matching drag state must be cleared");
+    assert!(!handle.observers().contains(&42));
+    assert!(handle.forgotten_pids().iter().any(|&(p, _)| p == 42));
+
+    // Surviving app's overflow window 300 promoted into freed slot, and apply_layout
+    // ran exactly once on ws 0 (updating 400 and placing 300 = 2 writes).
+    assert!(sm.workspaces[0].find_window(300).is_some());
+    assert!(sm.workspaces[0].find_window(400).is_some());
+    assert_eq!(
+        handle.writes() - writes_before,
+        2,
+        "apply_layout must run once for affected visible ws 0"
+    );
+
+    let bar_publishes = bar_rx
+        .try_iter()
+        .filter(|m| matches!(m, BarMessage::State(_)))
+        .count();
+    assert_eq!(bar_publishes, 1, "publish_bar_state must run once");
+}
+
+#[test]
+fn unmanageable_windows_never_enter_store_and_get_pruned() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_window(42, 301);
+    handle.inject_window_kind(301, crate::adapter::WindowClass::Sheet);
+    handle.inject_window(42, 302);
+    handle.inject_window_kind(302, crate::adapter::WindowClass::Unknown);
+
+    sm.on_window_created(301, 42);
+    sm.on_window_created(302, 42);
+
+    assert!(!sm.store.contains(301), "Sheet must not enter WindowStore");
+    assert!(
+        !sm.store.contains(302),
+        "Unknown must not enter WindowStore"
+    );
+    assert!(sm
+        .workspaces
+        .iter()
+        .all(|ws| !ws.owns(301) && !ws.owns(302)));
+
+    sm.force_window_sweep_for_test();
+    sm.on_tick();
+    let pruned = handle.pruned();
+    assert!(
+        pruned.contains(&301) && pruned.contains(&302),
+        "cached elements for unmanageable windows must be evicted by prune_untracked_elements: {pruned:?}"
+    );
+}
+
+#[test]
+fn pre_registered_unmanageable_window_from_app_launch_is_unregistered_and_pruned() {
+    let (mut sm, handle) = setup_with_handle(1);
+    handle.inject_window(77, 401);
+    handle.inject_window_kind(401, crate::adapter::WindowClass::Sheet);
+
+    // `on_app_launched` pre-registers discovered windows before `WindowCreated`
+    // routes them; rejecting an unmanageable class must clear that pre-registration.
+    sm.on_app_launched(77);
+    sm.on_window_created(401, 77);
+
+    assert!(
+        !sm.store.contains(401),
+        "pre-registered unmanageable window must be unregistered on rejection"
+    );
+    sm.force_window_sweep_for_test();
+    sm.on_tick();
+    assert!(
+        handle.pruned().contains(&401),
+        "unregistered unmanageable window must be pruned by prune_untracked_elements"
+    );
 }

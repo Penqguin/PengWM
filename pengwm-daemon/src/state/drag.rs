@@ -27,9 +27,9 @@ pub enum DragTickAction {
 
 /// Drag-to-swap state: the window being dragged, the window currently under
 /// the cursor, and the two timers that gate the swap vs snap-back. Owns only
-/// timer/window ids; tiled hit-test rects are computed on demand from the
-/// dragged window's `Workspace` so `window_at_point` hit-testing stays local
-/// to this module without duplicating a per-layout rect map on `StateManager`.
+/// timer/window ids; tiled layout rects are computed on demand from the
+/// dragged window's workspace and borrowed on each `on_moved` call so
+/// `window_at_point` hit-testing stays local to this module.
 pub struct DragState {
     drag_window: Option<WindowId>,
     overlap_target: Option<WindowId>,
@@ -51,6 +51,7 @@ impl DragState {
         self.drag_window
     }
 
+    #[cfg(test)]
     pub fn overlap_target(&self) -> Option<WindowId> {
         self.overlap_target
     }
@@ -65,6 +66,15 @@ impl DragState {
         self.overlap_target = None;
         self.overlap_start = None;
         self.last_move = None;
+    }
+
+    /// Clear drag state when `window_id` is either the dragged window or the
+    /// overlap target so a removed or parked window cannot trigger a stale swap
+    /// or snap-back.
+    pub(super) fn clear_for_window(&mut self, window_id: WindowId) {
+        if self.drag_window == Some(window_id) || self.overlap_target == Some(window_id) {
+            self.clear();
+        }
     }
 
     /// Called on every `WindowMoved` AX notification. Updates timers and
