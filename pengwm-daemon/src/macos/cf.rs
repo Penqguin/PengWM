@@ -184,7 +184,9 @@ pub fn cf_string_from_str(s: &str) -> Option<CFRef<CFStringRef>> {
 /// fits in `buf` (or exposes a fast C-string pointer).
 ///
 /// # Safety
-/// `s` must be null or a valid `CFStringRef`.
+/// `s` must be null or a valid, unmutated `CFStringRef` that outlives the
+/// returned `&str` (the `CFStringGetCStringPtr` fast path borrows directly
+/// from `s`'s internal storage).
 pub unsafe fn cf_string_as_utf8(s: CFStringRef, buf: &mut [u8]) -> Option<&str> {
     if s.is_null() {
         return None;
@@ -207,6 +209,40 @@ pub unsafe fn cf_string_as_utf8(s: CFStringRef, buf: &mut [u8]) -> Option<&str> 
     } else {
         None
     }
+}
+
+/// Read a borrowed `CFStringRef` as UTF-8 `&str`, borrowing from `s` or
+/// `buf` with zero heap allocation when it fits, and falling back to `owned`
+/// (`String`) only if `s` exceeds `buf.len()`.
+///
+/// # Safety
+/// `s` must be null or a valid, unmutated `CFStringRef` that outlives `'a`
+/// (the `CFStringGetCStringPtr` fast path borrows directly from `s`'s internal
+/// storage for lifetime `'a`).
+pub unsafe fn cf_string_as_utf8_or_owned<'a>(
+    s: CFStringRef,
+    buf: &'a mut [u8],
+    owned: &'a mut Option<String>,
+) -> Option<&'a str> {
+    if s.is_null() {
+        return None;
+    }
+    let c_ptr = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
+    if !c_ptr.is_null() {
+        return std::ffi::CStr::from_ptr(c_ptr).to_str().ok();
+    }
+    if !buf.is_empty()
+        && CFStringGetCString(
+            s,
+            buf.as_mut_ptr().cast(),
+            buf.len() as core_foundation_sys::base::CFIndex,
+            kCFStringEncodingUTF8,
+        ) != 0
+    {
+        return std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_str().ok();
+    }
+    *owned = cf_string_to_string(s);
+    owned.as_deref()
 }
 
 /// Read a borrowed `CFStringRef` as an owned Rust `String`. Returns `None` if

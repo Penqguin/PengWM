@@ -19,7 +19,7 @@ fn observe_guard_unregisters_observers_and_drops_sender() {
     objc2::rc::autoreleasepool(|_| {
         let (tx, rx) = mpsc::sync_channel(4);
         let guard = observe(tx);
-        assert_eq!(guard.observers.len(), 6);
+        assert_eq!(guard.observers.len(), 7);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(guard);
         assert!(matches!(

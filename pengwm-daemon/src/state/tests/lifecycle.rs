@@ -83,7 +83,7 @@ fn discovery_sweep_heals_observers_for_running_non_excluded_pids() {
     handle.inject_running_app(excluded);
 
     sm.force_window_sweep_for_test();
-    sm.on_tick_at(std::time::Instant::now());
+    sm.on_tick_at(std::time::Instant::now() + std::time::Duration::from_secs(10));
 
     assert!(handle.ensure_observer_calls().contains(&88));
     assert!(handle.observers().contains(&88));
@@ -529,17 +529,94 @@ fn discover_listed_windows_skips_app_identities_when_all_windows_tracked() {
         "steady-state sweep must not call app_identities when every window is tracked"
     );
 
-    // Inject an untracked window on pid 77: exactly one batched ask for [77].
+    // Inject an untracked window on pid 77: full discovery runs at 10 s and
+    // batches app_identities once for [77].
     handle.inject_running_app(77);
     handle.inject_window(77, 300);
-    sm.force_window_sweep_for_test();
-    sm.on_tick();
+    sm.on_tick_at(std::time::Instant::now() + std::time::Duration::from_secs(10));
     assert_eq!(
         handle.app_identities_calls() - calls_after_create,
         1,
         "discovery sweep must batch app_identities once when untracked windows exist"
     );
     assert!(sm.store.contains(300));
+}
+
+#[test]
+fn periodic_sweep_throttles_running_app_pids_to_10s_while_polling_known_pids_every_2s() {
+    let (mut sm, handle) = setup_with_handle(1);
+    let calls_after_boot = handle.running_app_pids_calls();
+    assert_eq!(
+        calls_after_boot, 1,
+        "bootstrap runs initial running_app_pids"
+    );
+
+    // Seed an unobserved running app (pid 88) and a new window on already-observed pid 42.
+    handle.inject_running_app(88);
+    handle.inject_window(88, 300);
+    handle.inject_window(42, 201);
+
+    let t0 = std::time::Instant::now();
+    // 2s, 4s, 6s, 8s sweeps: running_app_pids is NOT called, but known pid 42 polls.
+    sm.on_tick_at(t0 + std::time::Duration::from_secs(2));
+    assert_eq!(handle.running_app_pids_calls(), calls_after_boot);
+    assert!(
+        sm.store.contains(201),
+        "known/observed pid 42 must still discover windows on 2 s sweep"
+    );
+    assert!(
+        !sm.store.contains(300),
+        "unobserved pid 88 waits for 10 s safety net"
+    );
+
+    for secs in [4, 6, 8] {
+        sm.on_tick_at(t0 + std::time::Duration::from_secs(secs));
+        assert_eq!(handle.running_app_pids_calls(), calls_after_boot);
+        assert!(!sm.store.contains(300));
+    }
+
+    // At >= 10s, running_app_pids runs once and discovers pid 88's window 300.
+    sm.on_tick_at(t0 + std::time::Duration::from_secs(11));
+    assert_eq!(handle.running_app_pids_calls(), calls_after_boot + 1);
+    assert!(sm.store.contains(300));
+}
+
+#[test]
+fn app_launched_and_app_activated_discover_immediately_without_waiting_10s() {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let adapter = make_adapter(1);
+    let handle = crate::adapter_test::TestHandle::new(adapter);
+    let mut sm = crate::state::StateManager::new(
+        tx,
+        crate::config::Settings::default(),
+        test_dispatcher(),
+        Box::new(handle.shared()),
+        crate::ui::UiHandle::noop(),
+        vec![],
+    );
+    let calls_after_boot = handle.running_app_pids_calls();
+    assert!(!handle.observers().contains(&88));
+    assert!(!handle.observers().contains(&99));
+
+    // AppLaunched attaches observer, polls pid 88 immediately, and queues WindowCreated.
+    handle.inject_running_app(88);
+    handle.inject_window(88, 301);
+    sm.on_app_launched(88);
+    assert_eq!(handle.running_app_pids_calls(), calls_after_boot);
+    assert!(handle.observers().contains(&88));
+    assert!(sm.store.contains(301));
+    assert!(rx
+        .try_iter()
+        .any(|ev| matches!(ev, crate::event_loop::DaemonEvent::WindowCreated(301, 88))));
+
+    // AppActivated polls and routes pid 99 immediately without waiting 10 s.
+    handle.inject_running_app(99);
+    handle.inject_window(99, 302);
+    sm.on_app_activated_at(99, std::time::Instant::now());
+    assert_eq!(handle.running_app_pids_calls(), calls_after_boot);
+    assert!(handle.observers().contains(&99));
+    assert!(sm.store.contains(302));
+    assert!(sm.workspaces[0].find_window(302).is_some());
 }
 
 #[test]
@@ -609,11 +686,11 @@ fn on_app_terminated_retires_multi_window_pid_synchronously_when_event_tx_full()
     // Drain any existing events, then fill event_tx completely so try_send would fail.
     while _rx.try_recv().is_ok() {}
     while tx
-        .try_send(crate::event_loop::DaemonEvent::SpaceChanged)
+        .try_send(crate::event_loop::DaemonEvent::DisplayReconfigured)
         .is_ok()
     {}
     assert!(matches!(
-        tx.try_send(crate::event_loop::DaemonEvent::SpaceChanged),
+        tx.try_send(crate::event_loop::DaemonEvent::DisplayReconfigured),
         Err(mpsc::TrySendError::Full(_))
     ));
     while bar_rx.try_recv().is_ok() {}

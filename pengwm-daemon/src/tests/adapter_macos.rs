@@ -58,58 +58,191 @@ fn lazy_window_levels_fetches_once_on_miss_and_zero_when_cached() {
 }
 
 #[test]
+fn resolve_uncached_class_skips_fetch_levels_for_unmanageable_classes() {
+    let mut levels: Option<HashMap<WindowId, i32>> = None;
+    let fetches = Cell::new(0usize);
+
+    let sheet = resolve_uncached_class(
+        201,
+        &mut levels,
+        || {
+            fetches.set(fetches.get() + 1);
+            HashMap::from([(201, 0)])
+        },
+        || WindowClass::Sheet,
+    );
+    let unknown = resolve_uncached_class(
+        202,
+        &mut levels,
+        || {
+            fetches.set(fetches.get() + 1);
+            HashMap::from([(202, 0)])
+        },
+        || WindowClass::Unknown,
+    );
+    assert_eq!(sheet, WindowClass::Sheet);
+    assert_eq!(unknown, WindowClass::Unknown);
+    assert_eq!(
+        fetches.get(),
+        0,
+        "unmanageable classes must never trigger CGWindowListCopyWindowInfo"
+    );
+    assert!(levels.is_none());
+
+    let dialog = resolve_uncached_class(
+        203,
+        &mut levels,
+        || {
+            fetches.set(fetches.get() + 1);
+            HashMap::from([(203, 0)])
+        },
+        || WindowClass::Dialog,
+    );
+    assert_eq!(dialog, WindowClass::Dialog);
+    assert_eq!(fetches.get(), 1, "manageable class must query levels");
+}
+
+#[test]
 fn active_displays_caches_and_invalidates_on_refresh_and_top_band_clamp() {
     let adapter = test_adapter();
-    let fetches = Cell::new(0usize);
-    let snap = || {
-        vec![cg_display::RawDisplaySnapshot {
+    let cg_fetches = Cell::new(0usize);
+    let inset_fetches = Cell::new(0usize);
+    let t0 = Instant::now();
+    let cg = || {
+        cg_fetches.set(cg_fetches.get() + 1);
+        vec![cg_display::CgDisplaySnapshot {
             id: 1,
             raw_origin: (0, 0),
             raw_size: (1920, 1080),
-            appkit_inset: 25.0,
         }]
     };
+    let insets = || {
+        inset_fetches.set(inset_fetches.get() + 1);
+        vec![(1, 25.0)]
+    };
 
-    let first = adapter.active_displays_with(|| {
-        fetches.set(fetches.get() + 1);
-        snap()
-    });
-    let second = adapter.active_displays_with(|| {
-        fetches.set(fetches.get() + 1);
-        snap()
-    });
-    assert_eq!(fetches.get(), 1, "second active_displays must hit memo");
+    let first = adapter.active_displays_with(cg, insets, t0);
+    let second = adapter.active_displays_with(cg, insets, t0 + Duration::from_secs(1));
+    assert_eq!(cg_fetches.get(), 1, "second active_displays must hit memo");
+    assert_eq!(inset_fetches.get(), 1);
     assert_eq!(first[0].origin, (0, 25));
     assert_eq!(second[0].origin, (0, 25));
 
     // Explicit refresh bypasses the cache.
-    let _ = adapter.refresh_displays_with(|| {
-        fetches.set(fetches.get() + 1);
-        snap()
-    });
-    assert_eq!(fetches.get(), 2);
+    let _ = adapter.refresh_displays_with(cg, insets, t0 + Duration::from_secs(2));
+    assert_eq!(cg_fetches.get(), 2);
+    assert_eq!(inset_fetches.get(), 2);
 
     // Two consistent top-row clamp observations promote a band and invalidate cache.
-    let snaps = snap();
+    let snaps = vec![cg_display::RawDisplaySnapshot {
+        id: 1,
+        raw_origin: (0, 0),
+        raw_size: (1920, 1080),
+        appkit_inset: 25.0,
+    }];
     let target = Rect::new(10.0, 25.0, 800.0, 600.0);
     let actual = Rect::new(10.0, 55.0, 800.0, 600.0);
     assert!(!adapter
         .display_geometry
         .borrow_mut()
         .record_top_row_clamp(&snaps, target, actual));
-    assert!(adapter.cached_displays.borrow().is_some());
+    assert!(adapter.display_cache.borrow().resolved.is_some());
     assert!(adapter
         .display_geometry
         .borrow_mut()
         .record_top_row_clamp(&snaps, target, actual));
-    adapter.cached_displays.borrow_mut().take();
+    adapter.display_cache.borrow_mut().resolved = None;
 
-    let third = adapter.active_displays_with(|| {
-        fetches.set(fetches.get() + 1);
-        snap()
-    });
-    assert_eq!(fetches.get(), 3);
+    let third = adapter.active_displays_with(cg, insets, t0 + Duration::from_secs(3));
+    assert_eq!(cg_fetches.get(), 3);
+    assert_eq!(inset_fetches.get(), 3);
     assert_eq!(third[0].origin, (0, 55));
+}
+
+#[test]
+fn sync_displays_skips_nsscreen_when_cg_unchanged_within_30s_and_refreshes_on_change_or_expiry() {
+    let adapter = test_adapter();
+    let cg_fetches = Cell::new(0usize);
+    let inset_fetches = Cell::new(0usize);
+    let t0 = Instant::now();
+    let current_cg = RefCell::new(vec![cg_display::CgDisplaySnapshot {
+        id: 1,
+        raw_origin: (0, 0),
+        raw_size: (1920, 1080),
+    }]);
+    let current_inset = Cell::new(25.0f64);
+
+    let fetch_cg = || {
+        cg_fetches.set(cg_fetches.get() + 1);
+        current_cg.borrow().clone()
+    };
+    let fetch_insets = || {
+        inset_fetches.set(inset_fetches.get() + 1);
+        vec![(1, current_inset.get()), (2, 0.0)]
+    };
+
+    // Initial sync populates cache and reads NSScreen insets once.
+    let initial = adapter.sync_displays_with(fetch_cg, fetch_insets, t0);
+    assert_eq!(initial[0].origin, (0, 25));
+    assert_eq!(cg_fetches.get(), 1);
+    assert_eq!(inset_fetches.get(), 1);
+
+    // Within 30 s with unchanged CG snapshot: queries CG gate, skips NSScreen.
+    let cached = adapter.sync_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(10));
+    assert_eq!(cached[0].origin, (0, 25));
+    assert_eq!(cg_fetches.get(), 2);
+    assert_eq!(
+        inset_fetches.get(),
+        1,
+        "NSScreen must be skipped within 30 s"
+    );
+
+    // Forced refresh reads NSScreen immediately (e.g. menu-bar auto-hide toggle).
+    current_inset.set(0.0);
+    let forced =
+        adapter.refresh_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(12));
+    assert_eq!(forced[0].origin, (0, 0));
+    assert_eq!(inset_fetches.get(), 2);
+
+    // After 30 s fallback interval elapses, sync_displays refreshes NSScreen even if CG matches.
+    current_inset.set(32.0);
+    let after_29s =
+        adapter.sync_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(41));
+    assert_eq!(after_29s[0].origin, (0, 0));
+    assert_eq!(inset_fetches.get(), 2);
+
+    let after_30s =
+        adapter.sync_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(42));
+    assert_eq!(after_30s[0].origin, (0, 32));
+    assert_eq!(inset_fetches.get(), 3);
+
+    // Bounds change triggers immediate NSScreen refresh even within 30 s.
+    *current_cg.borrow_mut() = vec![cg_display::CgDisplaySnapshot {
+        id: 1,
+        raw_origin: (0, 0),
+        raw_size: (2560, 1440),
+    }];
+    let resized = adapter.sync_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(44));
+    assert_eq!(resized[0].size, (2560, 1408));
+    assert_eq!(inset_fetches.get(), 4);
+
+    // Display ID change triggers immediate NSScreen refresh even within 30 s.
+    *current_cg.borrow_mut() = vec![
+        cg_display::CgDisplaySnapshot {
+            id: 1,
+            raw_origin: (0, 0),
+            raw_size: (2560, 1440),
+        },
+        cg_display::CgDisplaySnapshot {
+            id: 2,
+            raw_origin: (2560, 0),
+            raw_size: (1920, 1080),
+        },
+    ];
+    let replugged =
+        adapter.sync_displays_with(fetch_cg, fetch_insets, t0 + Duration::from_secs(46));
+    assert_eq!(replugged.len(), 2);
+    assert_eq!(inset_fetches.get(), 5);
 }
 
 #[test]

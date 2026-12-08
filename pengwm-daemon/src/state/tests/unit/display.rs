@@ -183,6 +183,10 @@ fn sync_is_noop_when_the_topology_already_matches() {
         adapter.primary_display_id(),
     );
     assert!(sync.is_noop());
+    assert_eq!(sync.shown.capacity(), 0);
+    assert_eq!(sync.hidden.capacity(), 0);
+    assert_eq!(sync.repark.capacity(), 0);
+    assert_eq!(sync.relayout.capacity(), 0);
 }
 
 // -- routing helpers (global pool) --

@@ -296,14 +296,51 @@ pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
     focus_window_with_app(element, None, pid);
 }
 
+/// Classify borrowed `CFStringRef` role/subrole attributes via a small stack
+/// buffer (zero heap allocations for standard AX role/subrole strings).
+///
+/// # Safety
+/// Any `Some(ptr)` must be a valid `CFStringRef`.
+#[cfg(test)]
+pub unsafe fn classify_cf_strings(
+    role: Option<CFStringRef>,
+    subrole: Option<CFStringRef>,
+) -> crate::adapter::WindowClass {
+    let mut role_buf = [0u8; 128];
+    let mut role_owned = None;
+    let role_str =
+        role.and_then(|s| cf::cf_string_as_utf8_or_owned(s, &mut role_buf, &mut role_owned));
+    if role_str != Some("AXWindow") {
+        return crate::adapter::WindowClass::classify_window(role_str, None);
+    }
+    let mut subrole_buf = [0u8; 128];
+    let mut subrole_owned = None;
+    let subrole_str = subrole
+        .and_then(|s| cf::cf_string_as_utf8_or_owned(s, &mut subrole_buf, &mut subrole_owned));
+    crate::adapter::WindowClass::classify_window(role_str, subrole_str)
+}
+
 /// # Safety
 ///
 /// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
 /// element is valid and that the Accessibility API can be called safely.
 pub unsafe fn classify(element: AXUIElementRef) -> crate::adapter::WindowClass {
-    let role = string_attribute(element, kAXRoleAttribute);
-    let subrole = string_attribute(element, kAXSubroleAttribute);
-    crate::adapter::WindowClass::classify_window(role.as_deref(), subrole.as_deref())
+    let role_ref = string_attribute_ref(element, kAXRoleAttribute);
+    let mut role_buf = [0u8; 128];
+    let mut role_owned = None;
+    let role_str = role_ref.as_ref().and_then(|r| {
+        cf::cf_string_as_utf8_or_owned(r.ptr() as CFStringRef, &mut role_buf, &mut role_owned)
+    });
+    if role_str != Some("AXWindow") {
+        return crate::adapter::WindowClass::classify_window(role_str, None);
+    }
+    let subrole_ref = string_attribute_ref(element, kAXSubroleAttribute);
+    let mut subrole_buf = [0u8; 128];
+    let mut subrole_owned = None;
+    let subrole_str = subrole_ref.as_ref().and_then(|s| {
+        cf::cf_string_as_utf8_or_owned(s.ptr() as CFStringRef, &mut subrole_buf, &mut subrole_owned)
+    });
+    crate::adapter::WindowClass::classify_window(role_str, subrole_str)
 }
 
 /// Read the focused (or, as fallback, main) window ID from an existing
@@ -367,15 +404,9 @@ pub fn frontmost_pid() -> Option<i32> {
     }
 }
 
-/// Poll an existing app element's windows through AX. Reuses the caller's
-/// memoized app element to avoid recreating an `AXUIElementRef` per poll.
-///
-/// # Safety
-///
-/// `app` must be a valid, retained application `AXUIElementRef` with
-/// Accessibility permissions.
-pub unsafe fn windows_for_app_element(
+unsafe fn collect_windows_for_app_element(
     app: AXUIElementRef,
+    apply_timeout: bool,
 ) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
     let windows_attr = intern(kAXWindowsAttribute);
     let mut windows_array: CFTypeRef = ptr::null();
@@ -401,14 +432,44 @@ pub unsafe fn windows_for_app_element(
             let Some(elem) = CFRef::from_get(elem) else {
                 continue;
             };
-            // Window elements are separate AXUIElementRefs from the app
-            // element, so they need the timeout applied in their own right.
-            apply_messaging_timeout(elem.ptr());
+            if apply_timeout {
+                // Window elements are separate AXUIElementRefs from the app
+                // element, so they need the timeout applied in their own right.
+                apply_messaging_timeout(elem.ptr());
+            }
             result.push((elem, window_id));
         }
     }
 
     Some(result)
+}
+
+/// Poll an existing app element's windows through AX. Reuses the caller's
+/// memoized app element to avoid recreating an `AXUIElementRef` per poll.
+///
+/// # Safety
+///
+/// `app` must be a valid, retained application `AXUIElementRef` with
+/// Accessibility permissions.
+pub unsafe fn windows_for_app_element(
+    app: AXUIElementRef,
+) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
+    collect_windows_for_app_element(app, true)
+}
+
+/// Like [`windows_for_app_element`], without calling
+/// `AXUIElementSetMessagingTimeout` on every element. Callers that keep cached
+/// elements in place (the 2 s sweep) apply the timeout only to uncached or
+/// stale elements.
+///
+/// # Safety
+///
+/// `app` must be a valid, retained application `AXUIElementRef` with
+/// Accessibility permissions.
+pub unsafe fn windows_for_app_element_raw(
+    app: AXUIElementRef,
+) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
+    collect_windows_for_app_element(app, false)
 }
 
 /// Returns owned element refs (`CFRef`, +1 each) with their window id.
@@ -491,8 +552,10 @@ const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
 /// depends on it, so it must never be left off. When the flag was already
 /// off (the normal case) the guard costs one AX read and does nothing else.
 ///
-/// Owns a retained `CFRef<AXUIElementRef>` when enhanced UI was enabled so
-/// `Drop` restores the flag safely regardless of caller cache eviction.
+/// The guard owns a retained `CFRef<AXUIElementRef>` rather than relying on an
+/// external single-threaded non-reentrancy invariant, so its reference remains
+/// valid even if the per-PID cache is invalidated or evicted while a write is
+/// in flight.
 pub struct EnhancedUiGuard {
     element: Option<CFRef<AXUIElementRef>>,
     was_enabled: bool,
@@ -572,12 +635,16 @@ pub unsafe fn is_attribute_settable(element: AXUIElementRef, attribute: &'static
     settable != 0
 }
 
-/// Read a string-valued attribute (role, subrole, title). `None` when the
-/// attribute is absent, unreadable, or not a string.
+/// Read a string-valued attribute as an owned `CFTypeRef` verified to be a
+/// `CFStringRef`, avoiding a Rust `String` allocation when borrowed reads
+/// suffice.
 ///
 /// # Safety
 /// `element` must be a valid, retained `AXUIElementRef`.
-pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str) -> Option<String> {
+unsafe fn string_attribute_ref(
+    element: AXUIElementRef,
+    attribute: &'static str,
+) -> Option<CFRef<CFTypeRef>> {
     let name = intern(attribute);
     let mut value: CFTypeRef = ptr::null();
     let err = AXUIElementCopyAttributeValue(element, name, &mut value);
@@ -588,6 +655,16 @@ pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str)
     if CFGetTypeID(value.ptr()) != CFStringGetTypeID() {
         return None;
     }
+    Some(value)
+}
+
+/// Read a string-valued attribute (role, subrole, title). `None` when the
+/// attribute is absent, unreadable, or not a string.
+///
+/// # Safety
+/// `element` must be a valid, retained `AXUIElementRef`.
+pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str) -> Option<String> {
+    let value = string_attribute_ref(element, attribute)?;
     cf::cf_string_to_string(value.ptr() as CFStringRef)
 }
 
@@ -607,3 +684,7 @@ pub unsafe fn bool_attribute(element: AXUIElementRef, attribute: &'static str) -
     };
     cf::is_cf_true(value.ptr())
 }
+
+#[cfg(test)]
+#[path = "tests/ax_element.rs"]
+mod tests;

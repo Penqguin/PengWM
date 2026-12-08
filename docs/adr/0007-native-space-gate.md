@@ -73,11 +73,14 @@ any symbol is unavailable, the detector returns `None` and the state
 layer fails open (all displays managed), logging once; it recovers
 automatically if a later snapshot succeeds.
 
-The snapshot is polled at most every 100 ms on the tick and forced
-immediately by `NSWorkspaceActiveSpaceDidChangeNotification` and by
-every command (a keybind right after a swipe cannot wait for the poll).
-There is no debounce: enter limbo immediately, leave (and resync) on the
-first answer that says first desktop.
+The snapshot is polled at most every 100 ms while any display is in Space
+limbo or within a 1 s settle window following
+`NSWorkspaceActiveSpaceDidChangeNotification`, and every 2 s while idle on
+Desktop 1 (refined 2026-12-08 to eliminate unnecessary 10 Hz idle SkyLight
+CF object churn); `NSWorkspaceActiveSpaceDidChangeNotification` and every
+command still force an immediate refresh (a keybind right after a swipe
+cannot wait for the poll). There is no debounce: enter limbo immediately,
+leave (and resync) on the first answer that says first desktop.
 
 ### Return resync
 

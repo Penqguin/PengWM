@@ -13,9 +13,11 @@
 //!
 //! The detector is the read-only SkyLight snapshot in `macos::spaces`;
 //! `None` (unavailable) fails open — every display stays fully managed.
-//! The snapshot is polled at most every [`SPACE_POLL_INTERVAL`] on the
-//! tick and refreshed immediately by the ActiveSpaceDidChange
-//! notification (and by every command, which cannot afford staleness).
+//! The snapshot is polled at most every [`SPACE_LIMBO_POLL_INTERVAL`] (100 ms)
+//! while any display is in limbo or within [`SPACE_SETTLE_WINDOW`] (1 s) of
+//! `ActiveSpaceDidChange`, and throttled to [`SPACE_IDLE_POLL_INTERVAL`] (2 s)
+//! while idle on Desktop 1. The ActiveSpaceDidChange notification and every
+//! command force an immediate refresh.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -25,10 +27,16 @@ use pengwm_core::tree::WindowId;
 
 use super::StateManager;
 
-/// Tick poll pace. The notification is the prompt path; this catches
-/// transitions macOS does not post (window drags between spaces, some
-/// fullscreen changes).
-const SPACE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Fast tick poll pace while in Space limbo or inside the post-notification
+/// settle window. Catches transitions macOS does not post (window drags between
+/// spaces, some fullscreen changes).
+const SPACE_LIMBO_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Idle tick poll pace when every display is on Desktop 1 outside the settle
+/// window, avoiding 10 Hz idle SkyLight CF object churn.
+const SPACE_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Window armed by `ActiveSpaceDidChange` during which tick polls stay at
+/// 100 ms to catch delayed/animated Space transitions.
+const SPACE_SETTLE_WINDOW: Duration = Duration::from_secs(1);
 
 struct SpaceTransition {
     entered: Vec<u32>,
@@ -42,22 +50,38 @@ enum DeferredHideDisposition {
     Hide,
 }
 
-/// Encapsulates per-display Space limbo, deferred hides, 100 ms poll throttling,
-/// and one-shot detector warnings.
+/// Encapsulates per-display Space limbo, deferred hides, adaptive two-tier
+/// poll throttling, and one-shot detector warnings.
 #[derive(Default)]
 pub(super) struct SpaceGate {
     limbo: BTreeSet<u32>,
     deferred_hides: HashMap<WindowId, usize>,
     snapshot_at: Option<Instant>,
+    settle_until: Option<Instant>,
     detector_warned: bool,
 }
 
 impl SpaceGate {
-    /// Enforce the 100 ms tick throttle unless `force` is set.
+    fn poll_interval(&self, now: Instant) -> Duration {
+        if !self.limbo.is_empty() || self.settle_until.is_some_and(|until| now < until) {
+            SPACE_LIMBO_POLL_INTERVAL
+        } else {
+            SPACE_IDLE_POLL_INTERVAL
+        }
+    }
+
+    fn arm_settle(&mut self, now: Instant) {
+        self.settle_until = Some(now + SPACE_SETTLE_WINDOW);
+    }
+
+    /// Enforce the adaptive tick throttle (100 ms in limbo or within the 1 s
+    /// post-notification settle window; 2 s when idle on Desktop 1) unless
+    /// `force` is set.
     fn begin_poll(&mut self, now: Instant, force: bool) -> bool {
         if !force {
+            let interval = self.poll_interval(now);
             if let Some(last) = self.snapshot_at {
-                if now.saturating_duration_since(last) < SPACE_POLL_INTERVAL {
+                if now.saturating_duration_since(last) < interval {
                     return false;
                 }
             }
@@ -113,22 +137,37 @@ impl SpaceGate {
 
         // Only displays that host a workspace matter. A display missing
         // from the snapshot is allowed (fail open).
-        let next: BTreeSet<u32> = active_monitors
-            .into_iter()
-            .filter(|&monitor| states.get(monitor) == Some(false))
-            .collect();
-        let entered = next
-            .iter()
-            .filter(|monitor| !self.limbo.contains(*monitor))
-            .copied()
-            .collect();
-        let left = self
-            .limbo
-            .iter()
-            .filter(|monitor| !next.contains(*monitor))
-            .copied()
-            .collect();
-        self.limbo = next;
+        // Mutate `self.limbo` in place using a small stack buffer (zero heap
+        // allocations when steady-state in limbo for up to 8 displays).
+        let mut next_inline = [0u32; 8];
+        let mut next_inline_len = 0usize;
+        let mut next_overflow: Vec<u32> = Vec::new();
+        let mut entered = Vec::new();
+
+        for monitor in active_monitors {
+            if states.get(monitor) == Some(false) {
+                if next_inline_len < next_inline.len() {
+                    next_inline[next_inline_len] = monitor;
+                    next_inline_len += 1;
+                } else {
+                    next_overflow.push(monitor);
+                }
+                if self.limbo.insert(monitor) {
+                    entered.push(monitor);
+                }
+            }
+        }
+
+        let mut left = Vec::new();
+        let next_slice = &next_inline[..next_inline_len];
+        self.limbo.retain(|monitor| {
+            let keep = next_slice.contains(monitor) || next_overflow.contains(monitor);
+            if !keep {
+                left.push(*monitor);
+            }
+            keep
+        });
+
         SpaceTransition {
             entered,
             left,
@@ -335,9 +374,15 @@ impl StateManager {
         }
     }
 
-    /// Force an immediate snapshot (the `SpaceChanged` notification).
+    /// Force an immediate snapshot (the `SpaceChanged` notification) and arm
+    /// the 1 s fast-poll settle window.
     pub(crate) fn on_space_changed(&mut self) {
-        self.refresh_space_gate(Instant::now(), true);
+        self.on_space_changed_at(Instant::now());
+    }
+
+    pub(super) fn on_space_changed_at(&mut self, now: Instant) {
+        self.space_gate.arm_settle(now);
+        self.refresh_space_gate(now, true);
     }
 
     #[cfg(test)]

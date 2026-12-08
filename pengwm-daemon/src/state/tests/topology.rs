@@ -205,3 +205,18 @@ fn heal_topology_refreshes_displays_once_per_sync() {
         "heal_topology must call refresh_displays once and share the snapshot"
     );
 }
+
+#[test]
+fn display_reconfigured_forces_refresh_and_updates_inset_geometry() {
+    let (mut sm, handle) = common::setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    let before = handle.refresh_displays_calls();
+
+    // Simulate menu-bar auto-hide toggle changing usable origin/height.
+    handle.set_displays(vec![display(1, (0, 25), (1920, 1055))]);
+    sm.on_display_reconfigured();
+
+    assert_eq!(handle.refresh_displays_calls() - before, 1);
+    assert_eq!(sm.workspaces[0].monitor_origin(), (0, 25));
+    assert_eq!(sm.workspaces[0].monitor_size(), (1920, 1055));
+}

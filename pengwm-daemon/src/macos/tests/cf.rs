@@ -61,6 +61,55 @@ fn intern_and_cf_string_roundtrip_and_eq_interned() {
 }
 
 #[test]
+fn cf_string_as_utf8_and_owned_fallback_avoid_alloc_for_short_strings() {
+    let short = cf_string_from_str("AXStandardWindow").unwrap();
+    let unicode = cf_string_from_str("AXWindow—🐧").unwrap();
+    let long_text = "x".repeat(200);
+    let long = cf_string_from_str(&long_text).unwrap();
+
+    unsafe {
+        let mut stack = [0u8; 128];
+        let mut owned = None;
+        assert_eq!(
+            cf_string_as_utf8_or_owned(short.ptr(), &mut stack, &mut owned),
+            Some("AXStandardWindow")
+        );
+        assert!(owned.is_none(), "short string must not allocate");
+
+        assert_eq!(
+            cf_string_as_utf8_or_owned(unicode.ptr(), &mut stack, &mut owned),
+            Some("AXWindow—🐧")
+        );
+        assert!(owned.is_none(), "short UTF-8 string must fit stack buffer");
+
+        // Force fallback by supplying a small stack buffer when
+        // `CFStringGetCStringPtr` returns null (non-ASCII / multi-byte).
+        let long_unicode = cf_string_from_str(&"é".repeat(80)).unwrap();
+        let mut tiny = [0u8; 16];
+        let mut fallback_owned = None;
+        assert_eq!(
+            cf_string_as_utf8_or_owned(long_unicode.ptr(), &mut tiny, &mut fallback_owned)
+                .map(str::len),
+            Some(160)
+        );
+
+        // Long ASCII string also succeeds whether fast-ptr or owned fallback runs.
+        let mut long_owned = None;
+        assert_eq!(
+            cf_string_as_utf8_or_owned(long.ptr(), &mut stack, &mut long_owned),
+            Some(long_text.as_str())
+        );
+
+        let mut null_owned = None;
+        assert_eq!(
+            cf_string_as_utf8_or_owned(std::ptr::null(), &mut stack, &mut null_owned),
+            None
+        );
+        assert!(null_owned.is_none());
+    }
+}
+
+#[test]
 fn borrowed_dict_readers_handle_values_missing_and_mismatches() {
     unsafe {
         let n77 = 77i64;

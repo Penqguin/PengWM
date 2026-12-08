@@ -1,4 +1,4 @@
-use crate::adapter::{AppIdentity, OsAdapter};
+use crate::adapter::OsAdapter;
 use crate::config::Settings;
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
@@ -99,6 +99,10 @@ pub struct StateManager {
     /// no AX notification, or a transient non-manageable subrole at creation).
     /// Throttled so the AX query storm doesn't run on every tick.
     last_window_sweep: Instant,
+    /// Last time `reconcile_new_windows_at` ran a full `running_app_pids()`
+    /// scan (`NSWorkspace::runningApplications()`). Gated to 10 s while the
+    /// 2 s sweep polls already-observed and store-tracked pids.
+    last_full_pid_discovery: Instant,
     /// AX blackout, wake resync lifecycle, and post-commit settle state.
     wake: blackout::WakeState,
     /// Placement seatbelt, diagnostic snapshot projection, live recovery,
@@ -110,6 +114,8 @@ pub struct StateManager {
     /// the 2 s sweep (zero reaper threads).
     autostart_children: crate::child_reaper::ChildReaper,
 }
+
+use crate::adapter::AppIdentity;
 
 /// A per-manager harness session path: unique within the process so
 /// parallel test threads never race on one file. Not `#[cfg(test)]`:
@@ -196,8 +202,8 @@ impl StateManager {
             }
         }
 
-        let pill_enabled = settings.pill_enabled && !ui.is_headless();
         let menubar_enabled = settings.menubar.enabled && !ui.is_headless();
+        let pill_enabled = settings.pill_enabled && !ui.is_headless();
         let mut state = Self {
             workspaces,
             displays,
@@ -230,6 +236,7 @@ impl StateManager {
             // miss early notifications — the first sweep + misplaced reconcile
             // is the startup second pass.
             last_window_sweep: Instant::now() - Duration::from_secs(5),
+            last_full_pid_discovery: Instant::now(),
             wake: blackout::WakeState::default(),
             persistence: persistence::SessionPersistence::new(
                 if cfg!(test) {

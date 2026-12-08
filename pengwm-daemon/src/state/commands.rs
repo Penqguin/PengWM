@@ -18,7 +18,15 @@ impl StateManager {
     /// `tx` is `None` for fire-and-forget sources; the reply is only sent when
     /// a caller is waiting on it.
     pub fn on_command(&mut self, cmd: Command, tx: Option<mpsc::SyncSender<DaemonResponse>>) {
-        let now = Instant::now();
+        self.on_command_at(cmd, tx, Instant::now());
+    }
+
+    pub(super) fn on_command_at(
+        &mut self,
+        cmd: Command,
+        tx: Option<mpsc::SyncSender<DaemonResponse>>,
+        now: Instant,
+    ) {
         // Commands cannot afford the tick throttle: a swipe that just
         // landed on Desktop 2 must refuse the next keybind immediately.
         self.refresh_space_gate(now, true);

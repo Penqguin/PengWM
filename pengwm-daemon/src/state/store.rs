@@ -479,12 +479,24 @@ impl WindowStore {
     /// Membership is one pass over the trees — the set answers for every
     /// tracked window afterwards — instead of a `position_of_member` arena
     /// walk per window.
+    #[cfg(test)]
     pub fn pending_for_reconcile(
         &self,
         workspaces: &[Workspace],
         hidden: &HashMap<WindowId, bool>,
     ) -> (Vec<WindowId>, Vec<WindowId>) {
         let members: HashSet<WindowId> = workspaces.iter().flat_map(|ws| ws.owned_iter()).collect();
+        self.pending_for_reconcile_with_members(&members, hidden)
+    }
+
+    /// Variant of [`Self::pending_for_reconcile`] accepting a pre-collected
+    /// workspace membership set so `reconcile_hidden_windows` builds `members`
+    /// once per 1 s reconcile.
+    pub fn pending_for_reconcile_with_members(
+        &self,
+        members: &HashSet<WindowId>,
+        hidden: &HashMap<WindowId, bool>,
+    ) -> (Vec<WindowId>, Vec<WindowId>) {
         let mut to_hide = Vec::new();
         let mut to_show = Vec::new();
         for &wid in self.window_pids.keys() {

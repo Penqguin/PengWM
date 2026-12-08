@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc;
 
@@ -12,6 +12,15 @@ const MIN_BAND_CORRECTION: f64 = 8.0;
 const MAX_BAND_CORRECTION: f64 = 200.0;
 const CONSISTENT_BAND_EPSILON: i32 = 4;
 const REQUIRED_BAND_OBSERVATIONS: u8 = 2;
+
+/// Cheap C-level physical display snapshot (`CGGetActiveDisplayList` +
+/// `CGDisplayBounds`, zero Objective-C / `NSScreen` calls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgDisplaySnapshot {
+    pub id: u32,
+    pub raw_origin: (i32, i32),
+    pub raw_size: (u32, u32),
+}
 
 /// Raw physical display geometry + AppKit visibleFrame top inset read from macOS.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,7 +228,7 @@ impl DisplayGeometryTracker {
     }
 
     fn refresh_physical_geometry(&mut self, snapshots: &[RawDisplaySnapshot]) {
-        let live_ids: HashSet<u32> = snapshots.iter().map(|s| s.id).collect();
+        let is_live = |id: u32| snapshots.iter().any(|s| s.id == id);
         let mut reset = Vec::new();
         for snap in snapshots {
             let current = PhysicalDisplayGeometry {
@@ -237,7 +246,7 @@ impl DisplayGeometryTracker {
             }
             self.last_physical.insert(snap.id, current);
         }
-        self.last_physical.retain(|id, _| live_ids.contains(id));
+        self.last_physical.retain(|&id, _| is_live(id));
 
         if !reset.is_empty() {
             for id in &reset {
@@ -251,49 +260,80 @@ impl DisplayGeometryTracker {
         }
 
         let before = self.learned_top_bands.len();
-        self.learned_top_bands.retain(|id, _| live_ids.contains(id));
+        self.learned_top_bands.retain(|&id, _| is_live(id));
         if self.learned_top_bands.len() != before {
             log::debug!(
-                "pruned {} stale learned top band(s); keep {:?}",
+                "pruned {} stale learned top band(s)",
                 before - self.learned_top_bands.len(),
-                live_ids
             );
         }
-        self.pending_evidence.retain(|id, _| live_ids.contains(id));
-        self.last_inputs.retain(|id, _| live_ids.contains(id));
+        self.pending_evidence.retain(|&id, _| is_live(id));
+        self.last_inputs.retain(|&id, _| is_live(id));
     }
 }
 
-/// Stateless FFI snapshot of active CoreGraphics displays and AppKit top insets.
-pub fn raw_display_snapshots() -> Vec<RawDisplaySnapshot> {
+/// Read active CoreGraphics display IDs and bounds without calling `NSScreen`
+/// (zero Objective-C calls).
+pub fn cg_display_snapshots() -> Vec<CgDisplaySnapshot> {
     let mut count: u32 = 0;
     if unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) } != 0 || count == 0 {
         return Vec::new();
     }
-    let mut ids = vec![0u32; count as usize];
+    let mut stack_ids = [0u32; 16];
+    let mut heap_ids: Vec<u32>;
+    let slice = if (count as usize) <= stack_ids.len() {
+        &mut stack_ids[..count as usize]
+    } else {
+        heap_ids = vec![0u32; count as usize];
+        heap_ids.as_mut_slice()
+    };
     let mut actual: u32 = 0;
-    if unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut actual) } != 0 {
+    if unsafe { CGGetActiveDisplayList(count, slice.as_mut_ptr(), &mut actual) } != 0 {
         return Vec::new();
     }
-    ids.truncate(actual as usize);
-
-    let insets = ns_workspace::screen_top_insets();
-    ids.into_iter()
-        .map(|id| {
+    slice[..(actual as usize).min(slice.len())]
+        .iter()
+        .map(|&id| {
             let bounds = unsafe { CGDisplayBounds(id) };
-            let appkit_inset = insets
-                .iter()
-                .find(|(display_id, _)| *display_id == id)
-                .map(|(_, inset)| *inset)
-                .unwrap_or(0.0);
-            RawDisplaySnapshot {
+            CgDisplaySnapshot {
                 id,
                 raw_origin: (bounds.origin.x as i32, bounds.origin.y as i32),
                 raw_size: (bounds.size.width as u32, bounds.size.height as u32),
+            }
+        })
+        .collect()
+}
+
+/// Pair cheap CoreGraphics snapshots with AppKit visibleFrame top insets.
+pub fn complete_raw_snapshots(
+    cg: &[CgDisplaySnapshot],
+    insets: &[(u32, f64)],
+) -> Vec<RawDisplaySnapshot> {
+    cg.iter()
+        .map(|d| {
+            let appkit_inset = insets
+                .iter()
+                .find(|(display_id, _)| *display_id == d.id)
+                .map(|(_, inset)| *inset)
+                .unwrap_or(0.0);
+            RawDisplaySnapshot {
+                id: d.id,
+                raw_origin: d.raw_origin,
+                raw_size: d.raw_size,
                 appkit_inset,
             }
         })
         .collect()
+}
+
+/// Stateless FFI snapshot of active CoreGraphics displays and AppKit top insets.
+pub fn raw_display_snapshots() -> Vec<RawDisplaySnapshot> {
+    let cg = cg_display_snapshots();
+    if cg.is_empty() {
+        return Vec::new();
+    }
+    let insets = ns_workspace::screen_top_insets();
+    complete_raw_snapshots(&cg, &insets)
 }
 
 pub fn primary_display_id() -> u32 {

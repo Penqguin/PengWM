@@ -217,7 +217,9 @@ impl StateManager {
             }
         }
         let hidden = self.os.windows_are_hidden(&read_set);
-        let (to_hide, to_show) = self.store.pending_for_reconcile(&self.workspaces, &hidden);
+        let (to_hide, to_show) = self
+            .store
+            .pending_for_reconcile_with_members(&members, &hidden);
         // Hide first, then show — order doesn't matter but hide frees capacity.
         for wid in to_hide {
             // Only hide if still a member (pending set already checked, but
@@ -258,22 +260,29 @@ impl StateManager {
     /// Safety net for windows whose WindowCreated notification never
     /// arrived (Firefox tear-offs / incognito often don't fire it, or
     /// fire while transiently non-manageable so the observer drops it).
-    /// Also heals missing/unsettled observers on running non-excluded apps.
-    /// Delegates to the shared discovery loop; see `sync_untracked_windows`.
+    /// Also heals missing/unsettled observers on known/observed apps every 2 s,
+    /// while gating full `running_app_pids()` discovery to every 10 s.
+    /// Delegates to the shared discovery loop; see `sync_untracked_windows_filtered`.
     fn reconcile_new_windows_at(&mut self, now: Instant) {
         if !self.may_judge("discovery sweep") {
             return;
         }
-        let pids: Vec<i32> = self
-            .os
-            .running_app_pids()
-            .into_iter()
-            .filter(|pid| !self.excluded_pids.contains(pid))
-            .collect();
+        const FULL_PID_DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
+        let mut pids = self.os.observed_pids();
+        pids.extend(self.store.all_pids().keys().copied());
+        if now.saturating_duration_since(self.last_full_pid_discovery)
+            >= FULL_PID_DISCOVERY_INTERVAL
+        {
+            self.last_full_pid_discovery = now;
+            pids.extend(self.os.running_app_pids());
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids.retain(|pid| !self.excluded_pids.contains(pid));
         for &pid in &pids {
             self.os.ensure_observer(pid);
         }
-        self.sync_untracked_windows_at(pids, now);
+        self.sync_untracked_windows_filtered(&pids, now);
     }
 
     /// Re-assert tracked windows whose OS rect disagrees with the tiled
@@ -296,11 +305,10 @@ impl StateManager {
             if !self.workspace_may_act(idx) {
                 continue;
             }
-            let targets = self.workspaces[idx].layout(self.gap_inner, self.gap_outer);
+            let ws = &self.workspaces[idx];
+            let targets = ws.layout(self.gap_inner, self.gap_outer);
             let is_skipped = |wid: WindowId| {
-                Some(wid) == drag_window
-                    || self.store.is_hidden(wid)
-                    || self.workspaces[idx].is_popup(wid)
+                Some(wid) == drag_window || self.store.is_hidden(wid) || ws.is_popup(wid)
             };
             if self
                 .layout_writer
@@ -314,8 +322,7 @@ impl StateManager {
         }
     }
 
-    /// Reap any exited autostart and detached child processes without blocking
-    /// thread 0.
+    /// Reap any exited autostart and detached menubar child processes without blocking thread 0.
     pub(super) fn reap_autostart_children(&mut self) {
         self.autostart_children.reap_exited();
         crate::child_reaper::reap_exited();

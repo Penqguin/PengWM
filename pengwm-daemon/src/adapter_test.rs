@@ -101,6 +101,10 @@ pub struct TestAdapter {
     /// `Some(empty)` (the default) = detector answered, all displays
     /// allowed; `None` = detector unavailable (fail-open path).
     pub first_desktop: RefCell<Option<HashMap<u32, bool>>>,
+    /// Recorded `displays_on_first_desktop()` calls (SpaceGate poll count).
+    pub displays_on_first_desktop_calls: Cell<usize>,
+    /// Recorded `running_app_pids()` calls.
+    pub running_app_pids_calls: Cell<usize>,
     /// Recorded `ensure_observer(pid)` calls in order.
     pub ensure_observer_calls: RefCell<Vec<i32>>,
     /// Pids with identity-only or app-element-only adapter cache entries
@@ -153,6 +157,8 @@ impl Default for TestAdapter {
             refresh_displays_calls: Cell::new(0),
             pid_liveness_checks: RefCell::new(Vec::new()),
             first_desktop: RefCell::new(Some(HashMap::new())),
+            displays_on_first_desktop_calls: Cell::new(0),
+            running_app_pids_calls: Cell::new(0),
             ensure_observer_calls: RefCell::new(Vec::new()),
             cached_identity_pids: RefCell::new(HashSet::new()),
             polled_pids: RefCell::new(Vec::new()),
@@ -782,6 +788,8 @@ impl ObserverRegistry for TestAdapter {
 
 impl OsAdapter for TestAdapter {
     fn running_app_pids(&self) -> Vec<i32> {
+        self.running_app_pids_calls
+            .set(self.running_app_pids_calls.get() + 1);
         self.running_apps.borrow().clone()
     }
 
@@ -838,6 +846,8 @@ impl OsAdapter for TestAdapter {
     }
 
     fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates> {
+        self.displays_on_first_desktop_calls
+            .set(self.displays_on_first_desktop_calls.get() + 1);
         self.first_desktop
             .borrow()
             .as_ref()
@@ -1080,6 +1090,14 @@ impl TestHandle {
 
     pub fn refresh_displays_calls(&self) -> usize {
         self.0.refresh_displays_calls.get()
+    }
+
+    pub fn displays_on_first_desktop_calls(&self) -> usize {
+        self.0.displays_on_first_desktop_calls.get()
+    }
+
+    pub fn running_app_pids_calls(&self) -> usize {
+        self.0.running_app_pids_calls.get()
     }
 
     pub fn pid_liveness_checks(&self) -> Vec<i32> {

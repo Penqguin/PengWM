@@ -195,7 +195,15 @@ struct RegisteredObserver<O> {
     generation: u64,
 }
 
-type CachedElement<E> = (E, i32, WindowClass);
+struct CachedElement<E> {
+    element: E,
+    pid: i32,
+    class: WindowClass,
+    /// Set when `attach_app_at` replaces an existing observer (wake resync),
+    /// so the next `observe_window` poll replaces the stale pre-sleep ref
+    /// while preserving `class`.
+    stale: bool,
+}
 
 struct ObservationState<B: AxObserverBackend> {
     observers: HashMap<i32, RegisteredObserver<B::Observer>>,
@@ -260,7 +268,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             let mut state = self.state.borrow_mut();
             let generation = state.next_generation;
             state.next_generation += 1;
-            state.observers.insert(
+            let old_obs = state.observers.insert(
                 pid,
                 RegisteredObserver {
                     observer: new_obs,
@@ -269,7 +277,15 @@ impl<B: AxObserverBackend> ObservationCore<B> {
                     registered: HashSet::new(),
                     generation,
                 },
-            )
+            );
+            if old_obs.is_some() {
+                for entry in state.elements.values_mut() {
+                    if entry.pid == pid {
+                        entry.stale = true;
+                    }
+                }
+            }
+            old_obs
         };
         if let Some(old) = old_obs {
             self.backend.destroy_observer(old.observer);
@@ -303,8 +319,8 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             state
                 .elements
                 .iter()
-                .filter(|(_, (_, p, _))| *p == pid)
-                .map(|(&wid, (elem, _, _))| (wid, elem.clone()))
+                .filter(|(_, entry)| entry.pid == pid && !entry.stale)
+                .map(|(&wid, entry)| (wid, entry.element.clone()))
                 .collect()
         };
         for (wid, elem) in cached_windows {
@@ -374,8 +390,8 @@ impl<B: AxObserverBackend> ObservationCore<B> {
                 let cached_windows: Vec<(WindowId, B::Element)> = state
                     .elements
                     .iter()
-                    .filter(|(_, (_, p, _))| *p == pid)
-                    .map(|(&wid, (elem, _, _))| (wid, elem.clone()))
+                    .filter(|(_, entry)| entry.pid == pid && !entry.stale)
+                    .map(|(&wid, entry)| (wid, entry.element.clone()))
                     .collect();
                 (old_obs, cached_windows)
             };
@@ -396,7 +412,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             .borrow()
             .elements
             .get(&window_id)
-            .map(|(elem, pid, _)| (elem.clone(), *pid))
+            .map(|entry| (entry.element.clone(), entry.pid))
     }
 
     pub(crate) fn cached_class(&self, window_id: WindowId) -> Option<WindowClass> {
@@ -404,7 +420,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             .borrow()
             .elements
             .get(&window_id)
-            .map(|(_, _, class)| *class)
+            .map(|entry| entry.class)
     }
 
     pub(crate) fn cached_class_for_pid(
@@ -416,7 +432,19 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             .borrow()
             .elements
             .get(&window_id)
-            .and_then(|(_, cached_pid, class)| (*cached_pid == pid).then_some(*class))
+            .and_then(|entry| (entry.pid == pid).then_some(entry.class))
+    }
+
+    pub(crate) fn cached_class_status_for_pid(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+    ) -> Option<(WindowClass, bool)> {
+        self.state
+            .borrow()
+            .elements
+            .get(&window_id)
+            .and_then(|entry| (entry.pid == pid).then_some((entry.class, entry.stale)))
     }
 
     pub(crate) fn window_ids_for_pid(&self, pid: i32) -> Vec<WindowId> {
@@ -424,7 +452,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             .borrow()
             .elements
             .iter()
-            .filter_map(|(&wid, &(_, p, _))| if p == pid { Some(wid) } else { None })
+            .filter_map(|(&wid, entry)| (entry.pid == pid).then_some(wid))
             .collect()
     }
 
@@ -434,7 +462,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             state
                 .elements
                 .iter()
-                .map(|(&wid, (cached_elem, _, _))| (wid, cached_elem.clone()))
+                .map(|(&wid, entry)| (wid, entry.element.clone()))
                 .collect()
         };
         for (wid, cached_elem) in snapshot {
@@ -445,9 +473,10 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         None
     }
 
-    /// Cache/update `(element, pid, class)` (preserving existing class for the
-    /// same pid and clearing prior pid records if pid changed) and enroll any
-    /// unsettled notifications among `WINDOW_NOTIFICATIONS`.
+    /// Cache/update `(element, pid, class)` (preserving existing non-stale
+    /// element and class for the same pid, clearing prior pid records if pid
+    /// changed) and enroll any unsettled notifications among
+    /// `WINDOW_NOTIFICATIONS` without redundant cloning when settled.
     pub(crate) fn observe_window(
         &self,
         window_id: WindowId,
@@ -455,21 +484,67 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         pid: i32,
         class: WindowClass,
     ) {
-        {
+        let enroll_elem: Option<B::Element> = {
             let mut state = self.state.borrow_mut();
-            let effective_class = match state.elements.get(&window_id) {
-                Some((_, old_pid, old_class)) if *old_pid == pid => *old_class,
+            enum Action {
+                KeepExisting,
+                RefreshStale(WindowClass),
+                Insert(WindowClass),
+            }
+            let action = match state.elements.get(&window_id) {
+                Some(entry) if entry.pid == pid && !entry.stale => Action::KeepExisting,
+                Some(entry) if entry.pid == pid => Action::RefreshStale(entry.class),
                 Some(_) => {
                     clear_records_for_window(&mut state, window_id, Some(pid));
-                    class
+                    Action::Insert(class)
                 }
-                None => class,
+                None => Action::Insert(class),
             };
-            state
-                .elements
-                .insert(window_id, (element.clone(), pid, effective_class));
+            match action {
+                Action::KeepExisting => {
+                    let all_settled = state.observers.get(&pid).is_none_or(|obs| {
+                        WINDOW_NOTIFICATIONS
+                            .iter()
+                            .all(|&notif| obs.registered.contains(&(window_id, notif)))
+                    });
+                    if all_settled {
+                        None
+                    } else {
+                        state.elements.get(&window_id).map(|e| e.element.clone())
+                    }
+                }
+                Action::RefreshStale(effective_class) => {
+                    if let Some(obs) = state.observers.get_mut(&pid) {
+                        clear_window_registrations(&mut obs.registered, window_id);
+                    }
+                    state.elements.insert(
+                        window_id,
+                        CachedElement {
+                            element: element.clone(),
+                            pid,
+                            class: effective_class,
+                            stale: false,
+                        },
+                    );
+                    Some(element)
+                }
+                Action::Insert(effective_class) => {
+                    state.elements.insert(
+                        window_id,
+                        CachedElement {
+                            element: element.clone(),
+                            pid,
+                            class: effective_class,
+                            stale: false,
+                        },
+                    );
+                    Some(element)
+                }
+            }
+        };
+        if let Some(elem) = enroll_elem {
+            self.enroll_notifications(pid, window_id, &elem);
         }
-        self.enroll_notifications(pid, window_id, &element);
     }
 
     /// Cache a newly created window element, clearing any prior registration
@@ -484,9 +559,15 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         {
             let mut state = self.state.borrow_mut();
             clear_records_for_window(&mut state, window_id, Some(pid));
-            state
-                .elements
-                .insert(window_id, (element.clone(), pid, class));
+            state.elements.insert(
+                window_id,
+                CachedElement {
+                    element: element.clone(),
+                    pid,
+                    class,
+                    stale: false,
+                },
+            );
         }
         self.enroll_notifications(pid, window_id, &element);
     }
@@ -522,14 +603,20 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             .borrow()
             .elements
             .get(&window_id)
-            .map(|(_, _, c)| *c);
+            .map(|entry| entry.class);
         let class = existing_class.unwrap_or_else(fallback_class);
         {
             let mut state = self.state.borrow_mut();
             clear_records_for_window(&mut state, window_id, Some(pid));
-            state
-                .elements
-                .insert(window_id, (element.clone(), pid, class));
+            state.elements.insert(
+                window_id,
+                CachedElement {
+                    element: element.clone(),
+                    pid,
+                    class,
+                    stale: false,
+                },
+            );
         }
         self.enroll_notifications(pid, window_id, &element);
         class
@@ -547,8 +634,8 @@ impl<B: AxObserverBackend> ObservationCore<B> {
     pub(crate) fn retire_pid(&self, pid: i32) -> usize {
         let mut state = self.state.borrow_mut();
         let mut evicted = 0usize;
-        state.elements.retain(|_, (_, p, _)| {
-            if *p == pid {
+        state.elements.retain(|_, entry| {
+            if entry.pid == pid {
                 evicted += 1;
                 false
             } else {
@@ -566,11 +653,11 @@ impl<B: AxObserverBackend> ObservationCore<B> {
     pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
         let mut state = self.state.borrow_mut();
         let mut evicted: Vec<(WindowId, i32)> = Vec::new();
-        state.elements.retain(|&wid, (_, pid, _)| {
+        state.elements.retain(|&wid, entry| {
             if keep.contains(&wid) {
                 true
             } else {
-                evicted.push((wid, *pid));
+                evicted.push((wid, entry.pid));
                 false
             }
         });
@@ -658,6 +745,7 @@ impl<B: AxObserverBackend> ObservationCore<B> {
 
         let refcon = self.refcon();
         let mut terminal = Vec::new();
+        let mut invalid_element = false;
         for notif in pending {
             let outcome = self
                 .backend
@@ -665,6 +753,9 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             if outcome.is_terminal() {
                 terminal.push(notif);
             } else if let AddNotificationOutcome::Retryable(err) = outcome {
+                if err == kAXErrorInvalidUIElement || err == kAXErrorInvalidUIElementObserver {
+                    invalid_element = true;
+                }
                 if notif == kAXUIElementDestroyedNotification {
                     log::warn!(
                         "register {} failed for pid {} window {}: {}",
@@ -685,12 +776,21 @@ impl<B: AxObserverBackend> ObservationCore<B> {
             }
         }
 
-        if !terminal.is_empty() {
+        if !terminal.is_empty() || invalid_element {
             let mut state = self.state.borrow_mut();
-            if let Some(obs) = state.observers.get_mut(&pid) {
-                if obs.generation == generation {
-                    for notif in terminal {
-                        obs.registered.insert((window_id, notif));
+            if !terminal.is_empty() {
+                if let Some(obs) = state.observers.get_mut(&pid) {
+                    if obs.generation == generation {
+                        for notif in terminal {
+                            obs.registered.insert((window_id, notif));
+                        }
+                    }
+                }
+            }
+            if invalid_element {
+                if let Some(entry) = state.elements.get_mut(&window_id) {
+                    if entry.pid == pid {
+                        entry.stale = true;
                     }
                 }
             }
@@ -703,8 +803,8 @@ fn clear_records_for_window<B: AxObserverBackend>(
     window_id: WindowId,
     target_pid: Option<i32>,
 ) {
-    if let Some((_, old_pid, _)) = state.elements.remove(&window_id) {
-        if let Some(old_obs) = state.observers.get_mut(&old_pid) {
+    if let Some(entry) = state.elements.remove(&window_id) {
+        if let Some(old_obs) = state.observers.get_mut(&entry.pid) {
             clear_window_registrations(&mut old_obs.registered, window_id);
         }
     } else {
@@ -782,6 +882,14 @@ impl WindowObservation {
         pid: i32,
     ) -> Option<WindowClass> {
         self.core.cached_class_for_pid(window_id, pid)
+    }
+
+    pub(crate) fn cached_class_status_for_pid(
+        &self,
+        window_id: WindowId,
+        pid: i32,
+    ) -> Option<(WindowClass, bool)> {
+        self.core.cached_class_status_for_pid(window_id, pid)
     }
 
     pub(crate) fn observe_window(
@@ -937,10 +1045,12 @@ unsafe extern "C" fn observer_callback(
 
     #[allow(non_upper_case_globals)]
     if cf::cf_string_eq_interned(notification, kAXWindowCreatedNotification) {
-        let class = WindowClass::apply_level_gate(
-            ax_element::classify(element),
-            cg_window_level::window_level(window_id),
-        );
+        let classified = ax_element::classify(element);
+        let class = if classified.is_manageable() {
+            WindowClass::apply_level_gate(classified, cg_window_level::window_level(window_id))
+        } else {
+            classified
+        };
         if !class.is_manageable() {
             log::debug!(
                 "WindowCreated SKIPPED (class {:?}): {} pid={}",

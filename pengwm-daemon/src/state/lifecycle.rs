@@ -482,7 +482,16 @@ impl StateManager {
             .into_iter()
             .filter(|pid| !self.excluded_pids.contains(pid))
             .collect();
-        let listings = self.os.poll_windows_for_pids(&pids);
+        self.sync_untracked_windows_filtered(&pids, now);
+    }
+
+    /// Shared discovery/untrack body for callers that have already filtered
+    /// `excluded_pids` (such as `reconcile_new_windows_at`).
+    pub(super) fn sync_untracked_windows_filtered(&mut self, pids: &[i32], now: Instant) {
+        if !self.may_judge("discovery sweep") {
+            return;
+        }
+        let listings = self.os.poll_windows_for_pids(pids);
         // Untrack dead members first, so the discovery layouts below
         // compute targets against a tree that no longer holds them.
         self.untrack_unlisted_windows_at(&listings, now);

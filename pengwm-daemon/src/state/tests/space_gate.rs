@@ -242,3 +242,101 @@ fn detector_unavailable_fails_open_and_resyncs() {
         "the cleared gate resyncs the display it was suppressing"
     );
 }
+
+#[test]
+fn idle_desktop1_polls_space_gate_at_two_second_cadence() {
+    let (mut sm, handle) = setup_with_handle(1);
+    let t0 = std::time::Instant::now() + Duration::from_secs(10);
+    sm.refresh_space_gate(t0, true);
+    let base = handle.displays_on_first_desktop_calls();
+
+    // 100 ms, 1 s, and 1999 ms later on Desktop 1: throttled.
+    sm.on_tick_at(t0 + Duration::from_millis(100));
+    sm.on_tick_at(t0 + Duration::from_secs(1));
+    sm.on_tick_at(t0 + Duration::from_millis(1999));
+    assert_eq!(handle.displays_on_first_desktop_calls(), base);
+
+    // At 2 s, the idle poll fires.
+    sm.on_tick_at(t0 + Duration::from_secs(2));
+    assert_eq!(handle.displays_on_first_desktop_calls(), base + 1);
+}
+
+#[test]
+fn entering_limbo_switches_immediately_to_100ms_polling() {
+    let (mut sm, handle) = setup_with_handle(1);
+    let t0 = std::time::Instant::now() + Duration::from_secs(10);
+    sm.refresh_space_gate(t0, true);
+
+    // Idle Desktop 1 stays at 2 s; when the 2 s poll sees Desktop 2, the gate
+    // enters limbo and switches immediately to 100 ms polling.
+    handle.set_first_desktop(1, false);
+    let t_enter = t0 + Duration::from_secs(2);
+    sm.on_tick_at(t_enter);
+    assert!(!sm.display_may_act(1));
+    let base = handle.displays_on_first_desktop_calls();
+
+    sm.on_tick_at(t_enter + Duration::from_millis(50));
+    assert_eq!(handle.displays_on_first_desktop_calls(), base);
+
+    sm.on_tick_at(t_enter + Duration::from_millis(100));
+    assert_eq!(handle.displays_on_first_desktop_calls(), base + 1);
+}
+
+#[test]
+fn active_space_did_change_arms_100ms_polling_for_1s_then_reverts_to_2s() {
+    let (mut sm, handle) = setup_with_handle(1);
+    let t0 = std::time::Instant::now() + Duration::from_secs(10);
+    sm.on_space_changed_at(t0);
+    let after_notify = handle.displays_on_first_desktop_calls();
+
+    // Within 1 s settle window: polls every 100 ms even on Desktop 1.
+    for step in 1..=9 {
+        let t = t0 + Duration::from_millis(step * 100);
+        sm.on_tick_at(t);
+        assert_eq!(
+            handle.displays_on_first_desktop_calls(),
+            after_notify + step as usize,
+            "expected 100 ms poll at +{}ms during settle window",
+            step * 100
+        );
+    }
+
+    // At +1000 ms (settle window elapsed), last poll was at +900 ms: reverts to 2 s.
+    let after_settle = handle.displays_on_first_desktop_calls();
+    sm.on_tick_at(t0 + Duration::from_secs(1));
+    sm.on_tick_at(t0 + Duration::from_millis(2899));
+    assert_eq!(
+        handle.displays_on_first_desktop_calls(),
+        after_settle,
+        "must revert to 2 s idle cadence once settle window expires"
+    );
+
+    sm.on_tick_at(t0 + Duration::from_millis(2900));
+    assert_eq!(handle.displays_on_first_desktop_calls(), after_settle + 1);
+}
+
+#[test]
+fn command_entry_forces_refresh_bypassing_two_second_throttle() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let focused = sm.workspaces[0].focused_window_id();
+
+    let t0 = std::time::Instant::now() + Duration::from_secs(10);
+    sm.refresh_space_gate(t0, true);
+    let base = handle.displays_on_first_desktop_calls();
+
+    // Well inside the 2 s idle throttle, a command forces a fresh poll and
+    // sees the display switched to Desktop 2.
+    handle.set_first_desktop(1, false);
+    sm.on_command_at(
+        Command::Focus {
+            direction: Direction::Left,
+        },
+        None,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(handle.displays_on_first_desktop_calls(), base + 1);
+    assert!(!sm.display_may_act(1));
+    assert_eq!(sm.workspaces[0].focused_window_id(), focused);
+}

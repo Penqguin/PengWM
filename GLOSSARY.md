@@ -45,8 +45,11 @@ comes from the design skill, not this file.
   the first user desktop, which PengWM manages, and later user desktops,
   where it preserves window membership but pauses management actions. Owned
   privately by `SpaceGate` in `state::space_gate` (limbo displays,
-  deferred hides, 100 ms poll throttle, fail-open recovery), with all hide
-  actuation executing through unified `hide_windows_for_workspace`.
+  deferred hides, two-tier poll throttle — 100 ms while in limbo or within
+  the 1 s post-`ActiveSpaceDidChange` settle window, 2 s idle safety-net on
+  Desktop 1 — plus immediate notification/command refresh and fail-open
+  recovery), with all hide actuation executing through unified
+  `hide_windows_for_workspace`.
 
 - **Routing verdict** — The store's durable answer to "what is this window
   to me": `Tiled`, `Popup`, or `Untracked`. Recorded once at routing in

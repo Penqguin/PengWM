@@ -156,10 +156,57 @@ fn on_window_created_element_followed_by_poll_makes_zero_duplicate_ax_calls() {
         [DaemonEvent::WindowCreated(100, 42)]
     ));
 
-    // Subsequent 2s poll hits the same window: zero duplicate add calls.
+    // Subsequent 2s poll hits the same window: keeps existing element and
+    // makes zero duplicate add calls.
     core.observe_window(100, FakeElement(11), 42, WindowClass::Standard);
     assert_eq!(backend.state().add_calls.len(), 4);
-    assert_eq!(core.cached_element(100), Some((FakeElement(11), 42)));
+    assert_eq!(core.cached_element(100), Some((FakeElement(10), 42)));
+}
+
+#[test]
+fn observe_window_keeps_cached_element_on_same_pid_poll_and_replaces_on_pid_change_or_fresh() {
+    let (core, backend, _events) = make_test_core();
+    core.attach_app(42);
+    core.attach_app(77);
+
+    // Retryable failure on Moved so enrollment stays unsettled initially.
+    backend
+        .state_mut()
+        .add_results
+        .entry((1, 10, kAXWindowMovedNotification))
+        .or_default()
+        .push_back(AddNotificationOutcome::Retryable(kAXErrorCannotComplete));
+
+    core.observe_window(100, FakeElement(10), 42, WindowClass::Dialog);
+    assert_eq!(core.cached_element(100), Some((FakeElement(10), 42)));
+    assert_eq!(backend.state().add_calls.len(), 4);
+
+    // Same (window_id, pid) poll keeps existing FakeElement(10) and retries
+    // unsettled Moved notification using the existing element (10), not (11).
+    core.observe_window(100, FakeElement(11), 42, WindowClass::Standard);
+    assert_eq!(core.cached_element(100), Some((FakeElement(10), 42)));
+    assert_eq!(core.cached_class(100), Some(WindowClass::Dialog));
+    assert_eq!(backend.state().add_calls.len(), 5);
+    assert_eq!(
+        backend.state().add_calls[4],
+        (1, 10, kAXWindowMovedNotification)
+    );
+
+    // Settled same-(window_id, pid) poll keeps element and makes zero calls.
+    core.observe_window(100, FakeElement(12), 42, WindowClass::Standard);
+    assert_eq!(core.cached_element(100), Some((FakeElement(10), 42)));
+    assert_eq!(backend.state().add_calls.len(), 5);
+
+    // Explicit observe_fresh_window replaces the cached element even for same pid.
+    core.observe_fresh_window(100, FakeElement(20), 42, WindowClass::Standard);
+    assert_eq!(core.cached_element(100), Some((FakeElement(20), 42)));
+    assert_eq!(backend.state().add_calls.len(), 9);
+
+    // PID change replaces the cached element and re-enrolls on new pid.
+    core.observe_window(100, FakeElement(30), 77, WindowClass::Floating);
+    assert_eq!(core.cached_element(100), Some((FakeElement(30), 77)));
+    assert_eq!(core.cached_class(100), Some(WindowClass::Floating));
+    assert_eq!(backend.state().add_calls.len(), 13);
 }
 
 #[test]
@@ -294,7 +341,10 @@ fn refresh_aged_at_replaces_observer_destroys_old_and_reenrolls_cached_windows()
     assert_eq!(backend.state().add_calls.len(), 8);
 
     let now = t0 + Duration::from_secs(15 * 60);
-    core.refresh_aged_at(now, Duration::from_secs(15 * 60));
+    assert_eq!(
+        core.refresh_aged_at(now, Duration::from_secs(15 * 60)),
+        vec![42]
+    );
 
     // Only pid 42 (observer 1) was aged; replaced by observer 3 and destroyed.
     assert_eq!(backend.state().destroyed_observers, vec![1]);
@@ -324,7 +374,9 @@ fn refresh_aged_at_keeps_old_observer_and_dedupe_when_rebuild_fails() {
 
     backend.state_mut().create_results.push_back(false);
     let now = t0 + Duration::from_secs(15 * 60);
-    core.refresh_aged_at(now, Duration::from_secs(15 * 60));
+    assert!(core
+        .refresh_aged_at(now, Duration::from_secs(15 * 60))
+        .is_empty());
 
     assert!(
         backend.state().destroyed_observers.is_empty(),
@@ -471,4 +523,89 @@ fn app_notification_retryable_retries_while_unsupported_stays_settled() {
         backend.state().app_add_calls.len(),
         APP_NOTIFICATIONS.len() + 1
     );
+}
+
+#[test]
+fn invalid_ui_element_on_enroll_marks_stale_so_next_poll_replaces() {
+    let (core, backend, _events) = make_test_core();
+    let t0 = Instant::now();
+    core.attach_app_at(42, t0);
+    core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+    assert_eq!(core.cached_element(100), Some((FakeElement(1), 42)));
+    assert_eq!(
+        core.cached_class_status_for_pid(100, 42),
+        Some((WindowClass::Standard, false))
+    );
+
+    // During 15-minute aged renewal, the old cached element fails with
+    // kAXErrorInvalidUIElement on observer #2.
+    backend
+        .state_mut()
+        .add_results
+        .entry((2, 1, kAXUIElementDestroyedNotification))
+        .or_default()
+        .push_back(AddNotificationOutcome::Retryable(kAXErrorInvalidUIElement));
+    core.refresh_aged_at(
+        t0 + Duration::from_secs(15 * 60),
+        Duration::from_secs(15 * 60),
+    );
+
+    assert_eq!(
+        core.cached_class_status_for_pid(100, 42),
+        Some((WindowClass::Standard, true)),
+        "kAXErrorInvalidUIElement must mark the cached element stale"
+    );
+
+    // The next 2 s poll sees stale == true and replaces FakeElement(1) with
+    // FakeElement(2), clearing prior observer records and re-enrolling all 4.
+    let calls_before = backend.state().add_calls.len();
+    core.observe_window(100, FakeElement(2), 42, WindowClass::Dialog);
+    assert_eq!(core.cached_element(100), Some((FakeElement(2), 42)));
+    assert_eq!(
+        core.cached_class_status_for_pid(100, 42),
+        Some((WindowClass::Standard, false)),
+        "stale replacement preserves first-classification-wins class and clears stale"
+    );
+    let new_calls = &backend.state().add_calls[calls_before..];
+    assert_eq!(new_calls.len(), WINDOW_NOTIFICATIONS.len());
+    assert!(new_calls
+        .iter()
+        .all(|&(obs, elem, _)| obs == 2 && elem == 2));
+}
+
+#[test]
+fn refresh_aged_skips_stale_elements_until_next_poll_replaces_them() {
+    let (core, backend, _events) = make_test_core();
+    let t0 = Instant::now();
+    core.attach_app_at(42, t0);
+    core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
+
+    // Wake resync re-attaches observer #2 and marks FakeElement(1) stale.
+    let t1 = t0 + Duration::from_secs(60);
+    core.attach_app_at(42, t1);
+    assert_eq!(
+        core.cached_class_status_for_pid(100, 42),
+        Some((WindowClass::Standard, true))
+    );
+
+    // Aged observer renewal creates observer #3 but must NOT re-enroll the
+    // known-stale FakeElement(1).
+    let calls_before = backend.state().add_calls.len();
+    core.refresh_aged_at(
+        t1 + Duration::from_secs(15 * 60),
+        Duration::from_secs(15 * 60),
+    );
+    assert_eq!(
+        backend.state().add_calls.len(),
+        calls_before,
+        "refresh_aged_at must skip stale cached elements"
+    );
+
+    // Next poll supplies fresh FakeElement(2) and enrolls all 4 notifications on observer #3.
+    core.observe_window(100, FakeElement(2), 42, WindowClass::Standard);
+    let new_calls = &backend.state().add_calls[calls_before..];
+    assert_eq!(new_calls.len(), WINDOW_NOTIFICATIONS.len());
+    assert!(new_calls
+        .iter()
+        .all(|&(obs, elem, _)| obs == 3 && elem == 2));
 }

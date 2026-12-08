@@ -38,6 +38,7 @@ pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuar
         // notification center, NOT the default notification center.
         let ws = NSWorkspace::sharedWorkspace();
         let center = ws.notificationCenter();
+        let default_center = NSNotificationCenter::defaultCenter();
         let tx = Arc::new(event_tx);
 
         let observers = unsafe {
@@ -83,7 +84,21 @@ pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuar
                 ),
                 (
                     center.clone(),
-                    add_space_observer(&center, tx, NSWorkspaceActiveSpaceDidChangeNotification),
+                    add_space_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceActiveSpaceDidChangeNotification,
+                    ),
+                ),
+                // AppKit screen parameter changes (menu-bar auto-hide, Dock resize)
+                // are posted on the default notification center.
+                (
+                    default_center.clone(),
+                    add_display_reconfigured_observer(
+                        &default_center,
+                        tx,
+                        NSApplicationDidChangeScreenParametersNotification,
+                    ),
                 ),
             ]
         };
@@ -93,10 +108,11 @@ pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuar
 }
 
 use objc2_app_kit::{
-    NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+    NSApplicationDidChangeScreenParametersNotification, NSRunningApplication, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 
 pub fn running_app_pids() -> Vec<i32> {
@@ -213,6 +229,24 @@ fn add_space_observer(
         if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
             crate::ui::wake_main_loop();
         }
+    });
+
+    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
+}
+
+/// Screen parameter changes (menu-bar auto-hide toggles, Dock changes) force
+/// an `NSScreen` top-inset refresh in UI mode without conflicting with `hud`.
+fn add_display_reconfigured_observer(
+    center: &NSNotificationCenter,
+    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
+    name: &NSString,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        objc2::rc::autoreleasepool(|_pool| {
+            if tx.try_send(DaemonEvent::DisplayReconfigured).is_ok() {
+                crate::ui::wake_main_loop();
+            }
+        });
     });
 
     unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }

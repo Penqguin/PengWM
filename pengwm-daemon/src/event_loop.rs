@@ -40,6 +40,9 @@ pub enum DaemonEvent {
     MonitorAdded(u32),
     MonitorRemoved(u32),
     MonitorResized(u32),
+    /// AppKit screen parameters changed (e.g. menu-bar auto-hide toggle):
+    /// forces a full `NSScreen` top-inset refresh.
+    DisplayReconfigured,
 
     /// Machine woke from sleep: AX refs are stale, display geometry may have
     /// changed, observers may be dead. `StateManager` resyncs everything.
@@ -240,6 +243,7 @@ impl EventLoop {
             DaemonEvent::MonitorAdded(id) => self.state.on_monitor_added(id),
             DaemonEvent::MonitorRemoved(id) => self.state.on_monitor_removed(id),
             DaemonEvent::MonitorResized(id) => self.state.on_monitor_resized(id),
+            DaemonEvent::DisplayReconfigured => self.state.on_display_reconfigured(),
             DaemonEvent::SystemWoke => self.state.on_system_woke(),
             DaemonEvent::SpaceChanged => self.state.on_space_changed(),
             DaemonEvent::Command(cmd, rtx) => self.state.on_command(cmd, rtx),

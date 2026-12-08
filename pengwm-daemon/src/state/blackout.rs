@@ -33,6 +33,7 @@ struct WakeProbe {
 
 enum TopologyHealMode {
     Incremental,
+    Force,
     WakeCommit,
 }
 
@@ -155,8 +156,16 @@ impl StateManager {
     /// workspaces. Returns workspaces to re-layout when changes occurred (or
     /// always on wake commit).
     fn heal_topology(&mut self, mode: TopologyHealMode, now: Instant) -> Option<Vec<usize>> {
+        let displays = match mode {
+            TopologyHealMode::Incremental => self.os.sync_displays(),
+            TopologyHealMode::Force | TopologyHealMode::WakeCommit => self.os.refresh_displays(),
+        };
+        if !matches!(mode, TopologyHealMode::WakeCommit)
+            && self.displays.is_in_sync(&self.workspaces, &displays)
+        {
+            return None;
+        }
         let previous: Vec<_> = self.workspaces.iter().map(|ws| ws.monitor_id).collect();
-        let displays = self.os.refresh_displays();
         let primary = self.os.primary_display_id();
         let mut sync = self.displays.sync(&mut self.workspaces, &displays, primary);
         if let Some(target) = self.relocate_detached_overflow(&previous, &displays, primary) {
@@ -164,12 +173,12 @@ impl StateManager {
                 sync.relayout.push(target);
             }
         }
-        if matches!(mode, TopologyHealMode::Incremental) && sync.is_noop() {
+        if !matches!(mode, TopologyHealMode::WakeCommit) && sync.is_noop() {
             return None;
         }
         self.retain_workspace_pills();
         match mode {
-            TopologyHealMode::Incremental => {
+            TopologyHealMode::Incremental | TopologyHealMode::Force => {
                 log::info!(
                     "topology changed: shown {:?}, hidden {:?}, re-parked {:?}, re-laid {:?} — incremental heal",
                     sync.shown,
@@ -194,16 +203,24 @@ impl StateManager {
         Some(sync.relayout)
     }
 
-    /// Incremental topology heal for monitor events and tick polling.
+    /// Incremental topology heal for the 2 s tick poll (gated by C-level display snapshots).
     pub fn run_topology_sync(&mut self) {
         self.run_topology_sync_at(Instant::now());
     }
 
     pub(super) fn run_topology_sync_at(&mut self, now: Instant) {
+        self.run_topology_sync_with_mode(TopologyHealMode::Incremental, now);
+    }
+
+    fn run_topology_sync_forced(&mut self) {
+        self.run_topology_sync_with_mode(TopologyHealMode::Force, Instant::now());
+    }
+
+    fn run_topology_sync_with_mode(&mut self, mode: TopologyHealMode, now: Instant) {
         if !self.may_judge("topology sync") {
             return;
         }
-        let Some(relayout) = self.heal_topology(TopologyHealMode::Incremental, now) else {
+        let Some(relayout) = self.heal_topology(mode, now) else {
             return;
         };
         for idx in relayout {
@@ -215,15 +232,19 @@ impl StateManager {
     }
 
     pub fn on_monitor_added(&mut self, _display_id: u32) {
-        self.run_topology_sync();
+        self.run_topology_sync_forced();
     }
 
     pub fn on_monitor_removed(&mut self, _display_id: u32) {
-        self.run_topology_sync();
+        self.run_topology_sync_forced();
     }
 
     pub fn on_monitor_resized(&mut self, _display_id: u32) {
-        self.run_topology_sync();
+        self.run_topology_sync_forced();
+    }
+
+    pub fn on_display_reconfigured(&mut self) {
+        self.run_topology_sync_forced();
     }
 
     fn try_wake_resync(&mut self, force: bool, now: Instant) -> bool {
@@ -247,8 +268,10 @@ impl StateManager {
         self.wake.commit(now);
 
         log::info!("System woke — resyncing windows and displays");
+        self.refresh_space_gate(now, true);
         let _ = self.heal_topology(TopologyHealMode::WakeCommit, now);
         self.last_window_sweep = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        self.last_full_pid_discovery = now;
         self.refresh_os_focus_baseline();
         self.discover_listed_windows(polled, "wake resync");
 

@@ -399,6 +399,50 @@ impl DisplaySet {
         self.sync_with(workspaces, infos, primary)
     }
 
+    /// True when `self.active` and `workspaces` already match `infos` in both
+    /// display IDs and monitor geometries, so `sync_with` would be a no-op.
+    /// Zero heap allocations.
+    pub fn is_in_sync(&self, workspaces: &[Workspace], infos: &[DisplayInfo]) -> bool {
+        if workspaces.is_empty() || infos.is_empty() {
+            return true;
+        }
+        if self
+            .active
+            .keys()
+            .any(|id| !infos.iter().any(|d| d.id == *id))
+        {
+            return false;
+        }
+        if workspaces
+            .iter()
+            .any(|ws| !infos.iter().any(|d| d.id == ws.monitor_id))
+        {
+            return false;
+        }
+        let has_unseated_live = infos.iter().any(|info| !self.active.contains_key(&info.id));
+        if has_unseated_live {
+            let has_owned_unseated = infos.iter().any(|info| {
+                !self.active.contains_key(&info.id)
+                    && workspaces.iter().any(|ws| ws.monitor_id == info.id)
+            });
+            let has_hidden_ws =
+                (0..workspaces.len()).any(|i| !self.active.values().any(|&v| v == i));
+            if has_owned_unseated || has_hidden_ws {
+                return false;
+            }
+        }
+        for info in infos {
+            for ws in workspaces {
+                if ws.monitor_id == info.id
+                    && (ws.monitor_origin() != info.origin || ws.monitor_size() != info.size)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The pure planner behind `sync`, driven by an already-retrieved display
     /// snapshot. `bootstrap::assemble` (no `OsAdapter` in scope) feeds this
     /// its query result; tests drive the same math with mock values.
@@ -408,32 +452,46 @@ impl DisplaySet {
         infos: &[DisplayInfo],
         primary_id: u32,
     ) -> TopologySync {
-        if workspaces.is_empty() || infos.is_empty() {
+        if self.is_in_sync(workspaces, infos) {
             return TopologySync::empty();
         }
-        let live: std::collections::HashSet<u32> = infos.iter().map(|d| d.id).collect();
-        let was_visible: std::collections::HashSet<usize> = self.active.values().copied().collect();
+
+        let mut was_inline = [0usize; 16];
+        let mut was_len = 0usize;
+        let mut was_overflow: Vec<usize> = Vec::new();
+        for &idx in self.active.values() {
+            if was_inline[..was_len].contains(&idx) || was_overflow.contains(&idx) {
+                continue;
+            }
+            if was_len < was_inline.len() {
+                was_inline[was_len] = idx;
+                was_len += 1;
+            } else {
+                was_overflow.push(idx);
+            }
+        }
+
         let mut changed = false;
         let mut shown: Vec<usize> = Vec::new();
-        let mut geometry_changed: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut geometry_changed: Vec<usize> = Vec::new();
 
         // 1. Purge dead seats: a display that vanished in reality cannot keep
         //    a visible-workspace claim.
-        let dead: Vec<u32> = self
-            .active
-            .keys()
-            .copied()
-            .filter(|id| !live.contains(id))
-            .collect();
-        for id in &dead {
-            self.active.remove(id);
-            changed = true;
-            // Focus follows a seat that died: answer switches ("here") on a
-            // surviving output instead of an id the adapter can never return.
-            if self.focused_output == Some(*id) {
-                self.focused_output = Some(primary_id);
+        let mut dead_focused = false;
+        self.active.retain(|id, _| {
+            let keep = infos.iter().any(|d| d.id == *id);
+            if !keep {
+                changed = true;
+                // Focus follows a seat that died: answer switches ("here") on a
+                // surviving output instead of an id the adapter can never return.
+                if self.focused_output == Some(*id) {
+                    dead_focused = true;
+                }
             }
+            keep
+        });
+        if dead_focused {
+            self.focused_output = Some(primary_id);
         }
 
         // 2. Orphans → primary. A workspace whose display is gone must not
@@ -442,7 +500,7 @@ impl DisplaySet {
         //    id write is deliberate: primary's current geometry is unknown
         //    here, and the geometry-heal pass that follows reads it.
         for ws in workspaces.iter_mut() {
-            if !live.contains(&ws.monitor_id) {
+            if !infos.iter().any(|d| d.id == ws.monitor_id) {
                 ws.monitor_id = primary_id;
                 changed = true;
             }
@@ -461,15 +519,13 @@ impl DisplaySet {
                 self.active.insert(info.id, idx);
                 shown.push(idx);
                 changed = true;
-            } else {
-                let visible_now: std::collections::HashSet<usize> =
-                    self.active.values().copied().collect();
-                if let Some(idx) = (0..workspaces.len()).find(|i| !visible_now.contains(i)) {
-                    workspaces[idx].reseat(info.id, info.origin, info.size);
-                    self.active.insert(info.id, idx);
-                    shown.push(idx);
-                    changed = true;
-                }
+            } else if let Some(idx) =
+                (0..workspaces.len()).find(|i| !self.active.values().any(|v| v == i))
+            {
+                workspaces[idx].reseat(info.id, info.origin, info.size);
+                self.active.insert(info.id, idx);
+                shown.push(idx);
+                changed = true;
             }
         }
 
@@ -482,29 +538,36 @@ impl DisplaySet {
                     && (ws.monitor_origin() != info.origin || ws.monitor_size() != info.size)
                 {
                     ws.update_monitor_geometry(info.origin, info.size);
-                    geometry_changed.insert(i);
+                    if !geometry_changed.contains(&i) {
+                        geometry_changed.push(i);
+                    }
                     changed = true;
                 }
             }
         }
 
+        if !changed {
+            return TopologySync::empty();
+        }
+
         // 5. Broadcast the membership changes the pass made.
-        let now_visible: std::collections::HashSet<usize> = self.active.values().copied().collect();
-        let hidden = was_visible
+        let is_now_visible = |idx: usize| self.active.values().any(|&v| v == idx);
+        let hidden = was_inline[..was_len]
             .iter()
+            .chain(was_overflow.iter())
             .copied()
-            .filter(|idx| !now_visible.contains(idx))
+            .filter(|&idx| !is_now_visible(idx))
             .collect();
         let repark = geometry_changed
-            .iter()
-            .copied()
-            .filter(|idx| !now_visible.contains(idx))
+            .into_iter()
+            .filter(|&idx| !is_now_visible(idx))
             .collect();
-        let relayout = if changed {
-            now_visible.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
+        let mut relayout = Vec::new();
+        for &idx in self.active.values() {
+            if !relayout.contains(&idx) {
+                relayout.push(idx);
+            }
+        }
         TopologySync {
             shown,
             hidden,

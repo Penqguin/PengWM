@@ -25,9 +25,9 @@ use pengwm_core::tree::WindowId;
 /// its own out-of-set constants.
 const AX_FULLSCREEN_ATTRIBUTE: &str = "AXFullScreen";
 
-/// How long a memoized identity stays authoritative without re-asking.
-/// App identity (bundle id, display name) never changes while a process
-/// lives, so this is purely the pid-reuse backstop on top of the
+/// How long a positive memoized identity stays authoritative without
+/// re-asking. App identity (bundle id, display name) never changes while a
+/// process lives, so this is purely the pid-reuse backstop on top of the
 /// snapshot-driven GC, which is the correctness path.
 const IDENTITY_TTL: Duration = Duration::from_secs(60);
 
@@ -36,6 +36,27 @@ const IDENTITY_TTL: Duration = Duration::from_secs(60);
 /// apps while preventing repeated `NSRunningApplication` lookups for non-AppKit
 /// processes.
 const IDENTITY_NEG_TTL: Duration = Duration::from_secs(10);
+
+/// Fallback interval for re-reading `NSScreen::screens()` top insets when
+/// CoreGraphics display IDs and bounds have not changed (covers Headless mode
+/// where `NSApplicationDidChangeScreenParametersNotification` may not fire).
+const DISPLAY_INSET_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+struct DisplayCache {
+    resolved: Option<Vec<DisplayInfo>>,
+    last_cg: Vec<cg_display::CgDisplaySnapshot>,
+    last_inset_refresh: Option<Instant>,
+}
+
+impl DisplayCache {
+    fn new() -> Self {
+        Self {
+            resolved: None,
+            last_cg: Vec::new(),
+            last_inset_refresh: None,
+        }
+    }
+}
 
 pub struct MacOsAdapter {
     observation: WindowObservation,
@@ -48,9 +69,8 @@ pub struct MacOsAdapter {
     pid_resources: RefCell<HashMap<i32, PidResources>>,
     /// Per-adapter display geometry and confirmed top-band state (no globals).
     display_geometry: RefCell<cg_display::DisplayGeometryTracker>,
-    /// Memoized display geometry (`active_displays()`), invalidated on topology
-    /// refresh and top-band geometry changes.
-    cached_displays: RefCell<Option<Vec<DisplayInfo>>>,
+    /// Memoized display geometry + C-level snapshot gate for 2 s periodic syncs.
+    display_cache: RefCell<DisplayCache>,
 }
 
 #[derive(Clone)]
@@ -96,7 +116,7 @@ impl MacOsAdapter {
             observation: WindowObservation::new(callback),
             pid_resources: RefCell::new(HashMap::new()),
             display_geometry: RefCell::new(cg_display::DisplayGeometryTracker::new()),
-            cached_displays: RefCell::new(None),
+            display_cache: RefCell::new(DisplayCache::new()),
         }
     }
 
@@ -151,7 +171,7 @@ impl MacOsAdapter {
 
     /// Resolve missing pids into `resources`. Small miss sets (`<= 4`) query
     /// `NSRunningApplication::runningApplicationWithProcessIdentifier`
-    /// directly and prune expired identities; larger batches run one
+    /// directly and prune expired negative identities; larger batches run one
     /// `runningApplications` scan, GC vanished positive pids against the live
     /// snapshot, and prune expired identities.
     fn resolve_missing_identities_with(
@@ -236,6 +256,35 @@ impl MacOsAdapter {
             .collect()
     }
 
+    fn app_identity_with(
+        &self,
+        pid: i32,
+        now: Instant,
+        fetch_small: impl FnOnce(&[i32]) -> Vec<(i32, AppIdentity)>,
+        fetch_all: impl FnOnce() -> HashMap<i32, AppIdentity>,
+    ) -> AppIdentity {
+        let mut resources = self.pid_resources.borrow_mut();
+        if let Some(cached) = resources
+            .get(&pid)
+            .and_then(|entry| entry.identity.as_ref())
+            .filter(|cached| cached.is_fresh(now))
+        {
+            return cached.identity.clone();
+        }
+        Self::resolve_missing_identities_with(
+            &mut resources,
+            std::slice::from_ref(&pid),
+            now,
+            fetch_small,
+            fetch_all,
+        );
+        resources
+            .get(&pid)
+            .and_then(|entry| entry.identity.as_ref())
+            .map(|cached| cached.identity.clone())
+            .unwrap_or_default()
+    }
+
     fn resolved_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
         self.resolved_identities_with(
             pids,
@@ -254,12 +303,20 @@ impl MacOsAdapter {
         unsafe { ax_element::windows_for_app_element(app.ptr()) }
     }
 
+    fn windows_for_pid_memoized_raw(
+        &self,
+        pid: i32,
+    ) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
+        let app = self.app_element_for(pid)?;
+        unsafe { ax_element::windows_for_app_element_raw(app.ptr()) }
+    }
+
     /// Search for a fresh AXUIElementRef for `window_id` by re-querying the app.
     /// Returns the owned fresh element (`CFRef`, +1); every non-matching and
     /// duplicate-matching candidate it drops itself — the duplicate-window-id
     /// overwrite that used to leak one ref is fixed by construction.
     fn refresh_element(&self, window_id: WindowId, pid: i32) -> Option<CFRef<AXUIElementRef>> {
-        let windows = self.windows_for_pid_memoized(pid);
+        let windows = self.windows_for_pid_memoized_raw(pid);
         // No answer is the same as no match: the caller's stale-ref
         // handling owns what happens next.
         let mut result = None;
@@ -270,6 +327,9 @@ impl MacOsAdapter {
                 result = Some(elem);
             }
             // Non-matches fall out of scope here: dropped, released.
+        }
+        if let Some(ref elem) = result {
+            unsafe { ax_element::apply_messaging_timeout(elem.ptr()) };
         }
         result
     }
@@ -295,8 +355,12 @@ impl MacOsAdapter {
             // notifications on the fresh element.
             self.observation
                 .replace_window_element(window_id, pid, new_elem.clone(), || {
+                    let classified = unsafe { ax_element::classify(new_elem.ptr()) };
+                    if !classified.is_manageable() {
+                        return classified;
+                    }
                     WindowClass::apply_level_gate(
-                        unsafe { ax_element::classify(new_elem.ptr()) },
+                        classified,
                         cg_window_level::window_level(window_id),
                     )
                 });
@@ -352,7 +416,7 @@ impl MacOsAdapter {
     /// element and its pid, and caches it.
     fn discover_window(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
         for pid in ns_workspace::running_app_pids() {
-            let windows = self.windows_for_pid_memoized(pid);
+            let windows = self.windows_for_pid_memoized_raw(pid);
             let mut found: Option<CFRef<AXUIElementRef>> = None;
             for (elem, wid) in windows.unwrap_or_default() {
                 if wid == window_id {
@@ -362,6 +426,7 @@ impl MacOsAdapter {
             }
             if let Some(elem) = found {
                 log::debug!("discover_window hit {} pid {}", window_id, pid);
+                unsafe { ax_element::apply_messaging_timeout(elem.ptr()) };
                 // Discovery saw the window but not its class; preserve any
                 // cached class (first-classification-wins) or classify through
                 // the ADR-0002 level gate, then cache + enroll all 4
@@ -370,10 +435,15 @@ impl MacOsAdapter {
                     .observation
                     .cached_class_for_pid(window_id, pid)
                     .unwrap_or_else(|| {
-                        WindowClass::apply_level_gate(
-                            unsafe { ax_element::classify(elem.ptr()) },
-                            cg_window_level::window_level(window_id),
-                        )
+                        let classified = unsafe { ax_element::classify(elem.ptr()) };
+                        if classified.is_manageable() {
+                            WindowClass::apply_level_gate(
+                                classified,
+                                cg_window_level::window_level(window_id),
+                            )
+                        } else {
+                            classified
+                        }
                     });
                 self.observation
                     .observe_window(window_id, elem.clone(), pid, class);
@@ -440,7 +510,7 @@ impl WindowWriteBackend for MacOsWriteBackend<'_> {
 
     fn log_refresh_miss(&self, target: Rect) {
         if log::log_enabled!(log::Level::Debug) {
-            let listed = self.adapter.windows_for_pid_memoized(self.pid);
+            let listed = self.adapter.windows_for_pid_memoized_raw(self.pid);
             let ids: Vec<WindowId> = listed
                 .unwrap_or_default()
                 .iter()
@@ -508,29 +578,72 @@ fn log_write_diagnostics(
 impl MacOsAdapter {
     fn active_displays_with(
         &self,
-        fetch_snapshots: impl FnOnce() -> Vec<cg_display::RawDisplaySnapshot>,
+        fetch_cg: impl FnOnce() -> Vec<cg_display::CgDisplaySnapshot>,
+        fetch_insets: impl FnOnce() -> Vec<(u32, f64)>,
+        now: Instant,
     ) -> Vec<DisplayInfo> {
-        if let Some(cached) = self.cached_displays.borrow().as_ref() {
+        if let Some(cached) = self.display_cache.borrow().resolved.as_ref() {
             return cached.clone();
         }
-        self.refresh_displays_with(fetch_snapshots)
+        self.refresh_displays_with(fetch_cg, fetch_insets, now)
     }
 
     fn refresh_displays_with(
         &self,
-        fetch_snapshots: impl FnOnce() -> Vec<cg_display::RawDisplaySnapshot>,
+        fetch_cg: impl FnOnce() -> Vec<cg_display::CgDisplaySnapshot>,
+        fetch_insets: impl FnOnce() -> Vec<(u32, f64)>,
+        now: Instant,
     ) -> Vec<DisplayInfo> {
-        let snapshots = fetch_snapshots();
+        let cg = fetch_cg();
+        self.resolve_and_cache_displays(cg, fetch_insets, now)
+    }
+
+    fn sync_displays_with(
+        &self,
+        fetch_cg: impl FnOnce() -> Vec<cg_display::CgDisplaySnapshot>,
+        fetch_insets: impl FnOnce() -> Vec<(u32, f64)>,
+        now: Instant,
+    ) -> Vec<DisplayInfo> {
+        let cg = fetch_cg();
+        {
+            let cache = self.display_cache.borrow();
+            if let (Some(resolved), Some(last_refresh)) =
+                (cache.resolved.as_ref(), cache.last_inset_refresh)
+            {
+                if cache.last_cg == cg
+                    && now.saturating_duration_since(last_refresh) < DISPLAY_INSET_REFRESH_INTERVAL
+                {
+                    return resolved.clone();
+                }
+            }
+        }
+        self.resolve_and_cache_displays(cg, fetch_insets, now)
+    }
+
+    fn resolve_and_cache_displays(
+        &self,
+        cg: Vec<cg_display::CgDisplaySnapshot>,
+        fetch_insets: impl FnOnce() -> Vec<(u32, f64)>,
+        now: Instant,
+    ) -> Vec<DisplayInfo> {
+        let insets = if cg.is_empty() {
+            Vec::new()
+        } else {
+            fetch_insets()
+        };
+        let snapshots = cg_display::complete_raw_snapshots(&cg, &insets);
         let resolved = self.display_geometry.borrow_mut().resolve(&snapshots);
-        let mut cache = self.cached_displays.borrow_mut();
-        let ids_changed = cache.as_ref().is_none_or(|prev| {
+        let mut cache = self.display_cache.borrow_mut();
+        let ids_changed = cache.resolved.as_ref().is_none_or(|prev| {
             prev.len() != resolved.len()
                 || prev.iter().zip(resolved.iter()).any(|(a, b)| a.id != b.id)
         });
         if ids_changed {
             crate::macos::spaces::invalidate_uuid_cache();
         }
-        *cache = Some(resolved.clone());
+        cache.resolved = Some(resolved.clone());
+        cache.last_cg = cg;
+        cache.last_inset_refresh = Some(now);
         resolved
     }
 
@@ -542,16 +655,22 @@ impl MacOsAdapter {
     /// Unmanageable classes (sheets, unknowns) are filtered here — never
     /// cached, never listed.
     fn poll_one_pid(&self, pid: i32, levels: &mut Option<HashMap<WindowId, i32>>) -> WindowListing {
-        let Some(windows) = self.windows_for_pid_memoized(pid) else {
+        let Some(windows) = self.windows_for_pid_memoized_raw(pid) else {
             // AX errored or the app element would not answer: the blackout
             // signature, not death evidence.
             return WindowListing::NoAnswer;
         };
         let mut result = Vec::new();
         for (element, window_id) in windows {
-            let class = match self.observation.cached_class_for_pid(window_id, pid) {
-                Some(cached) => cached,
+            let class = match self.observation.cached_class_status_for_pid(window_id, pid) {
+                Some((cached, stale)) => {
+                    if stale {
+                        unsafe { ax_element::apply_messaging_timeout(element.ptr()) };
+                    }
+                    cached
+                }
                 None => {
+                    unsafe { ax_element::apply_messaging_timeout(element.ptr()) };
                     let gated = resolve_uncached_class(
                         window_id,
                         levels,
@@ -592,6 +711,9 @@ fn resolve_uncached_class(
     classify_fresh: impl FnOnce() -> WindowClass,
 ) -> WindowClass {
     let lowered = classify_fresh();
+    if !lowered.is_manageable() {
+        return lowered;
+    }
     let levels_map = levels.get_or_insert_with(fetch_levels);
     WindowClass::apply_level_gate(lowered, levels_map.get(&window_id).copied())
 }
@@ -643,11 +765,27 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn active_displays(&self) -> Vec<DisplayInfo> {
-        self.active_displays_with(cg_display::raw_display_snapshots)
+        self.active_displays_with(
+            cg_display::cg_display_snapshots,
+            ns_workspace::screen_top_insets,
+            Instant::now(),
+        )
+    }
+
+    fn sync_displays(&self) -> Vec<DisplayInfo> {
+        self.sync_displays_with(
+            cg_display::cg_display_snapshots,
+            ns_workspace::screen_top_insets,
+            Instant::now(),
+        )
     }
 
     fn refresh_displays(&self) -> Vec<DisplayInfo> {
-        self.refresh_displays_with(cg_display::raw_display_snapshots)
+        self.refresh_displays_with(
+            cg_display::cg_display_snapshots,
+            ns_workspace::screen_top_insets,
+            Instant::now(),
+        )
     }
 
     fn primary_display_id(&self) -> u32 {
@@ -729,7 +867,7 @@ impl OsAdapter for MacOsAdapter {
                 };
                 drop(tracker);
                 if geometry_changed {
-                    self.cached_displays.borrow_mut().take();
+                    self.display_cache.borrow_mut().resolved = None;
                 }
             }
         }
@@ -844,11 +982,7 @@ impl OsAdapter for MacOsAdapter {
         };
         let app = self.app_element_for(pid);
         unsafe {
-            ax_element::focus_window_with_app(
-                element.ptr(),
-                app.as_ref().map(|elem| elem.ptr()),
-                pid,
-            )
+            ax_element::focus_window_with_app(element.ptr(), app.as_ref().map(CFRef::ptr), pid)
         };
     }
 
@@ -933,7 +1067,7 @@ impl OsAdapter for MacOsAdapter {
     /// windows; this releases what the observer cached beyond that set.
     fn forget_pid(&self, pid: i32) -> usize {
         let evicted = self.observation.retire_pid(pid);
-        // Evict all per-pid resources (app element + identity) atomically so
+        // Both the app-element and identity entries die with the pid so
         // a relaunch never observes stale entries before TTL expiry.
         self.pid_resources.borrow_mut().remove(&pid);
         if evicted > 0 {
@@ -976,38 +1110,24 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn app_identity(&self, pid: i32) -> AppIdentity {
-        let now = Instant::now();
-        let mut resources = self.pid_resources.borrow_mut();
-        if let Some(cached) = resources
-            .get(&pid)
-            .and_then(|entry| entry.identity.as_ref())
-        {
-            if cached.is_fresh(now) {
-                return cached.identity.clone();
-            }
-        }
-        Self::resolve_missing_identities_with(
-            &mut resources,
-            std::slice::from_ref(&pid),
-            now,
+        self.app_identity_with(
+            pid,
+            Instant::now(),
             ns_workspace::app_identities_for_pids,
             ns_workspace::running_app_identities,
-        );
-        resources
-            .get(&pid)
-            .and_then(|entry| entry.identity.as_ref())
-            .map(|cached| cached.identity.clone())
-            .unwrap_or_default()
+        )
     }
 
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass> {
-        let (element, pid) = self.resolve_element(window_id)?;
+        let (element, _pid) = self.resolve_element(window_id)?;
         let classified = unsafe { ax_element::classify(element.ptr()) };
+        if !classified.is_manageable() {
+            return Some(classified);
+        }
         let gated = WindowClass::apply_level_gate(
             classified,
             crate::macos::cg_window_level::window_level(window_id),
         );
-        let _ = pid;
         Some(gated)
     }
 
@@ -1018,8 +1138,8 @@ impl OsAdapter for MacOsAdapter {
 
 impl AdapterObserverRegistry for MacOsAdapter {
     fn attach_observer(&mut self, pid: i32) {
-        self.invalidate_app_element(pid);
         self.observation.attach_app(pid);
+        self.invalidate_app_element(pid);
     }
 
     fn ensure_observer(&mut self, pid: i32) {

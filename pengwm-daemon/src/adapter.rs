@@ -256,8 +256,14 @@ pub trait OsAdapter: ObserverRegistry {
     }
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
     fn active_displays(&self) -> Vec<DisplayInfo>;
+    /// Periodic topology-sync display query: adapters may skip expensive
+    /// AppKit `NSScreen` inset reads when cheap C-level display IDs/bounds
+    /// match and the fallback refresh interval has not elapsed.
+    fn sync_displays(&self) -> Vec<DisplayInfo> {
+        self.refresh_displays()
+    }
     /// Force-refresh display geometry from the OS (invalidating any cached
-    /// snapshot). Used by the 2 s topology sweep, hotplug, and wake recovery.
+    /// snapshot). Used by hotplug, `DisplayReconfigured`, and wake recovery.
     fn refresh_displays(&self) -> Vec<DisplayInfo> {
         self.active_displays()
     }
