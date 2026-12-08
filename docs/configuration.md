@@ -1,49 +1,52 @@
 # Configuration
 
-PengWM looks for `~/.config/pengwm/config.toml` (or
-`$XDG_CONFIG_HOME/pengwm/config.toml`). The file is watched at runtime — changes
-apply on save (or via `pengwm reload-config`).
+Create `~/.config/pengwm/config.toml` to customize PengWM. If you set
+`XDG_CONFIG_HOME`, use `$XDG_CONFIG_HOME/pengwm/config.toml` instead.
+PengWM uses defaults for omitted settings and watches the file for changes.
+Run `pengwm reload-config` to reload explicitly.
+
+| To change | Go to |
+| --- | --- |
+| Gaps, tile limit, or focus on switch | [Settings](#settings) |
+| Workspace names, app routing, or saved layouts | [Workspaces](#workspaces) · [Session](#session) |
+| Menubar, workspace pills, or headless mode | [Menubar & Headless Mode](#menubar--headless-mode) |
+| Fullscreen, dialogs, or floating apps | [Windows](#windows) |
+| Shortcuts or the prefix key | [Keybindings](#keybindings) |
 
 ## Settings
 
 | Key                    | Type   | Default | Description                               |
 | ---------------------- | ------ | ------- | ----------------------------------------- |
-| `gap_outer`            | int    | `10`    | Pixels between windows and screen edge    |
-| `gap_inner`            | int    | `5`     | Pixels between adjacent windows           |
-| `max_tiles`            | int    | `4`     | Maximum tiled windows per workspace, with excess windows displayed as overlays |
+| `gap_outer`            | int    | `10`    | Points between windows and the screen edge |
+| `gap_inner`            | int    | `5`     | Points between adjacent windows |
+| `max_tiles`            | int    | `4`     | Maximum tiled windows per workspace, with excess windows displayed as overlays (minimum `1`) |
 | `restricted_apps`      | list   | `[]`    | Bundle ids of apps whose windows always pop out as centered overlays — never tiled (see [Popups](#popups)) |
 | `restore_last_session` | bool   | `true`  | Restore last session (workspace layout/focus) from `~/.local/share/pengwm/state.toml` on startup — new windows still route by config, then the active workspace |
+| `focus_first_on_switch` | bool | `false` | Focus the first tile by position on each workspace switch. By default, focus returns to the workspace's last focused window. |
 | `main_ratio`           | float  | `0.6`   | Share of the split the first window takes in the `main-horizontal` / `main-vertical` presets (clamped to 0.2–0.8) |
 | `prefix`               | string | `"alt-space"` | Chord that arms the tmux-style prefix window, e.g. `"ctrl-b"` |
 | `prefix_timeout_ms`    | int    | `1000`  | How long the prefix stays armed for follow-ups, in milliseconds |
 | `pill_enabled`         | bool   | `true`  | Show centered workspace pills after explicit workspace requests |
 | `pill_duration_ms`     | int    | `500`   | How long workspace pills remain visible, in milliseconds |
 
+For example, start with smaller gaps and room for six tiles per workspace.
+
 ```toml
 gap_outer = 8
 gap_inner = 4
 max_tiles = 6
-restricted_apps = ["com.whatever.floating-app"]
-main_ratio = 0.65
-prefix = "alt-space"
-prefix_timeout_ms = 1000
-pill_enabled = true
-pill_duration_ms = 500
 ```
 
 ## Workspaces
 
-On startup the daemon creates one global set of eight named workspaces by
-default (**ws-1** through **ws-8**) shared across all monitors, i3-style.
-Each workspace lives on exactly one monitor at a time and each monitor shows
-exactly one workspace. New tileable
-windows open on the focused workspace when PengWM discovers them. To enable
-app associations, set `[windows] new_window_placement = "app-rules"`.
-In that mode, `apps` entries match bundle ids or display names
-case-insensitively, and unlisted apps use the focused workspace.
+PengWM starts with eight workspaces, **ws-1** through **ws-8**, shared across
+monitors. Each workspace lives on one monitor at a time. Selecting a workspace
+already visible on another monitor moves focus there.
 
-**ATTENTION:** Existing `apps` entries become active only when app routing is
-enabled. The default placement mode is `"current-workspace"`.
+New tileable windows open on the focused workspace by default. Set
+`new_window_placement = "app-rules"` under `[windows]` to enable app routing
+with the `apps` lists. PengWM matches bundle IDs and display names without
+regard to case. Unlisted apps still open on the focused workspace.
 
 When the workspace is full, new windows appear as centered overflow overlays.
 An explicit workspace selection carries them to that workspace, including one
@@ -65,24 +68,26 @@ reach tiles and overlays.
 | ----------- | ------ | ------------------------------------------------------------ |
 | `name`      | string | Workspace name (shown in the bar and menubar)                |
 | `apps`      | list   | Bundle ids / app names whose windows route to this workspace |
-| `monitor`   | int/string | Optional display affinity (`1` or `"Display Name"`); `None` clones to every monitor |
+| `monitor`   | int/string | Initial display hint. Use the numeric display ID (as an integer or string). Omitting it defaults to the primary display. |
 | `autostart` | list   | Shell commands to run once when this workspace is created (not on session restore) |
 
-The list replaces the defaults entirely — define your own names and count.
-Set each entry's `name` to customize workspace naming while keeping app,
-monitor, and autostart settings alongside it. Workspaces are created at
-startup, so changing the list requires a daemon restart. Switching
-(`workspace-N`, global 1-based config order) to a
-workspace shown on another monitor focuses that monitor.
-`focus-display` / `move-window-to-display` move focus and windows between
-monitors; moves always land, even on full workspaces.
+`[[workspaces]]` replaces the default list on a fresh start. Put workspaces in
+the order you want to select them. `pengwm workspace 1` selects the first one.
+To use a new list after running PengWM, quit it, run `pengwm clear-session`,
+then start it again. Clearing the session discards saved layout and window
+placement. See [Session](#session) for details.
+
+This example creates five named workspaces and routes listed apps to them.
+If your file already has a `[windows]` table, add `new_window_placement` there.
 
 ```toml
+[windows]
+new_window_placement = "app-rules"
+
 [[workspaces]]
 name = "Development"
 apps = ["com.apple.dt.Xcode", "com.googlecode.iterm2", "iTerm2", "Code"]
-monitor = 1
-autostart = ["ghostty"]
+autostart = ["open -a Ghostty"]
 
 [[workspaces]]
 name = "Browsing"
@@ -101,11 +106,10 @@ name = "Messaging"
 apps = ["com.apple.MobileSMS", "com.hnc.Discord", "Slack", "WhatsApp"]
 ```
 
-Workspaces with `monitor` set start on that display (an initial-output hint);
-entries without `monitor` start on the primary. Workspaces move freely between
-monitors afterwards via switching and display moves. Orphaned workspaces (saved
-for a disconnected display) are remapped to the primary on restore — windows
-are never dropped. `autostart` runs once per workspace regardless of the hint.
+`monitor` is an initial hint. PengWM can move workspaces across displays as
+you switch. On restore, workspaces assigned to a disconnected display are
+remapped to the primary display with their windows intact. `autostart` runs
+once per workspace on a fresh start regardless of the display hint.
 
 ### Session
 
@@ -124,12 +128,15 @@ skeleton metadata, plus verified live-window homes and pending overflow order.
   changes since the last successful save, normally up to ten seconds.
 - `restore_last_session = false` always starts from `config.toml`.
 - A corrupt/missing session falls back to defaults with a warning.
-- `pengwm clear-session` deletes the saved state so the next launch is fresh.
+- After quitting PengWM, run `pengwm clear-session` to delete the saved state
+  and start fresh on the next launch.
 - `autostart` does **not** run when restoring a session.
 
 ## Menubar & Headless Mode
 
-The menu-bar status item runs in-process inside `pengwm` (see [ADR-0011](adr/0011-single-process-menubar-and-pills.md) and [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md)). It lists every workspace and the apps owning windows in it, with the active workspace marked; clicking a workspace switches to it (the menu rebuilds lazily each time it opens). The **Quit PengWM** menu item stops the daemon cleanly and deregisters its LaunchAgent job so nothing respawns it. (`pengwm quit` does the same; restart with a fresh login, `launchctl kickstart gui/$(id -u)/com.pengwm.daemon`, or run `~/.pengwm/bin/pengwm` directly.)
+The menu-bar item lists workspaces and their apps, marks the active workspace,
+and switches workspaces when you click one. **Quit PengWM** behaves like
+[`pengwm quit`](commands.md#quit).
 
 | Key       | Type | Default | Description                                        |
 | --------- | ---- | ------- | -------------------------------------------------- |
@@ -140,7 +147,10 @@ The menu-bar status item runs in-process inside `pengwm` (see [ADR-0011](adr/001
 enabled = true
 ```
 
-When **both** `[menubar] enabled = false` and `pill_enabled = false` at startup, `pengwm` runs in **Headless mode** (skipping `NSApplication.run()` to stay at the minimum memory footprint). Enabling `menubar.enabled` or `pill_enabled` after starting in Headless mode requires restarting `pengwm`; toggling either setting while already in **UI mode** applies live on reload.
+To run in headless mode, set the top-level `pill_enabled = false` and
+`[menubar] enabled = false` before starting PengWM. While the UI is running,
+you can toggle either setting by reloading. Starting the UI from headless
+mode requires a restart. See [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md).
 
 ## Windows
 
@@ -149,10 +159,12 @@ Visibility and lifecycle settings scoped under `[windows]`.
 | Key               | Type   | Default        | Description                                                                                   |
 | ----------------- | ------ | -------------- | --------------------------------------------------------------------------------------------- |
 | `new_window_placement` | string | `"current-workspace"` | New-window routing, either `"current-workspace"` or `"app-rules"` |
-| `hidden_strategy` | string | `"bottom_edge"` | Where inactive-workspace windows are parked: `"bottom_edge"` (1×1 at bottom-right, dark clamped strip visible in Mission Control as daemon-down escape hatch) or `"far_offscreen"` (legacy `-100k`, fully invisible) |
+| `hidden_strategy` | string | `"bottom_edge"` | `"bottom_edge"` leaves a small strip visible in Mission Control. `"far_offscreen"` hides windows completely. |
 | `fullscreen`      | string | `"park"`       | `"park"` frees the tile while fullscreened and returns the window to its home, waiting as a bound overlay when full. `"tile"` keeps the tree slot. |
 | `popup_ratio`     | float  | `0.75`         | Share of the usable area a popup overlay takes (clamped to 0.1–1.0). See [Popups](#popups).    |
 | `magnify_ratio`   | float  | `0.75`         | Share of the usable area used by `toggle-magnify` (clamped to 0.1–1.0).                         |
+| `float_apps` | list | [See defaults](#untracked-windows) | Apps whose windows float across workspace switches. |
+| `float_level_overlays` | bool | `true` | Treat macOS overlay-level windows as [untracked windows](#untracked-windows). |
 
 ```toml
 [windows]
@@ -174,11 +186,10 @@ display.
 
 ### Fullscreen
 
-With `fullscreen = "park"` (default), pressing the macOS native-fullscreen
-shortcut untitles the window: PengWM removes it from its tree slot (the
-remaining windows reflow to fill the space) and remembers which workspace it
-came from. Leaving fullscreen returns it there, waiting as a workspace-bound
-overlay if the workspace filled up while the window was away.
+With `fullscreen = "park"` (default), entering macOS fullscreen frees the
+window's tile slot so the remaining windows fill the space. Leaving fullscreen
+returns the window to its workspace. If the workspace filled up in the
+meantime, the window waits there as an overlay.
 While fullscreened macOS owns the window's geometry; PengWM makes no writes
 to it. Hiding or minimizing a fullscreened window hands it to the normal
 hide flow (it returns through un-hide, not through un-fullscreen). Popups
@@ -258,41 +269,21 @@ define your own keybindings, add `alt-p = "toggle-popout"` to use the shortcut.
 
 ### Corner radius
 
-`corner_radius` defaults to the corner radius of the current macOS version so
-the bar matches the system chrome:
-
-| macOS version | Default radius |
-| ------------- | -------------- |
-| 11–15         | `10` pt        |
-| Tahoe (26)    | `26` pt        |
-| Golden Gate (27) | `20` pt     |
+The former `[bar]` used `corner_radius` to match the system window chrome.
+The workspace pill uses a fixed radius. See [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md).
 
 ### Themes
 
-Built-in themes: `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`,
-`nord`, `dracula`, `one-dark`, `solarized-dark`, `solarized-light`,
-`gruvbox-dark`, `gruvbox-light`, `rose-pine`, `kanagawa`.
-
-Custom themes are TOML files. Drop one in `~/.config/pengwm/themes/` and
-reference it by filename (e.g. `theme = "my-theme"` reads
-`~/.config/pengwm/themes/my-theme.toml`), or point `theme` at an absolute path.
-
-```toml
-background = "#1a1b26"
-foreground = "#c0caf5"
-accent = "#7aa2f7"
-inactive = "#3b4261"
-border = "#565f89"
-font_size = 12.0
-```
-
-Known limitations: the bar renders on the primary display only, is not visible
-over fullscreen apps, and enabling it at runtime requires a daemon restart.
+Theme files applied to the former `[bar]`. The workspace pills that followed
+use a built-in appearance. See the [workspace HUD design](specs/0001-workspace-hud.md#why-the-removed-bars-shape-is-off-the-table-short-term).
 
 ## Keybindings
 
-Keybindings are defined in the same config file using
-`modifier-key = "action"` syntax.
+Write `modifier-key = "action"` entries at the top of `config.toml`, before
+the first table header, or put them in a `[keybinds]` table. With no bindings
+defined, PengWM uses the [default shortcuts](getting-started.md#default-keybindings).
+As soon as you define a binding, your entries replace the built-in set.
+Include the defaults you want to keep.
 
 ### Modifiers
 
@@ -313,8 +304,8 @@ Join modifiers with `-`, e.g. `cmd-shift`, `cmd-alt-ctrl`.
 | `move-window-left` / `move-window-right` / `move-window-up` / `move-window-down` | Move focused window into the neighbor's space |
 | `focus-display-left` / `focus-display-right` / `focus-display-up` / `focus-display-down` | Move focus to the monitor in direction (defaults: `alt-ctrl-h/j/k/l`) |
 | `move-window-to-display-left` / `move-window-to-display-right` / `move-window-to-display-up` / `move-window-to-display-down` | Throw focused window to the monitor in direction (defaults: `alt-cmd-h/j/k/l`) |
-| `workspace-1` .. `workspace-9`                               | Switch to workspace                           |
-| `move-window-to-workspace-1` .. `move-window-to-workspace-9` | Move window to workspace                      |
+| `workspace-<id>`                                             | Switch to the workspace at a 1-based position in the list |
+| `move-window-to-workspace-<id>`                              | Move the focused window to that workspace |
 | `split-horizontal` / `split-vertical`                        | Split the focused area                        |
 | `close`                                                      | Close the focused window                      |
 | `cycle-layout`                                               | Advance to the next layout preset             |
@@ -329,6 +320,8 @@ Join modifiers with `-`, e.g. `cmd-shift`, `cmd-alt-ctrl`.
 | `reveal-all`                                                 | Re-tile all hidden windows into their workspaces (daemon-down recovery) |
 
 ### Example
+
+This example keeps common shortcuts. Copy the bindings you want to use.
 
 ```toml
 # Vim-style focus
@@ -392,12 +385,11 @@ additive, so every direct bind keeps working.
   modifiers, so `prefix, h` behaves like `alt-h` and `prefix, 1` like `alt-1`
   (workspace switching, tmux-style). Exact chords work too.
 - Repeatable actions (resize, focus, presets, splits, display moves) extend
-  the window, so `prefix, h, h, h` keeps resizing without re-arming.
+  the window, so `prefix, h, h, h` keeps moving focus left without re-arming.
   One-shot actions (`close`, `quit`, …) fire once and disarm.
 - An unmatched key disarms and passes through, so normal typing is never
   swallowed beyond the armed window.
 
 ### Key Codes
 
-Letter keys use their QWERTY keycodes. If no keybinding file exists,
-a sensible set of defaults is used (see [Getting Started](getting-started.md)).
+Letter keys use their QWERTY keycodes.

@@ -1,127 +1,105 @@
 # Distribution (single bare binary + LaunchAgent)
 
-Prebuilt, checksummed artifacts: a **flat binary tarball** (primary — a
-single `pengwm` executable installed to `~/.pengwm/bin`, `pengwm` CLI
-symlink on PATH, launchd LaunchAgent runs the daemon and in-process menubar
-at login, per [ADR-0011](adr/0011-single-process-menubar-and-pills.md)). No App
-Store, no auto-updater, no `.app` bundle, no Homebrew (ADR-0004).
+PengWM ships as one macOS executable with the daemon, CLI, menu bar item,
+and workspace pills. The installer places the executable in your home
+directory and registers a launchd LaunchAgent to run it at login.
+See [ADR-0011](adr/0011-single-process-menubar-and-pills.md).
 
-> **Why no bundle:** the project is certificate-less, and under ad-hoc
-> signing a bundle buys nothing — TCC's designated requirement for an
-> ad-hoc signature can degrade to a per-build cdhash, so an update may
-> require a new Accessibility grant. ADR-0001
-> (`docs/adr/0001-bare-binary-distribution.md`) records the full reasoning
-> and this possibility. A Developer ID certificate would provide a stable
-> signing identity and can preserve grants across updates
-> and re-enable notarization; the signing checklist below is ready if that
-> decision is ever revisited.
-
-Source builds (`--from-source`, developers only) are ad-hoc signed the same
-way: macOS may require a new grant after a rebuild. Running a dev build from a terminal
-does not re-prompt because TCC attributes terminal-launched binaries to the
-terminal app — don't use that to predict launchd behavior, where the daemon
-stands alone. Dev checkouts run outside the blessed install root and must
-opt in with `PENGWM_DEV=1`.
+Use [Getting started](getting-started.md) for everyday installation,
+[updates, or removal](getting-started.md#update-or-uninstall).
+This page covers the [files](#the-install-layout), [release builds](#what-ci-produces),
+[signing](#signing-modes), and [installer flags](#installsh-behavior).
 
 ## The install layout
 
-```
-$PENGWM_HOME/bin/pengwm           # daemon + CLI + in-process menubar/pills
-                                  # (PENGWM_HOME default ~/.pengwm)
-$PREFIX/pengwm -> $PENGWM_HOME/bin/pengwm       # CLI symlink
-                                                # (default $PREFIX /usr/local/bin,
-                                                #  falls back to ~/.local/bin)
-~/Library/LaunchAgents/com.pengwm.daemon.plist  # ProgramArguments = $BIN_DIR/pengwm
-~/Library/Logs/pengwm.log                       # agent stdout/stderr
-```
+| Default path | Purpose |
+| --- | --- |
+| `~/.pengwm/bin/pengwm` | Executable for the daemon and CLI |
+| `/usr/local/bin/pengwm` | CLI symlink to the executable |
+| `~/Library/LaunchAgents/com.pengwm.daemon.plist` | Starts the installed daemon now and at login |
+| `~/Library/Logs/pengwm.log` | LaunchAgent output and errors |
 
-`PENGWM_HOME` is the one layout seam: `install.sh --home DIR` installs to
-`DIR/bin` and persists `PENGWM_HOME=DIR` in the LaunchAgent's
-`EnvironmentVariables` so the daemon's one-copy policy (`location.rs`)
-resolves the same root. Pre-existing Homebrew Cellar pengwm copies remain
-accepted by the policy (grandfathered from the dropped brew path), but
-they can no longer be *installed* — see ADR-0004.
+If `/usr/local/bin` is unwritable, the installer puts the CLI symlink in
+`~/.local/bin`. Override the symlink directory with `--prefix DIR` and the
+install root with `--home DIR`. A custom root puts the executable in
+`DIR/bin` and records `PENGWM_HOME=DIR` in the LaunchAgent so the daemon
+resolves the same root.
 
 ## What CI produces
 
-On every `v*` tag, `.github/workflows/release.yml` builds `pengwm` for each
-architecture and uploads, per arch:
+The [release workflow](../.github/workflows/release.yml) builds
+`pengwm-<tag>-<target>.tar.gz` and a matching `.sha256` file for each target.
 
-```
-pengwm-<tag>-<target>.tar.gz      (+ .sha256)   # the one install artifact
-```
+| Mac | Release target |
+| --- | --- |
+| Apple silicon | `aarch64-apple-darwin` |
+| Intel | `x86_64-apple-darwin` |
 
-`<target>` is `aarch64-apple-darwin` or `x86_64-apple-darwin`. The tarball
-contains the single `pengwm` binary + `LICENSE` at its root (ADR-0011).
-`install.sh` verifies the sidecar, `codesign --verify`s `pengwm` (hard fail),
-and soft-warns when `spctl` rejects the build (the expected ad-hoc case).
+Each archive contains the `pengwm` executable and `LICENSE`. The installer
+verifies the SHA-256 checksum when the sidecar is available and warns when
+it is missing. A failed code signature check stops installation. A Gatekeeper
+rejection prints a warning and can occur with ad-hoc builds.
 
 ## Signing modes
 
-| Secrets configured | `codesign` behavior | User experience |
-|---|---|---|
-| `APPLE_CERTIFICATE_P12` + `APPLE_DEVELOPER_IDENTITY` | Developer ID, `--options runtime --timestamp` | Stable identity, grant survives updates. |
-| none | ad-hoc (`codesign -s -`) | Installs and runs; macOS may require a new Accessibility grant after an update. |
+| Release signing | Behavior | Accessibility after updates |
+| --- | --- | --- |
+| Ad hoc (current) | `codesign -s -` | macOS may require a new grant. |
+| Developer ID | `codesign --options runtime --timestamp` | A stable signing identity lets macOS preserve the grant. |
 
-No special entitlements are needed for AX/CGEventTap — those are TCC grants
-in System Settings, not entitlements. (The old `packaging/entitlements.plist`
-was deleted with the bundle; hardened-runtime signing can re-add minimal
-entitlements if a Developer ID is ever configured.)
+The same caveat applies to ad-hoc source builds. When you run a development
+build from a terminal, macOS may use the terminal's Accessibility grant.
+For a launchd install, grant access to the installed executable itself.
+See [ADR-0001](adr/0001-bare-binary-distribution.md) for the signing trade-off
+and [Accessibility recovery](troubleshooting.md#pengwm-was-open-before-and-now-wont-open-after-an-update)
+for re-grant steps.
 
 ## Enabling Developer-ID signing (optional, not currently used)
 
-1. Apple Developer Program ($99/yr). Create a **Developer ID Application**
-   certificate, export the `.p12`.
-2. Add repo/actions secrets:
-   - `APPLE_CERTIFICATE_P12` — base64 of the `.p12`
-     (`base64 -i cert.p12 | pbcopy`)
-   - `APPLE_CERTIFICATE_PASSWORD` — `.p12` export password
-   - `APPLE_DEVELOPER_IDENTITY` — e.g. `Developer ID Application: Your Name (TEAMID)`
-   - `APPLE_TEAM_ID`
+1. Create a **Developer ID Application** certificate through the Apple
+   Developer Program and export it as a `.p12`.
+2. Add the three secrets consumed by the release workflow.
+
+   | Secret | Value |
+   | --- | --- |
+   | `APPLE_CERTIFICATE_P12` | Base64-encoded certificate export |
+   | `APPLE_CERTIFICATE_PASSWORD` | Certificate export password |
+   | `APPLE_DEVELOPER_IDENTITY` | Signing identity, such as `Developer ID Application: Your Name (TEAMID)` |
+
 3. Tag a release and check the workflow log for `Signing with Developer ID`.
-   Notarization (optional, needs the API-key secrets + a zip artifact) was
-   removed from the workflow with the bundle; re-add `xcrun notarytool`
-   steps if Gatekeeper prompting matters.
+   Notarization would require a separate `notarytool` step and credentials.
 
 ## install.sh behavior
 
-```
-./install.sh                    # latest release → $PENGWM_HOME/bin (+ CLI symlink + agent)
-./install.sh --version v0.6.0   # pinned version
-./install.sh --home DIR         # install root override (binary in DIR/bin)
-./install.sh --prefix DIR       # where the CLI symlink goes
-./install.sh --from-source      # (developers) cargo build → install from target/release
-./install.sh --repo OWNER/REPO  # fork testing
-```
+Run `./install.sh` from a checkout to install or update to the latest release.
+Use `./install.sh --help` for the full usage.
 
-At install time it also:
-- **Retires legacy `pengwm-menubar` copies (ADR-0011):** stops any running
-  `pengwm-menubar` process and removes `$PENGWM_HOME/bin/pengwm-menubar` and
-  `$PREFIX/pengwm-menubar` so upgrades from two-binary releases leave no orphan.
-- **Retires the old v0.5.x `.app` layout:** any `/Applications/PengWM.app` or
-  `~/Applications/PengWM.app` is booted out and removed (skipped under
-  `PENGWM_DEV=1`), and reports a daemon running from a non-target path
-  (typically started by hand or an IDE from a checkout). `PENGWM_DEV=1`
-  suppresses checkout warnings for developer rebuilds.
+| Option | Effect |
+| --- | --- |
+| `--version TAG` | Install a specific release. |
+| `--home DIR` | Put the executable in `DIR/bin`. |
+| `--prefix DIR` | Put the CLI symlink in `DIR`. |
+| `--from-source` | Build and install from the checkout with Cargo. |
+| `--repo OWNER/REPO` | Download releases from another repository. |
+| `--no-agent` | Skip LaunchAgent setup. Start the installed executable manually. |
 
-Support-burden note: migrating from the bundle layout may require an
-Accessibility re-grant (the TCC entry is bound per layout: bundle id vs
-binary path), as can a signing-identity change.
+The installer reports a manually started daemon from another path. It stops
+legacy `pengwm-menubar` processes and removes the separate executable and its
+symlink. It also removes old `PengWM.app` bundles from `/Applications` and
+`~/Applications`. Set `PENGWM_DEV=1` to preserve old bundles when testing.
 
 ## No Homebrew
 
-Homebrew distribution was dropped on 2026-10-13 (ADR-0004): the tap and
-its bump automation are gone, and installs go through the curl one-liner
-or a checkout's `./install.sh`, with `pengwm update` (or re-running the
-installer) keeping an installed copy current. The tombstoned cask in the
-tap repo will simply never resolve again; pre-existing Cellar installs
-stay runnable and updatable in place via `pengwm update`.
+Use the installer for new installations. Existing PengWM binaries in the
+Homebrew Cellar can still run. To switch to the current distribution, use
+the [installation steps](getting-started.md). See [ADR-0004](adr/0004-homebrew-dropped.md).
 
 ## Migrating from the v0.5.x bundle / source builds
 
-`cargo build` users and bundle installs just re-run `./install.sh`. The
-`pengwm` CLI path (`$PREFIX/pengwm`) stays a symlink — it now points into
-`$PENGWM_HOME/bin` — and the signing mode is unchanged (ad-hoc). macOS may
-require an Accessibility re-grant for the migration or a future update
-(System Settings → Accessibility → add `~/.pengwm/bin/pengwm`); the daemon
-checks permission at startup and prompts if it is missing.
+Run `./install.sh` to install the supported layout. The CLI symlink now
+points into `$PENGWM_HOME/bin`. macOS may ask for a new Accessibility
+grant when the executable replaces the bundle. Grant access to the new
+binary using the [Accessibility recovery steps](troubleshooting.md#pengwm-was-open-before-and-now-wont-open-after-an-update).
+
+To run a development build directly from a checkout, stop the installed
+daemon first and start the checkout binary with `PENGWM_DEV=1`.

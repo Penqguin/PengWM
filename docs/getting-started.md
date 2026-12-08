@@ -1,82 +1,54 @@
 # Getting Started
 
+[Documentation](README.md) · [Commands](commands.md) · [Configuration](configuration.md)
+
 ## Prerequisites
 
-1. **macOS 14+** (Sequoia recommended, Ventura works)
-2. **Accessibility permissions:** System Settings → Privacy & Security → Accessibility
-3. **Displays have separate Spaces:** System Settings → Desktop & Dock
-4. **First desktop per display:** PengWM manages only each display's first
-   desktop (Space 1); other native Spaces are intentionally left alone.
-   Fullscreen spaces are exempt (the fullscreen parking flow owns them).
-   See [ADR-0007](adr/0007-native-space-gate.md).
+- Use **macOS 14 (Sonoma) or later**.
+- Turn on **Displays have separate Spaces** in **System Settings → Desktop &
+  Dock**. If macOS asks you to log out and back in, do that before testing.
+- Start on the first macOS desktop on your display. PengWM tiles windows
+  there and handles fullscreen windows separately. See [Native Spaces](configuration.md#native-spaces).
 
-## Build & Run
+## Install and grant access
 
-```bash
-git clone https://github.com/Penqguin/PengWM
-cd PengWM
-./install.sh            # prebuilt release (recommended) — installs to ~/.pengwm/bin
-# ./install.sh --from-source   # (developers) build locally — ad-hoc signed;
-#                              # macOS may require an Accessibility re-grant
-```
-
-## Accessibility across updates
-
-Releases are ad-hoc signed (no Apple certificate), and macOS may require an
-Accessibility re-grant after an update. The daemon checks access at startup
-and prompts if it is missing. The menubar is the quick tell: when access is
-available it lists workspaces; when it shows "PengWM needs Accessibility"
-instead, re-add `~/.pengwm/bin/pengwm` in System Settings → Privacy & Security
-→ Accessibility. OS upgrades and `tccutil`/TCC database resets can also
-withdraw access. See [troubleshooting.md](troubleshooting.md).
-
-### Start the daemon
+Install the latest release from Terminal.
 
 ```bash
-./target/release/pengwm
+curl -fsSL https://pengwm.penqguin.com/install.sh | bash
 ```
 
-The daemon will:
-1. Check Accessibility permissions (exit with instructions if missing)
-2. Load config from `~/.config/pengwm/config.toml`
-3. Attach AXObservers to all running apps
-4. Start the CGEventTap for global keybindings
-5. Listen for CLI commands on `/tmp/pengwm.sock`
+The installer places the binary at `~/.pengwm/bin/pengwm`, adds a CLI
+symlink, and registers a LaunchAgent that starts PengWM now and at login.
 
-`pengwm` is a single binary: run it with no arguments to start the daemon,
-or pass a subcommand to control a running daemon (see below).
+When prompted, open **System Settings → Privacy & Security → Accessibility**
+and enable access for `~/.pengwm/bin/pengwm`. PengWM waits for access before
+it starts managing windows. When ready, the menubar icon lists your workspaces.
 
-### Control with the CLI
+If Terminal can’t find `pengwm`, try `~/.pengwm/bin/pengwm state` and check
+the installer output for the symlink directory to add to your shell’s
+`PATH`.
 
-```bash
-# Focus movement (vim-style)
-./target/release/pengwm focus left
-./target/release/pengwm focus down
+## Try it on two windows
 
-# Split windows
-./target/release/pengwm split horizontal
-./target/release/pengwm split vertical
+Open two Finder windows on the first desktop. PengWM should tile them as
+they open. These actions let you try the basics from the keyboard or the CLI.
 
-# Switch workspaces
-./target/release/pengwm workspace 2
-./target/release/pengwm workspace 4
+| Task | Default shortcut | CLI |
+| --- | --- | --- |
+| Focus the window on the left | **Option+H** | `pengwm focus left` |
+| Send the focused window to workspace 2 | **Option+Shift+2** | `pengwm move-window-to-workspace 2` |
+| Switch to workspace 2 | **Option+2** | `pengwm workspace 2` |
+| Cycle the layout | **Option+T** | `pengwm cycle-layout` |
 
-# Move windows
-./target/release/pengwm move-window right
-./target/release/pengwm move-window-to-workspace 3
-
-# Close focused window
-./target/release/pengwm close
-
-# Cycle layouts / magnify
-./target/release/pengwm cycle-layout
-./target/release/pengwm toggle-magnify
-
-# View daemon state
-./target/release/pengwm state
-```
+Use `pengwm state` to list workspaces and window counts. If nothing tiles,
+check [Accessibility and desktop setup](troubleshooting.md#pengwm-doesnt-manage-any-windows).
 
 ## Default Keybindings
+
+**Option** is written as `alt` in [config.toml](configuration.md#keybindings).
+PengWM creates eight workspaces by default. The ninth workspace shortcut
+applies when your configuration defines a ninth workspace.
 
 | Keys | Action |
 |------|--------|
@@ -94,14 +66,46 @@ or pass a subcommand to control a running daemon (see below).
 | `Alt-Space` then keys | Prefix: `prefix, h` acts like `Alt-h`, repeatable without re-arming |
 | `Cmd-Shift-r` | Reload config |
 
-Arrow keys are deliberately never bound — option-arrow is macOS text
-editing (word/line jump), and the WM does not steal it.
+Option+Arrow retains its macOS text-editing behavior with the default shortcuts.
+
+## Update or uninstall
+
+Run `pengwm update` from the installed copy and confirm the update when
+prompted. The LaunchAgent restarts PengWM. If the menubar asks for
+Accessibility access again, [refresh the permission](troubleshooting.md#pengwm-was-open-before-and-now-wont-open-after-an-update).
+
+To uninstall while keeping your configuration, run the following command.
+Omit `--keep-config` if you also want to remove the configuration.
+
+```bash
+curl -fsSL https://pengwm.penqguin.com/uninstall.sh | bash -s -- --keep-config
+```
+
+If the installer put the CLI symlink in `~/.local/bin`, pass
+`--prefix "$HOME/.local/bin"` to the uninstall script. For a custom install,
+pass the same `--home` and `--prefix` values you used when installing.
+
+## Install from a checkout
+
+Clone the repo and run `./install.sh` to install a prebuilt release. Use
+`./install.sh --from-source` to build and install with Cargo.
+See [Distribution](distribution.md) for version pinning and custom paths.
 
 ## Debugging
 
+For an installed copy, inspect the LaunchAgent log.
+
 ```bash
-RUST_LOG=debug ./target/release/pengwm
+tail -f ~/Library/Logs/pengwm.log
 ```
 
-Logs include window creation events, focus changes, keybind matches, and
-layout calculations.
+For development, build the daemon and run it from the checkout after
+stopping the installed instance.
+
+```bash
+cargo build
+PENGWM_DEV=1 RUST_LOG=debug ./target/debug/pengwm
+```
+
+Logs cover window discovery, focus changes, shortcut matches, and layout
+decisions. See [Troubleshooting](troubleshooting.md) for common symptoms.
