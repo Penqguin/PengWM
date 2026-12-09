@@ -8,7 +8,7 @@ use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::Workspace;
 use std::collections::HashMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 mod blackout;
@@ -33,6 +33,8 @@ use self::display::DisplaySet;
 use self::drag::DragState;
 use self::layout_writer::LayoutWriter;
 use self::store::WindowStore;
+
+static UNKNOWN_APP_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("unknown"));
 
 /// Propagate the popup overlay ratio from settings to every workspace.
 /// One definition for the two callers: construction and config reload.
@@ -644,10 +646,13 @@ impl StateManager {
                         identities
                             .get(&pid)
                             .and_then(|identity| {
-                                identity.name.as_deref().or(identity.bundle.as_deref())
+                                identity
+                                    .name
+                                    .as_ref()
+                                    .or(identity.bundle.as_ref())
+                                    .map(Arc::clone)
                             })
-                            .unwrap_or("unknown")
-                            .to_owned()
+                            .unwrap_or_else(|| Arc::clone(&UNKNOWN_APP_LABEL))
                     })
                     .collect();
                 BarWorkspace {

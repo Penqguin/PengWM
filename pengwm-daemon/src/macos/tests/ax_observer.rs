@@ -294,20 +294,39 @@ fn retire_window_clears_cache_and_dedupe_so_recycled_id_reenrolls() {
 fn prune_untracked_clears_cache_and_dedupe_for_evicted_only() {
     let (core, backend, _events) = make_test_core();
     core.attach_app(42);
+    core.attach_app(77);
     core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
     core.observe_window(200, FakeElement(2), 42, WindowClass::Standard);
-    assert_eq!(backend.state().add_calls.len(), 8);
+    core.observe_window(300, FakeElement(3), 77, WindowClass::Standard);
+    core.observe_window(400, FakeElement(4), 77, WindowClass::Standard);
+    core.observe_window(500, FakeElement(5), 88, WindowClass::Standard);
+    assert!(core.cached_element(500).is_some(), "pid 88 has no observer");
+    assert_eq!(backend.state().add_calls.len(), 16);
 
-    let keep: HashSet<WindowId> = [100].into_iter().collect();
-    assert_eq!(core.prune_untracked(&keep), 1);
-    assert!(core.cached_element(100).is_some());
-    assert!(core.cached_element(200).is_none());
+    let is_tracked = |wid| matches!(wid, 100 | 300);
+    assert_eq!(core.prune_untracked(&is_tracked), 3);
+    assert_eq!(core.prune_untracked(&is_tracked), 0);
+    for wid in [100, 300] {
+        assert!(core.cached_element(wid).is_some());
+    }
+    for wid in [200, 400, 500] {
+        assert!(core.cached_element(wid).is_none());
+    }
+    assert_eq!(backend.state().add_calls.len(), 16);
+    assert!(backend.state().destroyed_observers.is_empty());
 
-    // Tracked 100 stays deduped (0 calls); pruned 200 re-enrolls all 4.
+    // Kept windows stay deduped, and pruned windows re-enroll on each observer.
     core.observe_window(100, FakeElement(1), 42, WindowClass::Standard);
-    assert_eq!(backend.state().add_calls.len(), 8);
-    core.observe_window(200, FakeElement(3), 42, WindowClass::Standard);
-    assert_eq!(backend.state().add_calls.len(), 12);
+    core.observe_window(300, FakeElement(3), 77, WindowClass::Standard);
+    assert_eq!(backend.state().add_calls.len(), 16);
+    core.observe_window(200, FakeElement(6), 42, WindowClass::Standard);
+    core.observe_window(400, FakeElement(7), 77, WindowClass::Standard);
+    let state = backend.state();
+    assert_eq!(state.add_calls.len(), 24);
+    for notif in WINDOW_NOTIFICATIONS {
+        assert!(state.add_calls[16..].contains(&(1, 6, notif)));
+        assert!(state.add_calls[16..].contains(&(2, 7, notif)));
+    }
 }
 
 #[test]

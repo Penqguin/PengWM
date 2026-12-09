@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -334,12 +334,13 @@ pub trait OsAdapter: ObserverRegistry {
     /// per-window untrack loop, so nothing the observer cached outlives
     /// the app. Idempotent; returns the number of elements evicted.
     fn forget_pid(&self, pid: i32) -> usize;
-    /// Evict every cached element whose window is not in `keep`. The tick
+    /// Evict every cached element for which `is_tracked` returns false. The tick
     /// sweep's cache-vs-store diff: entries the store doesn't track have
     /// no eviction path of their own (excluded apps, missed terminations,
     /// windows that closed during sleep between the resync and the
     /// untrack), so the tick prunes them here. Returns the eviction count.
-    fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize;
+    /// The predicate is read-only and must not re-enter the adapter.
+    fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize;
     /// All pids for which the adapter holds any per-pid OS-side resource
     /// (attached observer, cached app element, or cached identity). The
     /// 1 Hz dead-pid sweep queries this superset so identity-only and

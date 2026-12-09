@@ -156,7 +156,7 @@ fn dismiss_any_async() {
 }
 
 struct TargetIvars {
-    state: Arc<Mutex<Option<BarState>>>,
+    state: Arc<Mutex<Option<Arc<BarState>>>>,
     update: UpdateState,
     event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     wake: fn(),
@@ -198,7 +198,7 @@ define_class!(
 impl DropdownTarget {
     fn new(
         mtm: MainThreadMarker,
-        state: Arc<Mutex<Option<BarState>>>,
+        state: Arc<Mutex<Option<Arc<BarState>>>>,
         update: UpdateState,
         event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
         wake: fn(),
@@ -380,7 +380,7 @@ struct Active {
 
 struct Controller {
     mtm: MainThreadMarker,
-    state: Arc<Mutex<Option<BarState>>>,
+    state: Arc<Mutex<Option<Arc<BarState>>>>,
     update: UpdateState,
     scheduler: UpdateScheduler,
     event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
@@ -698,14 +698,24 @@ fn open_dropdown(target: &DropdownTarget) {
         let visible = screen.visibleFrame();
         let primary_height = primary_screen_height(mtm);
 
-        // Snapshot shared state sequentially so no two mutexes are held simultaneously.
+        // Snapshot shared state sequentially so no two mutexes are held simultaneously,
+        // and keep the waiting path lock-light by skipping state/update locks.
         let iv = target.ivars();
         let is_waiting = iv.event_tx.lock().unwrap().is_none();
-        let bar_state = iv.state.lock().unwrap().clone();
-        let update_tag = iv.update.lock().unwrap().clone();
+        let (bar_state, update_tag) = if is_waiting {
+            (None, None)
+        } else {
+            let bar_state = iv.state.lock().unwrap().as_ref().map(Arc::clone);
+            let update_tag = iv.update.lock().unwrap().clone();
+            (bar_state, update_tag)
+        };
 
-        let rows = layout::build_rows(is_waiting, bar_state.as_ref(), update_tag.as_deref());
-        let dropdown_layout = layout::compute_layout(rows, visible.size.height);
+        let dropdown_layout = layout::build_layout(
+            is_waiting,
+            bar_state,
+            update_tag.as_deref(),
+            visible.size.height,
+        );
         let frame = layout::anchor_panel_frame_appkit(
             layout::Rect2D::new(
                 button_rect.origin.x,
@@ -999,7 +1009,7 @@ define_class!(
                         .fill();
                     }
 
-                    match &row.kind {
+                    match row.kind {
                         layout::RowKind::Separator => {
                             let sep_x = layout::PADDING_X + SEPARATOR_EXTRA_INSET;
                             let sep_w = (row_right - SEPARATOR_EXTRA_INSET - sep_x).max(0.0);
@@ -1010,24 +1020,24 @@ define_class!(
                                 NSSize::new(sep_w, 1.0),
                             ));
                         }
-                        layout::RowKind::Workspace {
-                            label,
-                            active,
-                            count,
-                            ..
-                        } => {
-                            let label_attrs = if *active {
+                        layout::RowKind::Workspace { ws_idx } => {
+                            let Some(ws) = iv.layout.workspace_row(ws_idx) else {
+                                continue;
+                            };
+                            let label_attrs = if ws.active {
                                 &styles.workspace_active
                             } else {
                                 &styles.action
                             };
                             let mut right_cursor = text_right;
-                            if let Some(n) = count {
+                            if let Some(n) = ws.count {
                                 let count_x = (right_cursor - COUNT_RESERVED_WIDTH)
                                     .max(layout::ITEM_PADDING_X);
                                 let count_w = (right_cursor - count_x).max(0.0);
+                                let mut count_buf = [0u8; 20];
+                                let count_str = layout::format_count(n, &mut count_buf);
                                 draw_single_line(
-                                    &n.to_string(),
+                                    count_str,
                                     count_x,
                                     count_w,
                                     y,
@@ -1037,7 +1047,7 @@ define_class!(
                                 right_cursor =
                                     (count_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
                             }
-                            if *active {
+                            if ws.active {
                                 let check_x = (right_cursor - CHECKMARK_RESERVED_WIDTH)
                                     .max(layout::ITEM_PADDING_X);
                                 let check_w = (right_cursor - check_x).max(0.0);
@@ -1054,7 +1064,7 @@ define_class!(
                             }
                             let label_w = (right_cursor - layout::ITEM_PADDING_X).max(0.0);
                             draw_single_line(
-                                label,
+                                ws.label,
                                 layout::ITEM_PADDING_X,
                                 label_w,
                                 y,
@@ -1062,7 +1072,8 @@ define_class!(
                                 label_attrs,
                             );
                         }
-                        layout::RowKind::Action { label, .. } => {
+                        layout::RowKind::Action(_) => {
+                            let label = iv.layout.row_label(row.kind).unwrap_or("");
                             let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
                             draw_single_line(
                                 label,
@@ -1073,12 +1084,14 @@ define_class!(
                                 &styles.action,
                             );
                         }
-                        layout::RowKind::SubItem { label } => {
+                        layout::RowKind::SubItem { .. } | layout::RowKind::EmptySubItem => {
+                            let label = iv.layout.row_label(row.kind).unwrap_or("");
                             let x = layout::ITEM_PADDING_X + SUBITEM_INDENT;
                             let label_w = (text_right - x).max(0.0);
                             draw_single_line(label, x, label_w, y, row.height, &styles.subitem);
                         }
-                        layout::RowKind::Info { label } => {
+                        layout::RowKind::Info(_) => {
+                            let label = iv.layout.row_label(row.kind).unwrap_or("");
                             let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
                             draw_single_line(
                                 label,
@@ -1230,7 +1243,7 @@ fn build_menubar_icon() -> Retained<NSImage> {
 /// Initialize the menubar controller on the main thread and apply initial visibility.
 pub fn init(
     mtm: MainThreadMarker,
-    state: Arc<Mutex<Option<BarState>>>,
+    state: Arc<Mutex<Option<Arc<BarState>>>>,
     update: UpdateState,
     event_tx: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>>,
     enabled: bool,

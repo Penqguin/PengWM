@@ -739,8 +739,8 @@ impl OsAdapter for SharedTestAdapter {
         self.0.forget_pid(pid)
     }
 
-    fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize {
-        self.0.prune_untracked_elements(keep)
+    fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
+        self.0.prune_untracked_elements(is_tracked)
     }
 
     fn is_pid_alive(&self, pid: i32) -> bool {
@@ -992,19 +992,18 @@ impl OsAdapter for TestAdapter {
         evicted
     }
 
-    fn prune_untracked_elements(&self, keep: &HashSet<WindowId>) -> usize {
-        let mut evicted = Vec::new();
-        self.cached_elements.borrow_mut().retain(|wid, _| {
-            if keep.contains(wid) {
+    fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
+        let mut pruned = self.pruned.borrow_mut();
+        let previous_count = pruned.len();
+        self.cached_elements.borrow_mut().retain(|&wid, _| {
+            if is_tracked(wid) {
                 true
             } else {
-                evicted.push(*wid);
+                pruned.push(wid);
                 false
             }
         });
-        let count = evicted.len();
-        self.pruned.borrow_mut().extend(evicted);
-        count
+        pruned.len() - previous_count
     }
     fn is_pid_alive(&self, pid: i32) -> bool {
         self.pid_liveness_checks.borrow_mut().push(pid);

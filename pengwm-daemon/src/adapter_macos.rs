@@ -1084,8 +1084,8 @@ impl OsAdapter for MacOsAdapter {
     /// tracks (excluded apps' post-bootstrap windows, missed terminations,
     /// windows that closed between resync and untrack) are evicted here —
     /// the funnel that gives every cached ref a release path.
-    fn prune_untracked_elements(&self, keep: &std::collections::HashSet<WindowId>) -> usize {
-        let evicted = self.observation.prune_untracked(keep);
+    fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
+        let evicted = self.observation.prune_untracked(is_tracked);
         if evicted > 0 {
             log::debug!(
                 "prune_untracked_elements: released {} element(s) not tracked by the store",

@@ -449,7 +449,7 @@ mod macos_main {
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
             let hud_slot: HudSlotRef = Arc::new(Mutex::new(HudSlot::Hide));
-            let bar_state: Arc<Mutex<Option<BarState>>> = Arc::new(Mutex::new(None));
+            let bar_state: Arc<Mutex<Option<Arc<BarState>>>> = Arc::new(Mutex::new(None));
             let update_state: UpdateState = Arc::new(Mutex::new(None));
             let event_tx_slot: Arc<Mutex<Option<mpsc::SyncSender<DaemonEvent>>>> =
                 Arc::new(Mutex::new(None));
@@ -471,7 +471,9 @@ mod macos_main {
             let ui_hud_slot = Arc::clone(&hud_slot);
             let ui = UiHandle::from_callback(Arc::new(move |event| match event {
                 UiEvent::Bar(BarMessage::State(s)) => {
-                    *ui_bar_state.lock().unwrap() = Some(s);
+                    let next = Arc::new(s);
+                    let prev = ui_bar_state.lock().unwrap().replace(next);
+                    drop(prev);
                 }
                 UiEvent::Bar(BarMessage::Pill { cards, duration_ms }) => {
                     *ui_hud_slot.lock().unwrap() = HudSlot::Show {

@@ -1,6 +1,8 @@
 //! Pure, platform-independent layout, row-building, scrolling, hit-testing,
 //! and display-clamping logic for ADR-0015's CPU-drawn Menubar dropdown.
 
+use std::sync::Arc;
+
 use pengwm_core::command::BarState;
 
 /// Fixed width of the dropdown panel in points.
@@ -60,7 +62,7 @@ impl Rect2D {
 }
 
 /// Action triggered when a clickable dropdown row is activated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownAction {
     OpenAccessibility,
     RunUpdateNow,
@@ -69,25 +71,54 @@ pub enum DropdownAction {
     Quit,
 }
 
+/// Static action row kind with compile-time label and action mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticAction {
+    OpenAccessibility,
+    RunUpdateNow,
+    SkipUpdate,
+    Quit,
+}
+
+impl StaticAction {
+    /// Returns the static display label for this action row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAccessibility => "PengWM needs Accessibility \u{26A0}",
+            Self::RunUpdateNow => "Update now\u{2026}",
+            Self::SkipUpdate => "Skip this version",
+            Self::Quit => "Quit PengWM",
+        }
+    }
+
+    /// Returns the [`DropdownAction`] invoked when this row is clicked.
+    pub const fn action(self) -> DropdownAction {
+        match self {
+            Self::OpenAccessibility => DropdownAction::OpenAccessibility,
+            Self::RunUpdateNow => DropdownAction::RunUpdateNow,
+            Self::SkipUpdate => DropdownAction::SkipUpdate,
+            Self::Quit => DropdownAction::Quit,
+        }
+    }
+}
+
+/// Static or single-header info row tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoKind {
+    WaitingForAccessibility,
+    UpdateAvailable,
+    Starting,
+    NoWorkspaces,
+}
+
 /// Visual and interactive kind of a single row in the menubar dropdown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
-    Action {
-        label: String,
-        action: DropdownAction,
-    },
-    Workspace {
-        label: String,
-        active: bool,
-        count: Option<usize>,
-        id: u32,
-    },
-    SubItem {
-        label: String,
-    },
-    Info {
-        label: String,
-    },
+    Action(StaticAction),
+    Workspace { ws_idx: u32 },
+    SubItem { ws_idx: u32, win_idx: u32 },
+    EmptySubItem,
+    Info(InfoKind),
     Separator,
 }
 
@@ -95,41 +126,98 @@ impl RowKind {
     /// Returns the action invoked by clicking this row, or `None` for non-clickable rows.
     pub fn action(&self) -> Option<DropdownAction> {
         match self {
-            Self::Action { action, .. } => Some(action.clone()),
-            Self::Workspace { id, .. } => Some(DropdownAction::SwitchWorkspace(*id)),
-            Self::SubItem { .. } | Self::Info { .. } | Self::Separator => None,
+            Self::Action(kind) => Some(kind.action()),
+            Self::Workspace { ws_idx } => {
+                ws_idx.checked_add(1).map(DropdownAction::SwitchWorkspace)
+            }
+            Self::SubItem { .. } | Self::EmptySubItem | Self::Info(_) | Self::Separator => None,
         }
     }
 
     /// Returns the vertical height in points reserved for this row kind.
-    pub fn height(&self) -> f64 {
+    pub const fn height(&self) -> f64 {
         match self {
-            Self::Action { .. } | Self::Workspace { .. } | Self::Info { .. } => ROW_HEIGHT,
-            Self::SubItem { .. } => SUBROW_HEIGHT,
+            Self::Action(_) | Self::Workspace { .. } | Self::Info(_) => ROW_HEIGHT,
+            Self::SubItem { .. } | Self::EmptySubItem => SUBROW_HEIGHT,
             Self::Separator => SEPARATOR_HEIGHT,
         }
     }
 }
 
 /// Positioned row entry inside the dropdown's top-down content coordinate space.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowLayout {
     pub kind: RowKind,
     pub top: f64,
     pub height: f64,
 }
 
-/// Computed dropdown dimensions, row positions, and scroll bounds.
-#[derive(Debug, Clone, PartialEq)]
+/// Borrowed workspace row metadata resolved from the retained [`BarState`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceRow<'a> {
+    pub label: &'a str,
+    pub active: bool,
+    pub count: Option<usize>,
+    pub id: u32,
+}
+
+/// Computed dropdown dimensions, row positions, scroll bounds, and optional frozen snapshot.
+#[derive(Debug, Clone)]
 pub struct DropdownLayout {
     pub rows: Vec<RowLayout>,
     pub width: f64,
     pub content_height: f64,
     pub viewport_height: f64,
     pub max_scroll: f64,
+    snapshot: Option<Arc<BarState>>,
+    update_label: Option<String>,
 }
 
 impl DropdownLayout {
+    /// Returns the retained [`BarState`] snapshot, present only when populated workspace
+    /// rows reference it.
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Option<&Arc<BarState>> {
+        self.snapshot.as_ref()
+    }
+
+    /// Borrows the display label for any text-bearing row kind without allocating.
+    pub fn row_label(&self, kind: RowKind) -> Option<&str> {
+        match kind {
+            RowKind::Action(action) => Some(action.label()),
+            RowKind::Workspace { ws_idx } => self
+                .snapshot
+                .as_deref()
+                .and_then(|s| s.workspaces.get(ws_idx as usize))
+                .map(|ws| ws.name.as_str()),
+            RowKind::SubItem { ws_idx, win_idx } => self
+                .snapshot
+                .as_deref()
+                .and_then(|s| s.workspaces.get(ws_idx as usize))
+                .and_then(|ws| ws.windows.get(win_idx as usize))
+                .map(AsRef::as_ref),
+            RowKind::EmptySubItem => Some("(empty)"),
+            RowKind::Info(InfoKind::WaitingForAccessibility) => {
+                Some("Waiting for Accessibility\u{2026}")
+            }
+            RowKind::Info(InfoKind::UpdateAvailable) => self.update_label.as_deref(),
+            RowKind::Info(InfoKind::Starting) => Some("Starting PengWM\u{2026}"),
+            RowKind::Info(InfoKind::NoWorkspaces) => Some("No workspaces"),
+            RowKind::Separator => None,
+        }
+    }
+
+    /// Borrows workspace row metadata for `ws_idx` from the retained snapshot.
+    pub fn workspace_row(&self, ws_idx: u32) -> Option<WorkspaceRow<'_>> {
+        let ws = self.snapshot.as_deref()?.workspaces.get(ws_idx as usize)?;
+        Some(WorkspaceRow {
+            label: &ws.name,
+            active: ws.active,
+            count: (ws.window_count > 0).then_some(ws.window_count),
+            id: ws_idx.checked_add(1)?,
+        })
+    }
+
     /// Returns `true` when content overflows the clamped viewport enough to scroll.
     pub fn is_scrollable(&self) -> bool {
         self.max_scroll > 0.5
@@ -206,98 +294,126 @@ impl DropdownLayout {
     }
 }
 
-/// Builds the ordered list of dropdown rows matching the previous native-menu content.
-pub fn build_rows(
+#[inline]
+fn push_row(rows: &mut Vec<RowLayout>, top: &mut f64, kind: RowKind) {
+    let height = kind.height();
+    rows.push(RowLayout {
+        kind,
+        top: *top,
+        height,
+    });
+    *top += height;
+}
+
+/// Formats a non-negative workspace count into a caller-owned stack buffer
+/// without Rust heap allocation.
+pub fn format_count(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+/// Builds a pre-sized `Vec<RowLayout>` in a single pass and computes dropdown dimensions
+/// and scroll bounds, retaining `bar_state` only when populated workspace rows reference it.
+pub fn build_layout(
     is_waiting_for_accessibility: bool,
-    bar_state: Option<&BarState>,
+    bar_state: Option<Arc<BarState>>,
     update_tag: Option<&str>,
-) -> Vec<RowKind> {
-    if is_waiting_for_accessibility {
-        return vec![
-            RowKind::Action {
-                label: "PengWM needs Accessibility \u{26A0}".into(),
-                action: DropdownAction::OpenAccessibility,
-            },
-            RowKind::Info {
-                label: "Waiting for Accessibility\u{2026}".into(),
-            },
-            RowKind::Separator,
-            RowKind::Action {
-                label: "Quit PengWM".into(),
-                action: DropdownAction::Quit,
-            },
-        ];
-    }
+    screen_usable_height: f64,
+) -> DropdownLayout {
+    let mut top = PADDING_Y;
 
-    let mut rows = Vec::new();
+    let (rows, snapshot, update_label) = if is_waiting_for_accessibility {
+        let mut rows = Vec::with_capacity(4);
+        push_row(
+            &mut rows,
+            &mut top,
+            RowKind::Action(StaticAction::OpenAccessibility),
+        );
+        push_row(
+            &mut rows,
+            &mut top,
+            RowKind::Info(InfoKind::WaitingForAccessibility),
+        );
+        push_row(&mut rows, &mut top, RowKind::Separator);
+        push_row(&mut rows, &mut top, RowKind::Action(StaticAction::Quit));
+        (rows, None, None)
+    } else {
+        let had_bar_state = bar_state.is_some();
+        let populated_state = bar_state.filter(|state| !state.workspaces.is_empty());
+        let update_rows = usize::from(update_tag.is_some()) * 4;
+        let body_rows = match populated_state.as_deref() {
+            None => 1,
+            Some(state) => state
+                .workspaces
+                .iter()
+                .map(|ws| 1 + ws.windows.len().max(1))
+                .sum(),
+        };
+        let mut rows = Vec::with_capacity(update_rows + body_rows + 2);
 
-    if let Some(tag) = update_tag {
-        rows.push(RowKind::Info {
-            label: format!("Update available: {tag}"),
+        let update_label = update_tag.map(|tag| {
+            push_row(
+                &mut rows,
+                &mut top,
+                RowKind::Info(InfoKind::UpdateAvailable),
+            );
+            push_row(
+                &mut rows,
+                &mut top,
+                RowKind::Action(StaticAction::RunUpdateNow),
+            );
+            push_row(
+                &mut rows,
+                &mut top,
+                RowKind::Action(StaticAction::SkipUpdate),
+            );
+            push_row(&mut rows, &mut top, RowKind::Separator);
+            format!("Update available: {tag}")
         });
-        rows.push(RowKind::Action {
-            label: "Update now\u{2026}".into(),
-            action: DropdownAction::RunUpdateNow,
-        });
-        rows.push(RowKind::Action {
-            label: "Skip this version".into(),
-            action: DropdownAction::SkipUpdate,
-        });
-        rows.push(RowKind::Separator);
-    }
 
-    match bar_state {
-        None => {
-            rows.push(RowKind::Info {
-                label: "Starting PengWM\u{2026}".into(),
-            });
-        }
-        Some(state) if state.workspaces.is_empty() => {
-            rows.push(RowKind::Info {
-                label: "No workspaces".into(),
-            });
-        }
-        Some(state) => {
-            for (i, ws) in state.workspaces.iter().enumerate() {
-                let id = i as u32 + 1;
-                rows.push(RowKind::Workspace {
-                    label: ws.name.clone(),
-                    active: ws.active,
-                    count: (ws.window_count > 0).then_some(ws.window_count),
-                    id,
-                });
-                if ws.windows.is_empty() {
-                    rows.push(RowKind::SubItem {
-                        label: "(empty)".into(),
-                    });
+        match populated_state.as_deref() {
+            None => {
+                let info = if had_bar_state {
+                    InfoKind::NoWorkspaces
                 } else {
-                    for app in &ws.windows {
-                        rows.push(RowKind::SubItem { label: app.clone() });
+                    InfoKind::Starting
+                };
+                push_row(&mut rows, &mut top, RowKind::Info(info));
+            }
+            Some(state) => {
+                for (ws_i, ws) in state.workspaces.iter().enumerate() {
+                    let ws_idx = ws_i as u32;
+                    push_row(&mut rows, &mut top, RowKind::Workspace { ws_idx });
+                    if ws.windows.is_empty() {
+                        push_row(&mut rows, &mut top, RowKind::EmptySubItem);
+                    } else {
+                        for win_i in 0..ws.windows.len() {
+                            push_row(
+                                &mut rows,
+                                &mut top,
+                                RowKind::SubItem {
+                                    ws_idx,
+                                    win_idx: win_i as u32,
+                                },
+                            );
+                        }
                     }
                 }
             }
         }
-    }
 
-    rows.push(RowKind::Separator);
-    rows.push(RowKind::Action {
-        label: "Quit PengWM".into(),
-        action: DropdownAction::Quit,
-    });
-
-    rows
-}
-
-/// Computes top-down row positions, total content height, and display-clamped viewport height.
-pub fn compute_layout(rows: Vec<RowKind>, screen_usable_height: f64) -> DropdownLayout {
-    let mut top = PADDING_Y;
-    let mut laid_out = Vec::with_capacity(rows.len());
-
-    for kind in rows {
-        let height = kind.height();
-        laid_out.push(RowLayout { kind, top, height });
-        top += height;
-    }
+        push_row(&mut rows, &mut top, RowKind::Separator);
+        push_row(&mut rows, &mut top, RowKind::Action(StaticAction::Quit));
+        (rows, populated_state, update_label)
+    };
 
     let content_height = top + PADDING_Y;
     let viewport_height = if screen_usable_height.is_finite() && screen_usable_height > 0.0 {
@@ -310,11 +426,13 @@ pub fn compute_layout(rows: Vec<RowKind>, screen_usable_height: f64) -> Dropdown
     let max_scroll = (content_height - viewport_height).max(0.0);
 
     DropdownLayout {
-        rows: laid_out,
+        rows,
         width: PANEL_WIDTH,
         content_height,
         viewport_height,
         max_scroll,
+        snapshot,
+        update_label,
     }
 }
 

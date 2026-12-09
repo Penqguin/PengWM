@@ -648,26 +648,29 @@ impl<B: AxObserverBackend> ObservationCore<B> {
         evicted
     }
 
-    /// Evict every cached element not in `keep` and clear its registration
-    /// records from its observer, returning the eviction count.
-    pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
+    /// Evict every untracked cached element and clear its observer registration
+    /// records, returning the eviction count. `is_tracked` must not re-enter
+    /// observation state.
+    pub(crate) fn prune_untracked(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
         let mut state = self.state.borrow_mut();
-        let mut evicted: Vec<(WindowId, i32)> = Vec::new();
-        state.elements.retain(|&wid, entry| {
-            if keep.contains(&wid) {
+        let ObservationState {
+            elements,
+            observers,
+            ..
+        } = &mut *state;
+        let mut evicted = 0;
+        elements.retain(|&wid, entry| {
+            if is_tracked(wid) {
                 true
             } else {
-                evicted.push((wid, entry.pid));
+                if let Some(obs) = observers.get_mut(&entry.pid) {
+                    clear_window_registrations(&mut obs.registered, wid);
+                }
+                evicted += 1;
                 false
             }
         });
-        let count = evicted.len();
-        for (wid, pid) in evicted {
-            if let Some(obs) = state.observers.get_mut(&pid) {
-                clear_window_registrations(&mut obs.registered, wid);
-            }
-        }
-        count
+        evicted
     }
 
     fn enroll_app_notifications(&self, pid: i32) {
@@ -924,8 +927,8 @@ impl WindowObservation {
         self.core.retire_pid(pid)
     }
 
-    pub(crate) fn prune_untracked(&self, keep: &HashSet<WindowId>) -> usize {
-        self.core.prune_untracked(keep)
+    pub(crate) fn prune_untracked(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
+        self.core.prune_untracked(is_tracked)
     }
 }
 

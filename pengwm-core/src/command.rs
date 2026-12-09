@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::tree::{Direction, SplitDirection, WindowId};
 use crate::workspace::LayoutPreset;
 use serde::{Deserialize, Serialize};
@@ -350,7 +352,7 @@ pub struct BarWorkspace {
     /// Display names of the apps owning each window in this workspace (e.g.
     /// `["Safari", "Terminal"]`). One entry per window; consumers that only
     /// need counts ignore it.
-    pub windows: Vec<String>,
+    pub windows: Vec<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]

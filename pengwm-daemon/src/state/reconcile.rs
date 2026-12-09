@@ -164,12 +164,12 @@ impl StateManager {
 
     /// Evict cached elements for windows the store doesn't track — the one
     /// rule that gives every cached ref a release path, no matter which
-    /// notification was missed. The `keep` set is the store's tracked
-    /// windows: parked and popup members stay tracked while they wait, so
-    /// prunes never touch live state.
-    fn prune_untracked_elements(&mut self) {
-        let keep: HashSet<WindowId> = self.store.all_window_pids().keys().copied().collect();
-        let evicted = self.os.prune_untracked_elements(&keep);
+    /// notification was missed. The store keeps parked and popup members
+    /// tracked, preserving their cached elements.
+    fn prune_untracked_elements(&self) {
+        let evicted = self
+            .os
+            .prune_untracked_elements(&|wid| self.store.contains(wid));
         if evicted > 0 {
             log::debug!(
                 "prune: released {} cached element(s) for windows the store doesn't track",

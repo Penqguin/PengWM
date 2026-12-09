@@ -326,9 +326,22 @@ fn publish_bar_state_resolves_labels_directly_through_app_identities() {
     sm.on_window_created(300, 43);
     handle.inject_window(44, 400);
     sm.on_window_created(400, 44);
+    let first_unknown_windows = latest_state(&bar_rx)
+        .workspaces
+        .into_iter()
+        .next()
+        .unwrap()
+        .windows;
+    let first_labels: Vec<&str> = first_unknown_windows.iter().map(AsRef::as_ref).collect();
     assert_eq!(
-        latest_state(&bar_rx).workspaces[0].windows,
+        first_labels,
         vec!["unknown", "unknown", "unknown", "unknown"]
+    );
+    assert!(
+        first_unknown_windows
+            .windows(2)
+            .all(|pair| std::sync::Arc::ptr_eq(&pair[0], &pair[1])),
+        "all unknown window labels must share the same Arc<str> allocation"
     );
 
     // Inject names/bundles after creation; without a separate StateManager
@@ -343,18 +356,40 @@ fn publish_bar_state_resolves_labels_directly_through_app_identities() {
         1,
         "publish_bar_state must batch all owned window pids into one app_identities call"
     );
-    let expected_for_order: Vec<String> = sm.workspaces[0]
+    let published_windows = latest_state(&bar_rx)
+        .workspaces
+        .into_iter()
+        .next()
+        .unwrap()
+        .windows;
+    let published_labels: Vec<&str> = published_windows.iter().map(AsRef::as_ref).collect();
+    let expected_for_order: Vec<&str> = sm.workspaces[0]
         .owned_iter()
         .map(|wid| match wid {
-            100 | 200 => "Terminal".to_owned(),
-            300 => "org.example.BundleOnly".to_owned(),
-            400 => "unknown".to_owned(),
+            100 | 200 => "Terminal",
+            300 => "org.example.BundleOnly",
+            400 => "unknown",
             other => panic!("unexpected window id {other}"),
         })
         .collect();
-    assert_eq!(
-        latest_state(&bar_rx).workspaces[0].windows,
-        expected_for_order
+    assert_eq!(published_labels, expected_for_order);
+
+    let terminal_arcs: Vec<_> = published_windows
+        .iter()
+        .filter(|label| label.as_ref() == "Terminal")
+        .collect();
+    assert_eq!(terminal_arcs.len(), 2);
+    assert!(
+        std::sync::Arc::ptr_eq(terminal_arcs[0], terminal_arcs[1]),
+        "same-pid windows must share the AppIdentity Arc<str> allocation"
+    );
+    let remaining_unknown = published_windows
+        .iter()
+        .find(|label| label.as_ref() == "unknown")
+        .expect("window 400 remains unknown");
+    assert!(
+        std::sync::Arc::ptr_eq(remaining_unknown, &first_unknown_windows[0]),
+        "unknown labels across publishes must reuse the shared static Arc<str>"
     );
 }
 

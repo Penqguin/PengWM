@@ -1,14 +1,16 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
 use pengwm_core::command::{BarState, BarWorkspace};
 
-fn sample_bar_state() -> BarState {
-    BarState {
+fn sample_bar_state() -> Arc<BarState> {
+    Arc::new(BarState {
         workspaces: vec![
             BarWorkspace {
                 name: "1 · Term".into(),
                 window_count: 2,
                 active: true,
-                windows: vec!["Ghostty".into(), "Zed".into()],
+                windows: vec![Arc::from("Ghostty"), Arc::from("Zed")],
             },
             BarWorkspace {
                 name: "2 · Web".into(),
@@ -18,22 +20,48 @@ fn sample_bar_state() -> BarState {
             },
         ],
         active_workspace: 0,
-    }
+    })
 }
 
-fn many_workspaces_state(count: usize) -> BarState {
+fn many_workspaces_state(count: usize) -> Arc<BarState> {
+    let safari: Arc<str> = Arc::from("Safari");
+    let terminal: Arc<str> = Arc::from("Terminal");
     let workspaces = (0..count)
         .map(|i| BarWorkspace {
             name: format!("{} · WS{}", i + 1, i + 1),
             window_count: 2,
             active: i == 0,
-            windows: vec!["Safari".into(), "Terminal".into()],
+            windows: vec![Arc::clone(&safari), Arc::clone(&terminal)],
         })
         .collect();
-    BarState {
+    Arc::new(BarState {
         workspaces,
         active_workspace: 0,
-    }
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RowSummary<'a> {
+    kind: RowKind,
+    label: Option<&'a str>,
+    action: Option<DropdownAction>,
+    workspace: Option<WorkspaceRow<'a>>,
+}
+
+fn summarize_rows(layout: &DropdownLayout) -> Vec<RowSummary<'_>> {
+    layout
+        .rows
+        .iter()
+        .map(|row| RowSummary {
+            kind: row.kind,
+            label: layout.row_label(row.kind),
+            action: row.kind.action(),
+            workspace: match row.kind {
+                RowKind::Workspace { ws_idx } => layout.workspace_row(ws_idx),
+                _ => None,
+            },
+        })
+        .collect()
 }
 
 #[test]
@@ -54,147 +82,237 @@ fn rect2d_contains_checks_half_open_bounds() {
 #[test]
 fn row_kind_action_maps_only_clickable_rows() {
     assert_eq!(
-        RowKind::Action {
-            label: "Quit".into(),
-            action: DropdownAction::Quit,
-        }
-        .action(),
+        RowKind::Action(StaticAction::Quit).action(),
         Some(DropdownAction::Quit)
     );
     assert_eq!(
-        RowKind::Workspace {
-            label: "1 · Term".into(),
-            active: true,
-            count: Some(2),
-            id: 1,
-        }
-        .action(),
+        RowKind::Workspace { ws_idx: 0 }.action(),
         Some(DropdownAction::SwitchWorkspace(1))
     );
+    assert_eq!(RowKind::Workspace { ws_idx: u32::MAX }.action(), None);
     assert_eq!(
         RowKind::SubItem {
-            label: "Safari".into()
+            ws_idx: 0,
+            win_idx: 0,
         }
         .action(),
         None
     );
-    assert_eq!(
-        RowKind::Info {
-            label: "Status".into()
-        }
-        .action(),
-        None
-    );
+    assert_eq!(RowKind::EmptySubItem.action(), None);
+    assert_eq!(RowKind::Info(InfoKind::Starting).action(), None);
     assert_eq!(RowKind::Separator.action(), None);
 }
 
 #[test]
-fn build_rows_waiting_for_accessibility_ignores_state_and_update() {
+fn build_layout_waiting_for_accessibility_ignores_state_and_update() {
     let state = sample_bar_state();
-    let rows = build_rows(true, Some(&state), Some("v0.9.9"));
+    let weak_state = Arc::downgrade(&state);
+    let layout = build_layout(true, Some(state), Some("v0.9.9"), 1000.0);
+    assert!(
+        layout.snapshot().is_none(),
+        "waiting layout must not retain BarState snapshot"
+    );
+    assert!(
+        weak_state.upgrade().is_none(),
+        "waiting layout must release unused BarState immediately"
+    );
+    assert_eq!(layout.rows.len(), layout.rows.capacity());
     assert_eq!(
-        rows,
+        summarize_rows(&layout),
         vec![
-            RowKind::Action {
-                label: "PengWM needs Accessibility \u{26A0}".into(),
-                action: DropdownAction::OpenAccessibility,
+            RowSummary {
+                kind: RowKind::Action(StaticAction::OpenAccessibility),
+                label: Some("PengWM needs Accessibility \u{26A0}"),
+                action: Some(DropdownAction::OpenAccessibility),
+                workspace: None,
             },
-            RowKind::Info {
-                label: "Waiting for Accessibility\u{2026}".into(),
+            RowSummary {
+                kind: RowKind::Info(InfoKind::WaitingForAccessibility),
+                label: Some("Waiting for Accessibility\u{2026}"),
+                action: None,
+                workspace: None,
             },
-            RowKind::Separator,
-            RowKind::Action {
-                label: "Quit PengWM".into(),
-                action: DropdownAction::Quit,
+            RowSummary {
+                kind: RowKind::Separator,
+                label: None,
+                action: None,
+                workspace: None,
+            },
+            RowSummary {
+                kind: RowKind::Action(StaticAction::Quit),
+                label: Some("Quit PengWM"),
+                action: Some(DropdownAction::Quit),
+                workspace: None,
             },
         ]
     );
 }
 
 #[test]
-fn build_rows_none_state_shows_starting_placeholder_and_quit() {
-    let rows = build_rows(false, None, None);
+fn build_layout_none_state_shows_starting_placeholder_and_quit() {
+    let layout = build_layout(false, None, None, 1000.0);
+    assert!(layout.snapshot().is_none());
+    assert_eq!(layout.rows.len(), layout.rows.capacity());
     assert_eq!(
-        rows,
+        summarize_rows(&layout),
         vec![
-            RowKind::Info {
-                label: "Starting PengWM\u{2026}".into(),
+            RowSummary {
+                kind: RowKind::Info(InfoKind::Starting),
+                label: Some("Starting PengWM\u{2026}"),
+                action: None,
+                workspace: None,
             },
-            RowKind::Separator,
-            RowKind::Action {
-                label: "Quit PengWM".into(),
-                action: DropdownAction::Quit,
+            RowSummary {
+                kind: RowKind::Separator,
+                label: None,
+                action: None,
+                workspace: None,
+            },
+            RowSummary {
+                kind: RowKind::Action(StaticAction::Quit),
+                label: Some("Quit PengWM"),
+                action: Some(DropdownAction::Quit),
+                workspace: None,
             },
         ]
     );
 }
 
 #[test]
-fn build_rows_empty_workspaces_shows_no_workspaces_and_quit() {
-    let state = BarState {
+fn build_layout_empty_workspaces_shows_no_workspaces_and_quit() {
+    let state = Arc::new(BarState {
         workspaces: vec![],
         active_workspace: 0,
-    };
-    let rows = build_rows(false, Some(&state), None);
+    });
+    let weak_state = Arc::downgrade(&state);
+    let layout = build_layout(false, Some(state), None, 1000.0);
+    assert!(
+        layout.snapshot().is_none(),
+        "empty-workspaces layout must not retain BarState snapshot"
+    );
+    assert!(
+        weak_state.upgrade().is_none(),
+        "empty-workspaces layout must release unused BarState immediately"
+    );
+    assert_eq!(layout.rows.len(), layout.rows.capacity());
     assert_eq!(
-        rows,
+        summarize_rows(&layout),
         vec![
-            RowKind::Info {
-                label: "No workspaces".into(),
+            RowSummary {
+                kind: RowKind::Info(InfoKind::NoWorkspaces),
+                label: Some("No workspaces"),
+                action: None,
+                workspace: None,
             },
-            RowKind::Separator,
-            RowKind::Action {
-                label: "Quit PengWM".into(),
-                action: DropdownAction::Quit,
+            RowSummary {
+                kind: RowKind::Separator,
+                label: None,
+                action: None,
+                workspace: None,
+            },
+            RowSummary {
+                kind: RowKind::Action(StaticAction::Quit),
+                label: Some("Quit PengWM"),
+                action: Some(DropdownAction::Quit),
+                workspace: None,
             },
         ]
     );
 }
 
 #[test]
-fn build_rows_update_banner_and_populated_workspaces_parity() {
+fn build_layout_update_banner_and_populated_workspaces_parity() {
     let state = sample_bar_state();
-    let rows = build_rows(false, Some(&state), Some("v0.6.23"));
+    let layout = build_layout(false, Some(Arc::clone(&state)), Some("v0.6.23"), 1000.0);
+    let retained = layout
+        .snapshot()
+        .expect("populated layout must retain Arc<BarState>");
+    assert!(Arc::ptr_eq(retained, &state));
+    assert_eq!(layout.rows.len(), layout.rows.capacity());
     assert_eq!(
-        rows,
+        summarize_rows(&layout),
         vec![
-            RowKind::Info {
-                label: "Update available: v0.6.23".into(),
+            RowSummary {
+                kind: RowKind::Info(InfoKind::UpdateAvailable),
+                label: Some("Update available: v0.6.23"),
+                action: None,
+                workspace: None,
             },
-            RowKind::Action {
-                label: "Update now\u{2026}".into(),
-                action: DropdownAction::RunUpdateNow,
+            RowSummary {
+                kind: RowKind::Action(StaticAction::RunUpdateNow),
+                label: Some("Update now\u{2026}"),
+                action: Some(DropdownAction::RunUpdateNow),
+                workspace: None,
             },
-            RowKind::Action {
-                label: "Skip this version".into(),
-                action: DropdownAction::SkipUpdate,
+            RowSummary {
+                kind: RowKind::Action(StaticAction::SkipUpdate),
+                label: Some("Skip this version"),
+                action: Some(DropdownAction::SkipUpdate),
+                workspace: None,
             },
-            RowKind::Separator,
-            RowKind::Workspace {
-                label: "1 · Term".into(),
-                active: true,
-                count: Some(2),
-                id: 1,
+            RowSummary {
+                kind: RowKind::Separator,
+                label: None,
+                action: None,
+                workspace: None,
             },
-            RowKind::SubItem {
-                label: "Ghostty".into(),
+            RowSummary {
+                kind: RowKind::Workspace { ws_idx: 0 },
+                label: Some("1 · Term"),
+                action: Some(DropdownAction::SwitchWorkspace(1)),
+                workspace: Some(WorkspaceRow {
+                    label: "1 · Term",
+                    active: true,
+                    count: Some(2),
+                    id: 1,
+                }),
             },
-            RowKind::SubItem {
-                label: "Zed".into(),
+            RowSummary {
+                kind: RowKind::SubItem {
+                    ws_idx: 0,
+                    win_idx: 0,
+                },
+                label: Some("Ghostty"),
+                action: None,
+                workspace: None,
             },
-            RowKind::Workspace {
-                label: "2 · Web".into(),
-                active: false,
-                count: None,
-                id: 2,
+            RowSummary {
+                kind: RowKind::SubItem {
+                    ws_idx: 0,
+                    win_idx: 1,
+                },
+                label: Some("Zed"),
+                action: None,
+                workspace: None,
             },
-            RowKind::SubItem {
-                label: "(empty)".into(),
+            RowSummary {
+                kind: RowKind::Workspace { ws_idx: 1 },
+                label: Some("2 · Web"),
+                action: Some(DropdownAction::SwitchWorkspace(2)),
+                workspace: Some(WorkspaceRow {
+                    label: "2 · Web",
+                    active: false,
+                    count: None,
+                    id: 2,
+                }),
             },
-            RowKind::Separator,
-            RowKind::Action {
-                label: "Quit PengWM".into(),
-                action: DropdownAction::Quit,
+            RowSummary {
+                kind: RowKind::EmptySubItem,
+                label: Some("(empty)"),
+                action: None,
+                workspace: None,
+            },
+            RowSummary {
+                kind: RowKind::Separator,
+                label: None,
+                action: None,
+                workspace: None,
+            },
+            RowSummary {
+                kind: RowKind::Action(StaticAction::Quit),
+                label: Some("Quit PengWM"),
+                action: Some(DropdownAction::Quit),
+                workspace: None,
             },
         ]
     );
@@ -202,13 +320,13 @@ fn build_rows_update_banner_and_populated_workspaces_parity() {
 
 #[test]
 fn compute_layout_fits_without_scroll_and_accumulates_heights() {
-    let rows = build_rows(false, Some(&sample_bar_state()), None);
     // 2 workspaces (24 each) + 3 subitems (20 each) + separator (9) + quit (24) = 141
     // + top & bottom PADDING_Y (12) = 153
-    let layout = compute_layout(rows, 1000.0);
+    let layout = build_layout(false, Some(sample_bar_state()), None, 1000.0);
 
     assert_eq!(layout.width, PANEL_WIDTH);
     assert_eq!(layout.rows.len(), 7);
+    assert_eq!(layout.rows.len(), layout.rows.capacity());
     assert_eq!(layout.rows[0].top, PADDING_Y);
     assert_eq!(layout.rows[0].height, ROW_HEIGHT);
     assert_eq!(layout.rows[1].top, PADDING_Y + ROW_HEIGHT);
@@ -221,8 +339,7 @@ fn compute_layout_fits_without_scroll_and_accumulates_heights() {
 
 #[test]
 fn compute_layout_clamps_overflow_to_seventy_percent_of_screen_height() {
-    let rows = build_rows(false, Some(&many_workspaces_state(12)), None);
-    let layout = compute_layout(rows, 500.0);
+    let layout = build_layout(false, Some(many_workspaces_state(12)), None, 500.0);
 
     assert_eq!(layout.viewport_height, 350.0);
     assert!(layout.content_height > 350.0);
@@ -232,25 +349,24 @@ fn compute_layout_clamps_overflow_to_seventy_percent_of_screen_height() {
 
 #[test]
 fn compute_layout_handles_tiny_and_non_positive_screen_heights() {
-    let rows = build_rows(false, Some(&many_workspaces_state(4)), None);
-    let tiny = compute_layout(rows.clone(), 10.0);
+    let state = many_workspaces_state(4);
+    let tiny = build_layout(false, Some(Arc::clone(&state)), None, 10.0);
     assert_eq!(tiny.viewport_height, ROW_HEIGHT + PADDING_Y * 2.0);
     assert!(tiny.is_scrollable());
 
-    let zero = compute_layout(rows.clone(), 0.0);
+    let zero = build_layout(false, Some(Arc::clone(&state)), None, 0.0);
     assert_eq!(zero.viewport_height, zero.content_height);
     assert!(!zero.is_scrollable());
 
-    let nan = compute_layout(rows, f64::NAN);
+    let nan = build_layout(false, Some(state), None, f64::NAN);
     assert_eq!(nan.viewport_height, nan.content_height);
     assert!(!nan.is_scrollable());
 }
 
 #[test]
 fn hit_test_distinguishes_clickable_rows_margins_and_scroll_offset() {
-    let rows = build_rows(false, Some(&many_workspaces_state(8)), Some("v1.0.0"));
     // Unclamped first so we know exact rows, then clamped to 200.0 (~285.7 * 0.7 = 200)
-    let layout = compute_layout(rows, 280.0);
+    let layout = build_layout(false, Some(many_workspaces_state(8)), Some("v1.0.0"), 280.0);
     assert!(layout.is_scrollable());
 
     let mid_x = PANEL_WIDTH * 0.5;
@@ -314,8 +430,7 @@ fn hit_test_distinguishes_clickable_rows_margins_and_scroll_offset() {
 
 #[test]
 fn clamp_scroll_handles_bounds_and_non_finite_values() {
-    let rows = build_rows(false, Some(&many_workspaces_state(8)), None);
-    let layout = compute_layout(rows, 200.0);
+    let layout = build_layout(false, Some(many_workspaces_state(8)), None, 200.0);
     assert_eq!(layout.clamp_scroll(-15.0), 0.0);
     assert_eq!(layout.clamp_scroll(25.0), 25.0);
     assert_eq!(
@@ -329,13 +444,10 @@ fn clamp_scroll_handles_bounds_and_non_finite_values() {
 
 #[test]
 fn scroll_thumb_rect_tracks_top_middle_bottom_and_min_height() {
-    let short_layout = compute_layout(build_rows(false, Some(&sample_bar_state()), None), 1000.0);
+    let short_layout = build_layout(false, Some(sample_bar_state()), None, 1000.0);
     assert_eq!(short_layout.scroll_thumb_rect(0.0), None);
 
-    let long_layout = compute_layout(
-        build_rows(false, Some(&many_workspaces_state(60)), None),
-        350.0,
-    );
+    let long_layout = build_layout(false, Some(many_workspaces_state(60)), None, 350.0);
     assert!(long_layout.is_scrollable());
 
     let expected_x = PANEL_WIDTH - SCROLL_TRACK_MARGIN - SCROLL_TRACK_WIDTH;
@@ -347,10 +459,7 @@ fn scroll_thumb_rect_tracks_top_middle_bottom_and_min_height() {
     assert_eq!(top.height, SCROLL_THUMB_MIN_HEIGHT);
 
     // Moderate overflow produces a proportional thumb taller than SCROLL_THUMB_MIN_HEIGHT
-    let medium_layout = compute_layout(
-        build_rows(false, Some(&many_workspaces_state(8)), None),
-        400.0,
-    );
+    let medium_layout = build_layout(false, Some(many_workspaces_state(8)), None, 400.0);
     let medium_thumb = medium_layout.scroll_thumb_rect(0.0).unwrap();
     assert!(medium_thumb.height > SCROLL_THUMB_MIN_HEIGHT);
 
@@ -454,4 +563,101 @@ fn appkit_to_cg_rect_flips_y_relative_to_primary_screen_height() {
     let appkit_above = Rect2D::new(1920.0, 1100.0, PANEL_WIDTH, 200.0);
     let cg_above = appkit_to_cg_rect(appkit_above, 900.0);
     assert_eq!(cg_above, Rect2D::new(1920.0, -400.0, PANEL_WIDTH, 200.0));
+}
+
+#[test]
+fn format_count_formats_zero_small_and_max_without_allocation() {
+    let mut buf = [0u8; 20];
+    assert_eq!(format_count(0, &mut buf), "0");
+    assert_eq!(format_count(1, &mut buf), "1");
+    assert_eq!(format_count(9, &mut buf), "9");
+    assert_eq!(format_count(10, &mut buf), "10");
+    assert_eq!(format_count(42, &mut buf), "42");
+    assert_eq!(format_count(123_456, &mut buf), "123456");
+    let max_expected = usize::MAX.to_string();
+    assert_eq!(format_count(usize::MAX, &mut buf), max_expected);
+}
+
+#[test]
+fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_close() {
+    let published: Arc<Mutex<Option<Arc<BarState>>>> = Arc::new(Mutex::new(None));
+
+    let state_v1 = sample_bar_state();
+    let weak_v1 = Arc::downgrade(&state_v1);
+    *published.lock().unwrap() = Some(state_v1);
+
+    // Open dropdown 1 while state_v1 is published.
+    let snap_1 = published.lock().unwrap().as_ref().map(Arc::clone);
+    let layout_1 = build_layout(false, snap_1, None, 1000.0);
+    assert!(Arc::ptr_eq(
+        layout_1.snapshot().unwrap(),
+        published.lock().unwrap().as_ref().unwrap()
+    ));
+
+    // Publish state_v2 while dropdown 1 remains open.
+    let state_v2 = Arc::new(BarState {
+        workspaces: vec![BarWorkspace {
+            name: "1 · Code".into(),
+            window_count: 1,
+            active: true,
+            windows: vec![Arc::from("Alacritty")],
+        }],
+        active_workspace: 0,
+    });
+    let prev = published.lock().unwrap().replace(Arc::clone(&state_v2));
+    drop(prev);
+
+    // Open snapshot remains frozen on state_v1 even after publication replaced the controller slot.
+    assert!(weak_v1.upgrade().is_some());
+    assert_eq!(
+        layout_1.workspace_row(0),
+        Some(WorkspaceRow {
+            label: "1 · Term",
+            active: true,
+            count: Some(2),
+            id: 1,
+        })
+    );
+    assert_eq!(
+        layout_1.row_label(RowKind::SubItem {
+            ws_idx: 0,
+            win_idx: 0,
+        }),
+        Some("Ghostty")
+    );
+    assert_eq!(
+        layout_1.row_label(RowKind::SubItem {
+            ws_idx: 0,
+            win_idx: 1,
+        }),
+        Some("Zed")
+    );
+
+    // Opening dropdown 2 picks up state_v2 cleanly.
+    let snap_2 = published.lock().unwrap().as_ref().map(Arc::clone);
+    let layout_2 = build_layout(false, snap_2, None, 1000.0);
+    assert!(Arc::ptr_eq(layout_2.snapshot().unwrap(), &state_v2));
+    assert_eq!(
+        layout_2.workspace_row(0),
+        Some(WorkspaceRow {
+            label: "1 · Code",
+            active: true,
+            count: Some(1),
+            id: 1,
+        })
+    );
+    assert_eq!(
+        layout_2.row_label(RowKind::SubItem {
+            ws_idx: 0,
+            win_idx: 0,
+        }),
+        Some("Alacritty")
+    );
+
+    // Closing dropdown 1 drops the last reference to state_v1.
+    drop(layout_1);
+    assert!(
+        weak_v1.upgrade().is_none(),
+        "frozen v1 snapshot must be freed once dropdown 1 closes"
+    );
 }
