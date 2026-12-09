@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.24 — Lower memory use in the menubar and AX sweep (2026-12-08)
+
+- Replace the native menubar menu with a CPU-drawn dropdown that avoids loading the macOS Liquid Glass rendering stack when opened.
+- Build the dropdown from one shared workspace snapshot and reuse app labels across windows.
+- Prune stale Accessibility elements directly against the tracked window index, without allocating temporary collections.
+- Rust integrations that implement `OsAdapter` or construct menubar state should update to the membership predicate and shared label and snapshot types.
+
 ## v0.6.23 — Smaller daemon and faster layout (2026-12-08)
 
 - Stream split rectangles directly through the layout tree, reducing temporary allocations during layout and drag handling.
