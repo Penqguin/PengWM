@@ -1132,6 +1132,9 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn classify_click(&self, x: f64, y: f64) -> ClickTarget {
+        if crate::macos::menubar::contains_recent_dropdown_point(x, y) {
+            return ClickTarget::SystemUi;
+        }
         cg_window_level::classify_click_at(x, y, &self.active_displays(), std::process::id() as i32)
     }
 }

@@ -8,6 +8,63 @@ extern "C" {
 }
 
 #[test]
+fn dropdown_escape_state_swallows_press_repeats_and_matching_keyup() {
+    let mut state = DropdownEscapeState::default();
+
+    // Closed dropdown passes Escape through untouched.
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 0, false, false),
+        EscapeOutcome::Pass
+    );
+    assert_eq!(
+        state.on_event(kCGEventKeyUp, 0x35, 0, false, false),
+        EscapeOutcome::Pass
+    );
+
+    // Modified Escape passes through even while open.
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 1 << 20, false, true),
+        EscapeOutcome::Pass
+    );
+
+    // Initial bare Escape while open dismisses and swallows.
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 0, false, true),
+        EscapeOutcome::DismissAndSwallow
+    );
+
+    // Autorepeat Escape while closing/closed is swallowed without leaking.
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 0, true, true),
+        EscapeOutcome::SwallowOnly
+    );
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 0, true, false),
+        EscapeOutcome::SwallowOnly
+    );
+
+    // Unrelated key-up passes through while Escape key-up is still pending.
+    assert_eq!(
+        state.on_event(kCGEventKeyUp, 0x04, 0, false, false),
+        EscapeOutcome::Pass
+    );
+
+    // Matching Escape key-up is swallowed once, then state resets.
+    assert_eq!(
+        state.on_event(kCGEventKeyUp, 0x35, 0, false, false),
+        EscapeOutcome::SwallowOnly
+    );
+    assert_eq!(
+        state.on_event(kCGEventKeyUp, 0x35, 0, false, false),
+        EscapeOutcome::Pass
+    );
+    assert_eq!(
+        state.on_event(kCGEventKeyDown, 0x35, 0, false, false),
+        EscapeOutcome::Pass
+    );
+}
+
+#[test]
 #[ignore = "requires Accessibility permission and a GUI session"]
 fn native_tap_recovers_and_releases_callback_context() {
     assert!(crate::macos::ax_element::is_process_trusted());

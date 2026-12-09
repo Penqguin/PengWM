@@ -7,6 +7,7 @@ pub mod event_tap;
 pub mod hud;
 #[cfg(target_os = "macos")]
 pub mod menubar;
+pub(crate) mod menubar_layout;
 pub mod ns_workspace;
 pub mod spaces;
 pub(crate) mod window_writer;

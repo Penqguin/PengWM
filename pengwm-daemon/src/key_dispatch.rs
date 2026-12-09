@@ -10,6 +10,11 @@ use crate::config::Settings;
 
 const MODIFIER_MASK: ModifierFlags = MODIFIER_CMD | MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT;
 
+/// True only for Escape with no command, option, control, or shift modifiers.
+pub(crate) fn is_bare_escape(keycode: u16, raw_flags: u64) -> bool {
+    keycode == 0x35 && (raw_flags & MODIFIER_MASK) == 0
+}
+
 /// System shortcuts that must never be intercepted, even if user binds them.
 const SYSTEM_SAFE_SHORTCUTS: &[(u16, ModifierFlags)] = &[
     (0x30, MODIFIER_CMD),                  // Cmd+Tab — app switcher
@@ -109,6 +114,11 @@ impl KeyDispatcher {
     /// Whether a previously triggered prefix chord is still armed at `now`.
     pub fn is_armed(&self, now: Instant) -> bool {
         matches!(self.armed_until, Some(until) if now <= until)
+    }
+
+    /// Clear any armed prefix chord (e.g., when Escape dismisses the menubar dropdown).
+    pub fn cancel_prefix(&mut self) {
+        self.armed_until = None;
     }
 
     /// Classify one keydown event at `now` and advance prefix state.

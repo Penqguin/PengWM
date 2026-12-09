@@ -6,6 +6,26 @@ fn now() -> Instant {
     Instant::now()
 }
 
+#[test]
+fn bare_escape_requires_no_standard_modifiers() {
+    assert!(is_bare_escape(0x35, 0));
+    assert!(!is_bare_escape(0x35, MODIFIER_CMD));
+    assert!(!is_bare_escape(0x34, 0));
+}
+
+#[test]
+fn cancel_prefix_disarms_active_prefix_window() {
+    let mut dispatcher = default_dispatcher();
+    let t = now();
+    assert_eq!(
+        dispatcher.on_keydown(0x31, MODIFIER_ALT, false, t),
+        KeyDecision::Swallow
+    );
+    assert!(dispatcher.is_armed(t));
+    dispatcher.cancel_prefix();
+    assert!(!dispatcher.is_armed(t));
+}
+
 fn default_dispatcher() -> KeyDispatcher {
     KeyDispatcher::new(KeybindConfig::default(), PrefixConfig::default())
 }

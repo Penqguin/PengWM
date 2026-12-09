@@ -24,6 +24,8 @@ const kCGEventLeftMouseDown: u32 = 1;
 #[allow(non_upper_case_globals)]
 const kCGEventKeyDown: u32 = 10;
 #[allow(non_upper_case_globals)]
+const kCGEventKeyUp: u32 = 11;
+#[allow(non_upper_case_globals)]
 const kCGSessionEventTap: u32 = 1;
 #[allow(non_upper_case_globals)]
 const kCGHeadInsertEventTap: u32 = 0;
@@ -138,8 +140,9 @@ pub fn start(
         event_tx,
         dispatcher: Arc::clone(&dispatcher),
         tap: std::ptr::null_mut(),
+        escape_state: DropdownEscapeState::default(),
     };
-    let event_mask = CGEventMaskBit(kCGEventKeyDown);
+    let event_mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
     let handle = unsafe {
         create_tap_handle(
             kCGEventTapOptionDefault, // active filter: returning NULL swallows the event
@@ -191,10 +194,53 @@ pub fn start_click_observer(event_tx: mpsc::SyncSender<DaemonEvent>) -> Option<C
     handle.map(ClickTap)
 }
 
+#[derive(Debug, Default)]
+struct DropdownEscapeState {
+    swallowing_escape_up: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeOutcome {
+    Pass,
+    SwallowOnly,
+    DismissAndSwallow,
+}
+
+impl DropdownEscapeState {
+    fn on_event(
+        &mut self,
+        etype: u32,
+        keycode: u16,
+        flags: u64,
+        is_repeat: bool,
+        dropdown_open: bool,
+    ) -> EscapeOutcome {
+        if etype == kCGEventKeyUp {
+            if keycode == 0x35 && self.swallowing_escape_up {
+                self.swallowing_escape_up = false;
+                return EscapeOutcome::SwallowOnly;
+            }
+            return EscapeOutcome::Pass;
+        }
+        if etype == kCGEventKeyDown
+            && crate::key_dispatch::is_bare_escape(keycode, flags)
+            && (dropdown_open || (is_repeat && self.swallowing_escape_up))
+        {
+            self.swallowing_escape_up = true;
+            if !is_repeat && dropdown_open {
+                return EscapeOutcome::DismissAndSwallow;
+            }
+            return EscapeOutcome::SwallowOnly;
+        }
+        EscapeOutcome::Pass
+    }
+}
+
 struct Context {
     event_tx: mpsc::SyncSender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
     tap: CFMachPortRef,
+    escape_state: DropdownEscapeState,
 }
 
 impl TapContext for Context {
@@ -244,7 +290,7 @@ unsafe extern "C" fn event_tap_callback(
     event: CGEventRef,
     refcon: *mut c_void,
 ) -> CGEventRef {
-    let ctx = &*refcon.cast::<Context>();
+    let ctx = &mut *refcon.cast::<Context>();
     // Active taps are auto-disabled by the OS on timeout or user input changes.
     // Re-enable fail-open so keybinds keep working.
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
@@ -255,6 +301,35 @@ unsafe extern "C" fn event_tap_callback(
     let keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
     let flags = CGEventGetFlags(event);
     let is_repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+
+    match ctx.escape_state.on_event(
+        etype,
+        keycode,
+        flags,
+        is_repeat,
+        crate::macos::menubar::is_open(),
+    ) {
+        EscapeOutcome::DismissAndSwallow => {
+            if let Ok(mut dispatcher) = ctx.dispatcher.lock() {
+                dispatcher.cancel_prefix();
+            }
+            crate::macos::menubar::dismiss_from_event_tap(crate::macos::menubar::open_generation());
+            return std::ptr::null_mut();
+        }
+        EscapeOutcome::SwallowOnly => {
+            if etype == kCGEventKeyDown {
+                if let Ok(mut dispatcher) = ctx.dispatcher.lock() {
+                    dispatcher.cancel_prefix();
+                }
+            }
+            return std::ptr::null_mut();
+        }
+        EscapeOutcome::Pass => {
+            if etype != kCGEventKeyDown {
+                return event;
+            }
+        }
+    }
 
     log::debug!(
         "[tap] keydown keycode={:#04x} flags={:#x} repeat={}",
