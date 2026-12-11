@@ -56,7 +56,26 @@ Live macOS 27.2.1 (ARM64) `footprint`, `heap -s`, and `leaks` comparison on `tar
 
 ## Consequences
 
-- **Flat ~13 MB UI-mode footprint after menubar use:** Opening, hovering, scrolling, and clicking the **Menubar dropdown** no longer faults in `NSGlassEffectView`, `SwiftUI`, `AttributeGraph`, `AGXMetalG16X`, `CoreUI Image Data`, or `Accelerate Framework`.
+- **Lower first-open footprint in the measured session:** The CPU-drawn dropdown avoids the native menu's Liquid Glass path. The table above measures a single open. It does not characterize repeated redraws.
 - **Simpler run-loop assumptions:** Without `NSMenu` tracking (`NSEventTrackingRunLoopMode`), menubar clicks never enter modal menu-tracking loops.
 - **Trade-offs accepted:** The dropdown trades native macOS Liquid Glass styling, arrow-key navigation, and native `NSMenu` accessibility semantics for a plain CPU-drawn dark surface matching **Workspace pill**; pointer interaction, hover, scroll, and `Esc` dismissal remain responsive.
 - **Validation:** Pure layout, scroll-clamping, hit-testing, and display-clamping logic is unit-tested in `pengwm-daemon/src/macos/tests/menubar_layout.rs`; live macOS 27 validation must confirm `footprint` and `heap -s` before and after opening and clicking the dropdown.
+
+## Follow-up: Isolate the hover highlight
+
+Repeated transitions between rows drove the 0.6.24 daemon to a 137.7 MiB
+physical-footprint peak on macOS 27.2.1. A separate AppKit probe reproduced
+the spike and showed most of the extra footprint in graphics allocations
+and IOSurfaces. Limiting the dirty area to two rows still reproduced it.
+
+The dropdown content stays CPU-drawn. One row-sized, layer-backed view
+draws the hover highlight and moves between actionable rows without
+invalidating the content. It ignores hit tests, is clipped to the visible
+row area, and is released with the dropdown. Scrolling still repaints the
+viewport as its contents change.
+
+In the standalone AppKit probe, 700 alternating hover transitions peaked
+at 167.2 MiB with the original renderer and 18.9–19.1 MiB with the
+isolated highlight. Opening the patched dropdown without moving the
+pointer peaked at 20.0 MiB in the same probe. The probe exercises the
+real dropdown without starting the full daemon.

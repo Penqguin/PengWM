@@ -518,6 +518,13 @@ fn rect_to_cg(frame: NSRect, primary_height: f64) -> layout::Rect2D {
     )
 }
 
+fn appkit_rect(rect: layout::Rect2D) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x, rect.y),
+        NSSize::new(rect.width, rect.height),
+    )
+}
+
 fn set_open_rect(frame: NSRect, primary_height: f64) {
     if let Ok(mut guard) = HIT_GUARD.lock() {
         guard.open_rect = Some(rect_to_cg(frame, primary_height));
@@ -738,10 +745,7 @@ fn open_dropdown(target: &DropdownTarget) {
             dropdown_layout.width,
             dropdown_layout.viewport_height,
         );
-        let panel_rect = NSRect::new(
-            NSPoint::new(frame.x, frame.y),
-            NSSize::new(frame.width, frame.height),
-        );
+        let panel_rect = appkit_rect(frame);
 
         let panel: Retained<DropdownPanel> = unsafe {
             let allocated = DropdownPanel::alloc(mtm);
@@ -771,7 +775,7 @@ fn open_dropdown(target: &DropdownTarget) {
             layout: dropdown_layout,
             styles: DrawTextStyles::new(),
             scroll: Cell::new(0.0),
-            hovered: Cell::new(None),
+            highlight: HoverHighlight::new(mtm),
             target: target_retained,
         });
         let view_rect = NSRect::new(
@@ -798,6 +802,7 @@ fn open_dropdown(target: &DropdownTarget) {
             )
         };
         view.addTrackingArea(&tracking_area);
+        view.addSubview(&view.ivars().highlight);
         panel.setContentView(Some(&view));
 
         let generation = OPEN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
@@ -853,7 +858,7 @@ struct ViewIvars {
     layout: layout::DropdownLayout,
     styles: DrawTextStyles,
     scroll: Cell<f64>,
-    hovered: Cell<Option<usize>>,
+    highlight: Retained<HoverHighlight>,
     target: Retained<DropdownTarget>,
 }
 
@@ -982,31 +987,14 @@ define_class!(
 
                 let iv = self.ivars();
                 let scroll = iv.scroll.get();
-                let hovered = iv.hovered.get();
                 let styles = &iv.styles;
                 let row_right = iv.layout.row_right_edge();
                 let text_right = (row_right - (layout::ITEM_PADDING_X - layout::PADDING_X)).max(0.0);
 
-                for (idx, row) in iv.layout.rows.iter().enumerate() {
+                for row in &iv.layout.rows {
                     let y = row.top - scroll;
                     if y + row.height < 0.0 || y > bounds.size.height {
                         continue;
-                    }
-                    if hovered == Some(idx) && row.kind.action().is_some() {
-                        NSColor::colorWithWhite_alpha(1.0, 0.12).setFill();
-                        let hover_rect = NSRect::new(
-                            NSPoint::new(layout::PADDING_X, y + 1.0),
-                            NSSize::new(
-                                (row_right - layout::PADDING_X).max(0.0),
-                                (row.height - 2.0).max(0.0),
-                            ),
-                        );
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                            hover_rect,
-                            HOVER_CORNER_RADIUS,
-                            HOVER_CORNER_RADIUS,
-                        )
-                        .fill();
                     }
 
                     match row.kind {
@@ -1109,10 +1097,7 @@ define_class!(
                     NSColor::colorWithWhite_alpha(1.0, 0.28).setFill();
                     let radius = layout::SCROLL_TRACK_WIDTH / 2.0;
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        NSRect::new(
-                            NSPoint::new(thumb.x, thumb.y),
-                            NSSize::new(thumb.width, thumb.height),
-                        ),
+                        appkit_rect(thumb),
                         radius,
                         radius,
                     )
@@ -1151,9 +1136,7 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            if self.ivars().hovered.replace(None).is_some() {
-                self.setNeedsDisplay(true);
-            }
+            self.ivars().highlight.update(None);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -1187,19 +1170,11 @@ define_class!(
             };
             let old_scroll = iv.scroll.get();
             let new_scroll = iv.layout.clamp_scroll(old_scroll - delta);
-            let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            let new_hovered = iv.layout.hit_test(point.x, point.y, new_scroll);
-            let scroll_changed = new_scroll != old_scroll;
-            let hover_changed = new_hovered != iv.hovered.get();
-            if scroll_changed {
+            if new_scroll != old_scroll {
                 iv.scroll.set(new_scroll);
-            }
-            if hover_changed {
-                iv.hovered.set(new_hovered);
-            }
-            if scroll_changed || hover_changed {
                 self.setNeedsDisplay(true);
             }
+            self.update_hover_from_event(event);
         }
     }
 );
@@ -1208,10 +1183,64 @@ impl DropdownView {
     fn update_hover_from_event(&self, event: &NSEvent) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let iv = self.ivars();
-        let next = iv.layout.hit_test(point.x, point.y, iv.scroll.get());
-        if next != iv.hovered.get() {
-            iv.hovered.set(next);
-            self.setNeedsDisplay(true);
+        let scroll = iv.scroll.get();
+        let highlight = iv
+            .layout
+            .hit_test(point.x, point.y, scroll)
+            .and_then(|index| iv.layout.hover_highlight_rect(index, scroll));
+        iv.highlight.update(highlight.map(appkit_rect));
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PengwmDropdownHoverHighlight"]
+    struct HoverHighlight;
+
+    unsafe impl NSObjectProtocol for HoverHighlight {}
+
+    impl HoverHighlight {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            NSColor::colorWithWhite_alpha(1.0, 0.12).setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                self.bounds(),
+                HOVER_CORNER_RADIUS,
+                HOVER_CORNER_RADIUS,
+            )
+            .fill();
+        }
+    }
+);
+
+impl HoverHighlight {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let allocated = Self::alloc(mtm).set_ivars(());
+        let view: Retained<Self> =
+            unsafe { msg_send![super(allocated), initWithFrame: NSRect::ZERO] };
+        // Move a row-sized backing on hover. Repainting the dropdown's buffered
+        // panel on every transition accumulates graphics surfaces on macOS 27.
+        view.setWantsLayer(true);
+        view.setHidden(true);
+        view
+    }
+
+    fn update(&self, frame: Option<NSRect>) {
+        if let Some(frame) = frame {
+            if frame != self.frame() {
+                self.setFrame(frame);
+            }
+            if self.isHidden() {
+                self.setHidden(false);
+            }
+        } else if !self.isHidden() {
+            self.setHidden(true);
         }
     }
 }

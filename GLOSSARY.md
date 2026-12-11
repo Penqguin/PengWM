@@ -157,11 +157,11 @@ comes from the design skill, not this file.
   bypass, and `!Command::is_repeatable()` autorepeat swallowing behind
   one lock and atomic `reload`, keeping `macos::event_tap` to CGEventTap
   lifecycle and FFI marshalling.
-- **Menubar dropdown** — PengWM's non-activating, CPU-drawn status-bar
-  panel (`macos::menubar`, ADR-0015) replacing native `NSMenu` so opening
-  the menubar never loads macOS 27 `NSGlassEffectView` / `AGXMetalG16X` /
-  SwiftUI frameworks. Anchored beneath the clicked status icon, wheel-
-  scrollable in a single plain `NSView` without `NSScrollView`, dismissed
+- **Menubar dropdown** — PengWM's non-activating status-bar panel
+  (`macos::menubar`, ADR-0015). Its CPU-drawn content avoids the native
+  `NSMenu` Liquid Glass path. A row-sized hover highlight moves without
+  repainting the content. Anchored beneath the clicked status icon, wheel-
+  scrollable without `NSScrollView`, dismissed
   and closed on row click, outside click, swallowed `Esc`, Space change,
   hotplug, or disable. _Avoid_: `NSMenu`, popover.
 - **UI mode** — The daemon runtime mode active when `[menubar] enabled = true`

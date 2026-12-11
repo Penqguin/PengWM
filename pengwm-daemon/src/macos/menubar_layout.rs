@@ -241,6 +241,17 @@ impl DropdownLayout {
         }
     }
 
+    /// Bounds of the hover highlight inside the visible viewport and scroll gutter.
+    pub fn hover_highlight_rect(&self, index: usize, scroll: f64) -> Option<Rect2D> {
+        let row = self.rows.get(index)?;
+        row.kind.action()?;
+        let row_y = row.top - self.clamp_scroll(scroll);
+        let top = (row_y + 1.0).max(0.0);
+        let bottom = (row_y + row.height - 1.0).min(self.viewport_height);
+        let width = self.row_right_edge() - PADDING_X;
+        (top < bottom && width > 0.0).then(|| Rect2D::new(PADDING_X, top, width, bottom - top))
+    }
+
     /// Returns the index in `self.rows` for a clickable row under `(view_x, view_y_from_top)`,
     /// accounting for horizontal padding, scroll gutter, viewport bounds, and scroll offset.
     pub fn hit_test(&self, view_x: f64, view_y_from_top: f64, scroll_offset: f64) -> Option<usize> {

@@ -364,6 +364,39 @@ fn compute_layout_handles_tiny_and_non_positive_screen_heights() {
 }
 
 #[test]
+fn hover_highlight_excludes_gutter_and_clips_scrolled_rows() {
+    let layout = build_layout(false, Some(many_workspaces_state(30)), None, 300.0);
+    let row = &layout.rows[0];
+    let width = layout.row_right_edge() - PADDING_X;
+    assert_eq!(
+        layout.hover_highlight_rect(0, 0.0),
+        Some(Rect2D::new(
+            PADDING_X,
+            row.top + 1.0,
+            width,
+            row.height - 2.0
+        ))
+    );
+    assert_eq!(
+        layout.hover_highlight_rect(0, row.top + 5.0),
+        Some(Rect2D::new(PADDING_X, 0.0, width, row.height - 6.0))
+    );
+    let scroll = layout.rows[12].top + 5.0 - layout.viewport_height;
+    assert_eq!(
+        layout.hover_highlight_rect(12, scroll),
+        Some(Rect2D::new(
+            PADDING_X,
+            layout.viewport_height - 4.0,
+            width,
+            4.0
+        ))
+    );
+    assert_eq!(layout.hover_highlight_rect(0, layout.max_scroll), None);
+    assert_eq!(layout.hover_highlight_rect(1, 0.0), None);
+    assert_eq!(layout.hover_highlight_rect(layout.rows.len(), 0.0), None);
+}
+
+#[test]
 fn hit_test_distinguishes_clickable_rows_margins_and_scroll_offset() {
     // Unclamped first so we know exact rows, then clamped to 200.0 (~285.7 * 0.7 = 200)
     let layout = build_layout(false, Some(many_workspaces_state(8)), Some("v1.0.0"), 280.0);
