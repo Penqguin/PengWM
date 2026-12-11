@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.25 — Lower menubar hover memory on macOS (2026-12-11)
+
+- Move the hover highlight independently so crossing menu rows no longer repaints the entire dropdown or triggers large graphics memory spikes during repeated hover transitions.
+
 ## v0.6.24 — Lower memory use in the menubar and AX sweep (2026-12-08)
 
 - Replace the native menubar menu with a CPU-drawn dropdown that avoids loading the macOS Liquid Glass rendering stack when opened.
