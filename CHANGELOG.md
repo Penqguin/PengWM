@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.6.26 — Lower dropdown scrolling and workspace pill memory (2026-12-11)
+
+- Reuse rendered rows in tall menubar dropdowns to reduce memory spikes during scrolling. Preparing those rows uses more memory when a tall dropdown first opens.
+- Draw workspace pill labels directly in the capsule and keep them available as static text to Accessibility.
+
 ## v0.6.25 — Lower menubar hover memory on macOS (2026-12-11)
 
 - Move the hover highlight independently so crossing menu rows no longer repaints the entire dropdown or triggers large graphics memory spikes during repeated hover transitions.
