@@ -51,3 +51,11 @@ Live macOS 27.2.1 (ARM64) `footprint` and `heap -s` measurements on the `target/
 - **True ~7.2 MB Headless mode:** Users who disable both `[menubar] enabled` and `pill_enabled` avoid `NSApplication.run()` UI overhead completely.
 - **Restart required to leave Headless mode:** Enabling menubar or pills after starting in Headless mode requires restarting `pengwm`; toggling them within UI mode remains live.
 - **Validation:** Requires `cargo test`, `cargo fmt --check`, `cargo clippy`, and live macOS `footprint` verification in both UI mode (after flashing pills) and Headless mode.
+
+## Follow-up: Draw pill text in the capsule view
+
+The capsule now measures and draws its attributed label directly. The view
+exposes the label as static text to Accessibility. A pills-only test across
+three fresh launches on macOS 27.2.1 recorded 12.26–12.50 MB lifetime peaks
+after the change, compared with 12.42–12.52 MB before it. Closing the pill
+removes its window, while the process still settles at about 12 MB after use.

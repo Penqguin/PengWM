@@ -79,3 +79,18 @@ at 167.2 MiB with the original renderer and 18.9–19.1 MiB with the
 isolated highlight. Opening the patched dropdown without moving the
 pointer peaked at 20.0 MiB in the same probe. The probe exercises the
 real dropdown without starting the full daemon.
+
+## Follow-up: Reuse row bitmaps during scrolling
+
+Rapid scrolling through a tall dropdown reproduced the large buffered-panel
+allocation spike after hover was already isolated. Scrollable dropdowns
+pre-render the visible rows and their neighbors into display-scale tiles
+before showing the panel. Scrolling moves those layer-backed images and the
+thumb. The cache drops tiles that leave that range and closes with the panel.
+The hover view is now created when an actionable row first needs highlighting.
+
+In a standalone AppKit probe with 40 workspaces and 300 scroll updates, the
+sampled peak fell from about 150–156 MB to about 38–42 MB on macOS 27.2.1.
+A scrollable dropdown uses about 34 MB to open in that probe, up from about
+20 MB, while the row images are prepared. Dropdowns that fit on screen
+continue to draw directly without a row-image cache.

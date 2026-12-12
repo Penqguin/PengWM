@@ -33,6 +33,8 @@ pub const SCROLL_TRACK_WIDTH: f64 = 4.0;
 pub const SCROLL_TRACK_MARGIN: f64 = 3.0;
 /// Minimum height of the scroll thumb in points so it remains visible on long lists.
 pub const SCROLL_THUMB_MIN_HEIGHT: f64 = 24.0;
+/// Height of one strip of cached menu rows in points.
+pub const ROW_TILE_HEIGHT: f64 = 256.0;
 
 /// Axis-aligned 2D rectangle used for pure layout and coordinate-conversion math.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -229,6 +231,15 @@ impl DropdownLayout {
             return 0.0;
         }
         offset.clamp(0.0, self.max_scroll)
+    }
+
+    /// Keep the viewport covered and cache one adjacent tile in either direction.
+    pub fn scroll_tiles(&self, scroll: f64) -> std::ops::Range<usize> {
+        let scroll = self.clamp_scroll(scroll);
+        let first = ((scroll / ROW_TILE_HEIGHT) as usize).saturating_sub(1);
+        let visible_end = ((scroll + self.viewport_height) / ROW_TILE_HEIGHT).ceil() as usize;
+        let content_end = (self.content_height / ROW_TILE_HEIGHT).ceil() as usize;
+        first..(visible_end + 1).min(content_end)
     }
 
     /// Returns the exclusive right-edge x-coordinate of actionable rows and hover pills,

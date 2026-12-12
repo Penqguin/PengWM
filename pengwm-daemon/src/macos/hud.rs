@@ -49,16 +49,20 @@ mod imp {
 
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-    use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+    use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{
+        define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    };
     use objc2_app_kit::{
-        NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSBezierPath,
-        NSColor, NSFont, NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+        NSAccessibilityRole, NSAccessibilityStaticTextRole,
+        NSApplicationDidChangeScreenParametersNotification, NSAttributedStringNSStringDrawing,
+        NSBackingStoreType, NSBezierPath, NSColor, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
         NSWindowStyleMask,
     };
     use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
-        NSSize, NSString, NSTimer,
+        NSAttributedString, NSDictionary, NSNotification, NSNotificationCenter, NSPoint, NSRect,
+        NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
     };
     use pengwm_core::command::PillCard;
 
@@ -96,7 +100,6 @@ mod imp {
     struct HudPanel {
         window: Retained<HudWindow>,
         pill_view: Retained<HudPillView>,
-        label: Retained<NSTextField>,
     }
 
     impl HudPanel {
@@ -113,6 +116,7 @@ mod imp {
         /// pill never loads `AGXMetalG16X` or SwiftUI/CoreUI vibrancy state.
         #[unsafe(super = NSView)]
         #[thread_kind = MainThreadOnly]
+        #[ivars = RefCell<Retained<NSAttributedString>>]
         #[name = "PengwmHudPillView"]
         struct HudPillView;
 
@@ -120,6 +124,22 @@ mod imp {
         unsafe impl NSObjectProtocol for HudPillView {}
 
         impl HudPillView {
+            #[unsafe(method(isAccessibilityElement))]
+            fn is_accessibility_element(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method_id(accessibilityRole))]
+            fn accessibility_role(&self) -> Retained<NSAccessibilityRole> {
+                // SAFETY: AppKit supplies a process-lifetime role constant.
+                unsafe { NSAccessibilityStaticTextRole.retain() }
+            }
+
+            #[unsafe(method_id(accessibilityValue))]
+            fn accessibility_value(&self) -> Retained<NSString> {
+                self.ivars().borrow().string()
+            }
+
             // SAFETY: matches `drawRect:` — AppKit calls this on the main thread
             // whenever the view needs repainting.
             #[unsafe(method(drawRect:))]
@@ -155,6 +175,9 @@ mod imp {
                     outline.setLineWidth(1.0);
                     outline.stroke();
                 }
+                self.ivars()
+                    .borrow()
+                    .drawAtPoint(NSPoint::new(PADDING_X, PADDING_Y));
             }
         }
     );
@@ -259,21 +282,13 @@ mod imp {
                 }
                 return;
             };
-            let Some(panel) = self.panels.get_mut(&card.display_id) else {
-                let label = build_label(mtm, &card.label(), card.focused);
-                let (window, pill_view, label) = build_panel(mtm, label, center);
-                self.panels.insert(
-                    card.display_id,
-                    HudPanel {
-                        window,
-                        pill_view,
-                        label,
-                    },
-                );
-                return;
-            };
-            refit_panel(panel, &card.label(), card.focused, center);
-            panel.window.orderFrontRegardless();
+            let label = build_label(&card.label(), card.focused);
+            if let Some(panel) = self.panels.get(&card.display_id) {
+                refit_panel(panel, label, center);
+            } else {
+                self.panels
+                    .insert(card.display_id, build_panel(mtm, label, center));
+            }
         }
     }
 
@@ -283,88 +298,65 @@ mod imp {
         }
     }
 
-    /// A monospaced, non-editable label. White on the focused monitor's
-    /// pill, softened gray on the others — the accent is the color, not a
-    /// size/weight difference that would retrigger layout between flashes.
-    fn build_label(mtm: MainThreadMarker, text: &str, focused: bool) -> Retained<NSTextField> {
+    /// Draw through the capsule's view without initializing an AppKit text control.
+    fn build_label(text: &str, focused: bool) -> Retained<NSAttributedString> {
         let title = NSString::from_str(text);
-        let label = NSTextField::labelWithString(&title, mtm);
         let font = NSFont::monospacedSystemFontOfSize_weight(FONT_SIZE, 0.0);
-        label.setFont(Some(&font));
         let color = if focused {
             NSColor::whiteColor()
         } else {
             NSColor::colorWithWhite_alpha(0.65, 1.0)
         };
-        label.setTextColor(Some(&color));
-        label.sizeToFit();
-        label
+        // SAFETY: The keys require an NSFont and NSColor respectively.
+        unsafe {
+            let attrs = NSDictionary::from_slices(
+                &[NSFontAttributeName, NSForegroundColorAttributeName],
+                &[
+                    &*(Retained::as_ptr(&font).cast::<AnyObject>()),
+                    &*(Retained::as_ptr(&color).cast::<AnyObject>()),
+                ],
+            );
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &title,
+                Some(&attrs),
+            )
+        }
     }
 
     /// The pill's frame: `size` centered on the display whose usable-area
     /// center in AppKit space is `center` (bottom-left origin).
-    fn pill_frame(width: f64, height: f64, center: (f64, f64)) -> NSRect {
+    fn pill_frame(label: &NSAttributedString, center: (f64, f64)) -> NSRect {
+        let size = label.size();
+        let width = size.width.ceil() + PADDING_X * 2.0;
+        let height = size.height.ceil() + PADDING_Y * 2.0;
         NSRect::new(
             NSPoint::new(center.0 - width / 2.0, center.1 - height / 2.0),
             NSSize::new(width, height),
         )
     }
 
-    fn refit_panel(panel: &mut HudPanel, text: &str, focused: bool, center: (f64, f64)) {
-        let label_text = NSString::from_str(text);
-        panel.label.setStringValue(&label_text);
-        // The focused accent lives in the label color, not the window —
-        // refresh it, since the same panel may switch roles between flashes.
-        let color = if focused {
-            NSColor::whiteColor()
-        } else {
-            NSColor::colorWithWhite_alpha(0.65, 1.0)
-        };
-        panel.label.setTextColor(Some(&color));
-        panel.label.sizeToFit();
-        let text_size = panel.label.frame().size;
-        let width = text_size.width + PADDING_X * 2.0;
-        let height = text_size.height + PADDING_Y * 2.0;
-        panel
-            .label
-            .setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
-        // Resize first so `HudPillView`'s bounds reflect the new dimensions,
-        // then mark the full new bounds dirty and display so `drawRect:`
-        // repaints the entire capsule and hairline border without stale corners.
-        // Re-centered per size so shorter/longer text never leaves the pill off-center.
-        panel
-            .window
-            .setFrame_display(pill_frame(width, height, center), false);
+    fn refit_panel(panel: &HudPanel, label: Retained<NSAttributedString>, center: (f64, f64)) {
+        let frame = pill_frame(&label, center);
+        panel.pill_view.ivars().replace(label);
+        panel.window.setFrame_display(frame, false);
         panel.pill_view.setNeedsDisplay(true);
         panel.window.displayIfNeeded();
+        panel.window.orderFrontRegardless();
     }
 
     /// Create the borderless window and plain CPU-drawn `HudPillView` backing for one pill.
     fn build_panel(
         mtm: MainThreadMarker,
-        label: Retained<NSTextField>,
+        label: Retained<NSAttributedString>,
         center: (f64, f64),
-    ) -> (
-        Retained<HudWindow>,
-        Retained<HudPillView>,
-        Retained<NSTextField>,
-    ) {
-        let text_size = label.frame().size;
-        let width = text_size.width + PADDING_X * 2.0;
-        let height = text_size.height + PADDING_Y * 2.0;
-
+    ) -> HudPanel {
+        let frame = pill_frame(&label, center);
         let pill_view: Retained<HudPillView> = unsafe {
-            let allocated = HudPillView::alloc(mtm);
-            msg_send![
-                allocated,
-                initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height))
-            ]
+            let allocated = HudPillView::alloc(mtm).set_ivars(RefCell::new(label));
+            msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), frame.size)]
         };
 
-        label.setFrameOrigin(NSPoint::new(PADDING_X, PADDING_Y));
-        pill_view.addSubview(&label);
-
-        let frame = pill_frame(width, height, center);
         let window: Retained<HudWindow> = unsafe {
             let allocated = HudWindow::alloc(mtm);
             msg_send![allocated, initWithContentRect: frame, styleMask: NSWindowStyleMask::Borderless, backing: NSBackingStoreType::Buffered, defer: false]
@@ -384,7 +376,7 @@ mod imp {
         window.setIgnoresMouseEvents(true);
         window.setContentView(Some(&pill_view));
         window.orderFrontRegardless();
-        (window, pill_view, label)
+        HudPanel { window, pill_view }
     }
 
     pub(super) struct DrainState {

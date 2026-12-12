@@ -1,6 +1,8 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
@@ -13,12 +15,13 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType,
-    NSBezierPath, NSColor, NSEvent, NSEventMask, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode,
-    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSScreen, NSStatusBar,
-    NSStatusItem, NSStringDrawing, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSBezierPath, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSFont,
+    NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSImage, NSImageCacheMode, NSImageView, NSLineBreakMode, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSScreen, NSStatusBar, NSStatusItem, NSStringDrawing,
+    NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSVariableStatusItemLength, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification,
 };
 use objc2_foundation::{
     NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter, NSObject, NSPoint,
@@ -771,11 +774,15 @@ fn open_dropdown(target: &DropdownTarget) {
                 | NSWindowCollectionBehavior::Stationary,
         );
 
-        let view_allocated = DropdownView::alloc(mtm).set_ivars(ViewIvars {
+        let artwork = Rc::new(DropdownArtwork {
             layout: dropdown_layout,
             styles: DrawTextStyles::new(),
+        });
+        let view_allocated = DropdownView::alloc(mtm).set_ivars(ViewIvars {
+            artwork,
             scroll: Cell::new(0.0),
-            highlight: HoverHighlight::new(mtm),
+            scrolling: RefCell::new(None),
+            highlight: OnceCell::new(),
             target: target_retained,
         });
         let view_rect = NSRect::new(
@@ -802,8 +809,8 @@ fn open_dropdown(target: &DropdownTarget) {
             )
         };
         view.addTrackingArea(&tracking_area);
-        view.addSubview(&view.ivars().highlight);
         panel.setContentView(Some(&view));
+        view.install_scroll_artwork(panel.backingScaleFactor());
 
         let generation = OPEN_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
         let button_screen_rect = layout::Rect2D::new(
@@ -855,11 +862,23 @@ fn open_dropdown(target: &DropdownTarget) {
 }
 
 struct ViewIvars {
+    artwork: Rc<DropdownArtwork>,
+    scroll: Cell<f64>,
+    scrolling: RefCell<Option<ScrollArtwork>>,
+    highlight: OnceCell<Retained<DropdownIndicator>>,
+    target: Retained<DropdownTarget>,
+}
+
+struct DropdownArtwork {
     layout: layout::DropdownLayout,
     styles: DrawTextStyles,
-    scroll: Cell<f64>,
-    highlight: Retained<HoverHighlight>,
-    target: Retained<DropdownTarget>,
+}
+
+struct ScrollArtwork {
+    viewport: Retained<RowViewport>,
+    thumb: Retained<DropdownIndicator>,
+    tiles: RefCell<BTreeMap<usize, Retained<NSImageView>>>,
+    scale: f64,
 }
 
 struct DrawTextStyles {
@@ -941,6 +960,110 @@ unsafe fn draw_single_line(
     );
 }
 
+impl DropdownArtwork {
+    // SAFETY: called inside an AppKit view drawing callback.
+    unsafe fn draw_rows(&self, top: f64, height: f64) {
+        let styles = &self.styles;
+        let row_right = self.layout.row_right_edge();
+        let text_right = (row_right - (layout::ITEM_PADDING_X - layout::PADDING_X)).max(0.0);
+
+        let rows = &self.layout.rows;
+        let first = rows.partition_point(|row| row.top + row.height <= top);
+        for row in &rows[first..] {
+            let y = row.top - top;
+            if y >= height {
+                break;
+            }
+
+            match row.kind {
+                layout::RowKind::Separator => {
+                    let sep_x = layout::PADDING_X + SEPARATOR_EXTRA_INSET;
+                    let sep_w = (row_right - SEPARATOR_EXTRA_INSET - sep_x).max(0.0);
+                    let sep_y = y + (row.height - 1.0) * 0.5;
+                    NSColor::colorWithWhite_alpha(1.0, 0.12).setFill();
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(sep_x, sep_y),
+                        NSSize::new(sep_w, 1.0),
+                    ));
+                }
+                layout::RowKind::Workspace { ws_idx } => {
+                    let Some(ws) = self.layout.workspace_row(ws_idx) else {
+                        continue;
+                    };
+                    let label_attrs = if ws.active {
+                        &styles.workspace_active
+                    } else {
+                        &styles.action
+                    };
+                    let mut right_cursor = text_right;
+                    if let Some(n) = ws.count {
+                        let count_x =
+                            (right_cursor - COUNT_RESERVED_WIDTH).max(layout::ITEM_PADDING_X);
+                        let count_w = (right_cursor - count_x).max(0.0);
+                        let mut count_buf = [0u8; 20];
+                        let count_str = layout::format_count(n, &mut count_buf);
+                        draw_single_line(count_str, count_x, count_w, y, row.height, &styles.count);
+                        right_cursor = (count_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
+                    }
+                    if ws.active {
+                        let check_x =
+                            (right_cursor - CHECKMARK_RESERVED_WIDTH).max(layout::ITEM_PADDING_X);
+                        let check_w = (right_cursor - check_x).max(0.0);
+                        draw_single_line(
+                            "\u{2713}",
+                            check_x,
+                            check_w,
+                            y,
+                            row.height,
+                            &styles.checkmark,
+                        );
+                        right_cursor = (check_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
+                    }
+                    let label_w = (right_cursor - layout::ITEM_PADDING_X).max(0.0);
+                    draw_single_line(
+                        ws.label,
+                        layout::ITEM_PADDING_X,
+                        label_w,
+                        y,
+                        row.height,
+                        label_attrs,
+                    );
+                }
+                layout::RowKind::Action(_) => {
+                    let label = self.layout.row_label(row.kind).unwrap_or("");
+                    let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
+                    draw_single_line(
+                        label,
+                        layout::ITEM_PADDING_X,
+                        label_w,
+                        y,
+                        row.height,
+                        &styles.action,
+                    );
+                }
+                layout::RowKind::SubItem { .. } | layout::RowKind::EmptySubItem => {
+                    let label = self.layout.row_label(row.kind).unwrap_or("");
+                    let x = layout::ITEM_PADDING_X + SUBITEM_INDENT;
+                    let label_w = (text_right - x).max(0.0);
+                    draw_single_line(label, x, label_w, y, row.height, &styles.subitem);
+                }
+                layout::RowKind::Info(_) => {
+                    let label = self.layout.row_label(row.kind).unwrap_or("");
+                    let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
+                    draw_single_line(
+                        label,
+                        layout::ITEM_PADDING_X,
+                        label_w,
+                        y,
+                        row.height,
+                        &styles.info,
+                    );
+                }
+            }
+        }
+    }
+}
+
 define_class!(
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
@@ -986,122 +1109,12 @@ define_class!(
                 capsule.addClip();
 
                 let iv = self.ivars();
-                let scroll = iv.scroll.get();
-                let styles = &iv.styles;
-                let row_right = iv.layout.row_right_edge();
-                let text_right = (row_right - (layout::ITEM_PADDING_X - layout::PADDING_X)).max(0.0);
-
-                for row in &iv.layout.rows {
-                    let y = row.top - scroll;
-                    if y + row.height < 0.0 || y > bounds.size.height {
-                        continue;
+                if iv.scrolling.borrow().is_none() {
+                    let scroll = iv.scroll.get();
+                    iv.artwork.draw_rows(scroll, bounds.size.height);
+                    if let Some(thumb) = iv.artwork.layout.scroll_thumb_rect(scroll) {
+                        draw_indicator(appkit_rect(thumb), 0.28, layout::SCROLL_TRACK_WIDTH / 2.0);
                     }
-
-                    match row.kind {
-                        layout::RowKind::Separator => {
-                            let sep_x = layout::PADDING_X + SEPARATOR_EXTRA_INSET;
-                            let sep_w = (row_right - SEPARATOR_EXTRA_INSET - sep_x).max(0.0);
-                            let sep_y = y + (row.height - 1.0) * 0.5;
-                            NSColor::colorWithWhite_alpha(1.0, 0.12).setFill();
-                            NSBezierPath::fillRect(NSRect::new(
-                                NSPoint::new(sep_x, sep_y),
-                                NSSize::new(sep_w, 1.0),
-                            ));
-                        }
-                        layout::RowKind::Workspace { ws_idx } => {
-                            let Some(ws) = iv.layout.workspace_row(ws_idx) else {
-                                continue;
-                            };
-                            let label_attrs = if ws.active {
-                                &styles.workspace_active
-                            } else {
-                                &styles.action
-                            };
-                            let mut right_cursor = text_right;
-                            if let Some(n) = ws.count {
-                                let count_x = (right_cursor - COUNT_RESERVED_WIDTH)
-                                    .max(layout::ITEM_PADDING_X);
-                                let count_w = (right_cursor - count_x).max(0.0);
-                                let mut count_buf = [0u8; 20];
-                                let count_str = layout::format_count(n, &mut count_buf);
-                                draw_single_line(
-                                    count_str,
-                                    count_x,
-                                    count_w,
-                                    y,
-                                    row.height,
-                                    &styles.count,
-                                );
-                                right_cursor =
-                                    (count_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
-                            }
-                            if ws.active {
-                                let check_x = (right_cursor - CHECKMARK_RESERVED_WIDTH)
-                                    .max(layout::ITEM_PADDING_X);
-                                let check_w = (right_cursor - check_x).max(0.0);
-                                draw_single_line(
-                                    "\u{2713}",
-                                    check_x,
-                                    check_w,
-                                    y,
-                                    row.height,
-                                    &styles.checkmark,
-                                );
-                                right_cursor =
-                                    (check_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
-                            }
-                            let label_w = (right_cursor - layout::ITEM_PADDING_X).max(0.0);
-                            draw_single_line(
-                                ws.label,
-                                layout::ITEM_PADDING_X,
-                                label_w,
-                                y,
-                                row.height,
-                                label_attrs,
-                            );
-                        }
-                        layout::RowKind::Action(_) => {
-                            let label = iv.layout.row_label(row.kind).unwrap_or("");
-                            let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
-                            draw_single_line(
-                                label,
-                                layout::ITEM_PADDING_X,
-                                label_w,
-                                y,
-                                row.height,
-                                &styles.action,
-                            );
-                        }
-                        layout::RowKind::SubItem { .. } | layout::RowKind::EmptySubItem => {
-                            let label = iv.layout.row_label(row.kind).unwrap_or("");
-                            let x = layout::ITEM_PADDING_X + SUBITEM_INDENT;
-                            let label_w = (text_right - x).max(0.0);
-                            draw_single_line(label, x, label_w, y, row.height, &styles.subitem);
-                        }
-                        layout::RowKind::Info(_) => {
-                            let label = iv.layout.row_label(row.kind).unwrap_or("");
-                            let label_w = (text_right - layout::ITEM_PADDING_X).max(0.0);
-                            draw_single_line(
-                                label,
-                                layout::ITEM_PADDING_X,
-                                label_w,
-                                y,
-                                row.height,
-                                &styles.info,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(thumb) = iv.layout.scroll_thumb_rect(scroll) {
-                    NSColor::colorWithWhite_alpha(1.0, 0.28).setFill();
-                    let radius = layout::SCROLL_TRACK_WIDTH / 2.0;
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        appkit_rect(thumb),
-                        radius,
-                        radius,
-                    )
-                    .fill();
                 }
 
                 NSGraphicsContext::restoreGraphicsState_class();
@@ -1136,17 +1149,17 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().highlight.update(None);
+            self.update_highlight(None);
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let iv = self.ivars();
-            let Some(idx) = iv.layout.hit_test(point.x, point.y, iv.scroll.get()) else {
+            let Some(idx) = iv.artwork.layout.hit_test(point.x, point.y, iv.scroll.get()) else {
                 return;
             };
-            let Some(action) = iv.layout.rows[idx].kind.action() else {
+            let Some(action) = iv.artwork.layout.rows[idx].kind.action() else {
                 return;
             };
             // Keep `self` alive across synchronous panel close and `target` alive for the action.
@@ -1159,7 +1172,7 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             let iv = self.ivars();
-            if !iv.layout.is_scrollable() {
+            if !iv.artwork.layout.is_scrollable() {
                 return;
             }
             let raw_delta = event.scrollingDeltaY();
@@ -1168,39 +1181,210 @@ define_class!(
             } else {
                 raw_delta * 10.0
             };
-            let old_scroll = iv.scroll.get();
-            let new_scroll = iv.layout.clamp_scroll(old_scroll - delta);
-            if new_scroll != old_scroll {
-                iv.scroll.set(new_scroll);
-                self.setNeedsDisplay(true);
-            }
+            self.set_scroll(iv.scroll.get() - delta);
             self.update_hover_from_event(event);
         }
     }
 );
 
 impl DropdownView {
+    fn install_scroll_artwork(&self, scale: f64) {
+        let iv = self.ivars();
+        let layout = &iv.artwork.layout;
+        if !layout.is_scrollable() {
+            return;
+        }
+        let mtm = self.mtm();
+        let viewport_bounds = NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(layout.row_right_edge(), layout.viewport_height),
+        );
+        // SAFETY: the subclass has no ivars and inherits NSView's initializer.
+        let viewport: Retained<RowViewport> =
+            unsafe { msg_send![RowViewport::alloc(mtm), initWithFrame: viewport_bounds] };
+        viewport.setClipsToBounds(true);
+        let artwork = ScrollArtwork {
+            viewport,
+            thumb: DropdownIndicator::new(mtm, 0.28, layout::SCROLL_TRACK_WIDTH / 2.0),
+            tiles: RefCell::new(BTreeMap::new()),
+            scale,
+        };
+        // Attach before presentation so AppKit composes subsequent scrolls
+        // from the existing backing views.
+        if artwork.position(&iv.artwork, 0.0, mtm).is_some() {
+            self.addSubview(&artwork.viewport);
+            self.addSubview(&artwork.thumb);
+            iv.scrolling.replace(Some(artwork));
+        }
+    }
+
+    fn set_scroll(&self, proposed: f64) {
+        let iv = self.ivars();
+        let next = iv.artwork.layout.clamp_scroll(proposed);
+        if iv.scroll.replace(next) == next {
+            return;
+        }
+        let positioned =
+            iv.scrolling.borrow().as_ref().is_some_and(|scrolling| {
+                scrolling.position(&iv.artwork, next, self.mtm()).is_some()
+            });
+        if !positioned {
+            if let Some(failed) = iv.scrolling.take() {
+                failed.viewport.removeFromSuperview();
+                failed.thumb.removeFromSuperview();
+            }
+            self.setNeedsDisplay(true);
+        }
+    }
+
     fn update_hover_from_event(&self, event: &NSEvent) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let iv = self.ivars();
         let scroll = iv.scroll.get();
-        let highlight = iv
-            .layout
+        let layout = &iv.artwork.layout;
+        let highlight = layout
             .hit_test(point.x, point.y, scroll)
-            .and_then(|index| iv.layout.hover_highlight_rect(index, scroll));
-        iv.highlight.update(highlight.map(appkit_rect));
+            .and_then(|index| layout.hover_highlight_rect(index, scroll));
+        self.update_highlight(highlight.map(appkit_rect));
+    }
+
+    fn update_highlight(&self, frame: Option<NSRect>) {
+        let highlight = &self.ivars().highlight;
+        if let Some(view) = highlight.get() {
+            view.update(frame);
+        } else if let Some(frame) = frame {
+            // Create the row-sized backing only when it has something to show.
+            let view = highlight
+                .get_or_init(|| DropdownIndicator::new(self.mtm(), 0.12, HOVER_CORNER_RADIUS));
+            view.update(Some(frame));
+            self.addSubview(view);
+        }
+    }
+}
+
+impl ScrollArtwork {
+    fn position(
+        &self,
+        artwork: &Rc<DropdownArtwork>,
+        scroll: f64,
+        mtm: MainThreadMarker,
+    ) -> Option<()> {
+        let layout = &artwork.layout;
+        // Moving the tiled views reuses the bitmaps without redrawing the
+        // buffered panel.
+        let visible = layout.scroll_tiles(scroll);
+        let mut tiles = self.tiles.borrow_mut();
+        tiles.retain(|&index, view| {
+            let keep = visible.contains(&index);
+            if !keep {
+                view.removeFromSuperview();
+            }
+            keep
+        });
+        for index in visible {
+            let top = index as f64 * layout::ROW_TILE_HEIGHT;
+            let origin = NSPoint::new(0.0, top - scroll);
+            match tiles.entry(index) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    entry.get().setFrameOrigin(origin);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let image = render_row_tile(artwork, top, self.scale, mtm)?;
+                    let view = NSImageView::imageViewWithImage(&image, mtm);
+                    view.setFrame(NSRect::new(origin, image.size()));
+                    view.setWantsLayer(true);
+                    self.viewport.addSubview(&view);
+                    entry.insert(view);
+                }
+            }
+        }
+        self.thumb
+            .update(layout.scroll_thumb_rect(scroll).map(appkit_rect));
+        Some(())
     }
 }
 
 define_class!(
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
-    #[name = "PengwmDropdownHoverHighlight"]
-    struct HoverHighlight;
+    #[name = "PengwmDropdownRowViewport"]
+    struct RowViewport;
 
-    unsafe impl NSObjectProtocol for HoverHighlight {}
+    impl RowViewport {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
 
-    impl HoverHighlight {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = (Rc<DropdownArtwork>, f64)]
+    #[name = "PengwmDropdownRowTile"]
+    struct RowTile;
+
+    impl RowTile {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        unsafe fn draw_rect(&self, _dirty_rect: NSRect) {
+            let (artwork, top) = self.ivars();
+            autoreleasepool(|_| artwork.draw_rows(*top, self.bounds().size.height));
+        }
+    }
+);
+
+fn render_row_tile(
+    artwork: &Rc<DropdownArtwork>,
+    top: f64,
+    scale: f64,
+    mtm: MainThreadMarker,
+) -> Option<Retained<NSImage>> {
+    let size = NSSize::new(
+        artwork.layout.row_right_edge(),
+        (artwork.layout.content_height - top).min(layout::ROW_TILE_HEIGHT),
+    );
+    let bounds = NSRect::new(NSPoint::ZERO, size);
+    let bitmap = unsafe {
+        // SAFETY: null planes request AppKit-owned RGBA storage.
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), (size.width * scale).ceil() as isize,
+            (size.height * scale).ceil() as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        )?
+    };
+    bitmap.setSize(size);
+    // SAFETY: initializes the offscreen NSView whose drawRect paints the tile.
+    let view: Retained<RowTile> = unsafe {
+        let view = RowTile::alloc(mtm).set_ivars((Rc::clone(artwork), top));
+        msg_send![super(view), initWithFrame: bounds]
+    };
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    image.setCacheMode(NSImageCacheMode::Never);
+    image.addRepresentation(&bitmap);
+    Some(image)
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = (f64, f64)]
+    #[name = "PengwmDropdownIndicator"]
+    struct DropdownIndicator;
+
+    unsafe impl NSObjectProtocol for DropdownIndicator {}
+
+    impl DropdownIndicator {
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
             std::ptr::null_mut()
@@ -1208,20 +1392,20 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            NSColor::colorWithWhite_alpha(1.0, 0.12).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                self.bounds(),
-                HOVER_CORNER_RADIUS,
-                HOVER_CORNER_RADIUS,
-            )
-            .fill();
+            let &(alpha, radius) = self.ivars();
+            draw_indicator(self.bounds(), alpha, radius);
         }
     }
 );
 
-impl HoverHighlight {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let allocated = Self::alloc(mtm).set_ivars(());
+fn draw_indicator(rect: NSRect, alpha: f64, radius: f64) {
+    NSColor::colorWithWhite_alpha(1.0, alpha).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius).fill();
+}
+
+impl DropdownIndicator {
+    fn new(mtm: MainThreadMarker, alpha: f64, radius: f64) -> Retained<Self> {
+        let allocated = Self::alloc(mtm).set_ivars((alpha, radius));
         let view: Retained<Self> =
             unsafe { msg_send![super(allocated), initWithFrame: NSRect::ZERO] };
         // Move a row-sized backing on hover. Repainting the dropdown's buffered

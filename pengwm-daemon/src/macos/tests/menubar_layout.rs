@@ -476,6 +476,23 @@ fn clamp_scroll_handles_bounds_and_non_finite_values() {
 }
 
 #[test]
+fn scroll_tiles_cover_the_viewport_without_caching_the_whole_menu() {
+    let layout = build_layout(false, Some(many_workspaces_state(60)), None, 700.0);
+    let tile_count = (layout.content_height / ROW_TILE_HEIGHT).ceil() as usize;
+    assert_eq!(layout.scroll_tiles(-1.0).start, 0);
+    assert_eq!(layout.scroll_tiles(f64::NAN), layout.scroll_tiles(0.0));
+    assert_eq!(layout.scroll_tiles(layout.max_scroll + 1.0).end, tile_count);
+
+    for offset in [0.0, 256.0, 511.5, layout.max_scroll] {
+        let tiles = layout.scroll_tiles(offset);
+        assert!(tiles.start as f64 * ROW_TILE_HEIGHT <= offset);
+        assert!(tiles.end as f64 * ROW_TILE_HEIGHT >= offset + layout.viewport_height);
+        assert!(tiles.len() <= (layout.viewport_height / ROW_TILE_HEIGHT).ceil() as usize + 3);
+        assert!(tiles.len() < tile_count);
+    }
+}
+
+#[test]
 fn scroll_thumb_rect_tracks_top_middle_bottom_and_min_height() {
     let short_layout = build_layout(false, Some(sample_bar_state()), None, 1000.0);
     assert_eq!(short_layout.scroll_thumb_rect(0.0), None);
