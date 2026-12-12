@@ -27,14 +27,17 @@ pub const MENU_GAP_Y: f64 = 4.0;
 pub const SCREEN_EDGE_MARGIN: f64 = 6.0;
 /// Maximum fraction of usable display height the dropdown viewport may occupy.
 pub const MAX_HEIGHT_RATIO: f64 = 0.70;
+/// Bound the number of full-resolution strips even on very tall displays.
+pub const MAX_VIEWPORT_HEIGHT: f64 = 400.0;
 /// Width of the CPU-drawn scroll thumb track in points.
 pub const SCROLL_TRACK_WIDTH: f64 = 4.0;
 /// Inset from the panel's right edge to the scroll thumb track in points.
 pub const SCROLL_TRACK_MARGIN: f64 = 3.0;
 /// Minimum height of the scroll thumb in points so it remains visible on long lists.
 pub const SCROLL_THUMB_MIN_HEIGHT: f64 = 24.0;
-/// Height of one strip of cached menu rows in points.
-pub const ROW_TILE_HEIGHT: f64 = 256.0;
+/// Height of one strip of cached menu rows in points. Small strips keep the
+/// maximum allocation within two strips of the viewport height.
+pub const ROW_TILE_HEIGHT: f64 = 128.0;
 
 /// Axis-aligned 2D rectangle used for pure layout and coordinate-conversion math.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,13 +236,26 @@ impl DropdownLayout {
         offset.clamp(0.0, self.max_scroll)
     }
 
-    /// Keep the viewport covered and cache one adjacent tile in either direction.
+    /// Share a pixel-aligned offset between the strips, thumb, hover and clicks.
+    pub fn displayed_scroll(&self, offset: f64, scale: f64) -> f64 {
+        self.clamp_scroll((offset * scale).round() / scale)
+    }
+
+    /// Tiles that intersect the viewport at `scroll`. No adjacent tiles are
+    /// prefetched: each resident strip is a full-resolution raster, so only the
+    /// visible ones are kept.
     pub fn scroll_tiles(&self, scroll: f64) -> std::ops::Range<usize> {
         let scroll = self.clamp_scroll(scroll);
-        let first = ((scroll / ROW_TILE_HEIGHT) as usize).saturating_sub(1);
+        let first = (scroll / ROW_TILE_HEIGHT) as usize;
         let visible_end = ((scroll + self.viewport_height) / ROW_TILE_HEIGHT).ceil() as usize;
         let content_end = (self.content_height / ROW_TILE_HEIGHT).ceil() as usize;
-        first..(visible_end + 1).min(content_end)
+        first..visible_end.min(content_end)
+    }
+
+    /// A partially scrolled viewport can straddle one additional strip.
+    pub fn max_resident_tiles(&self) -> usize {
+        let visible = (self.viewport_height / ROW_TILE_HEIGHT).ceil() as usize;
+        visible + usize::from(self.is_scrollable())
     }
 
     /// Returns the exclusive right-edge x-coordinate of actionable rows and hover pills,
@@ -439,8 +455,8 @@ pub fn build_layout(
 
     let content_height = top + PADDING_Y;
     let viewport_height = if screen_usable_height.is_finite() && screen_usable_height > 0.0 {
-        let max_viewport =
-            (screen_usable_height * MAX_HEIGHT_RATIO).max(ROW_HEIGHT + PADDING_Y * 2.0);
+        let max_viewport = (screen_usable_height * MAX_HEIGHT_RATIO)
+            .clamp(ROW_HEIGHT + PADDING_Y * 2.0, MAX_VIEWPORT_HEIGHT);
         content_height.min(max_viewport)
     } else {
         content_height

@@ -30,6 +30,35 @@ fn observe_guard_unregisters_observers_and_drops_sender() {
 }
 
 #[test]
+fn lifecycle_notifications_deliver_without_an_application_event_loop() {
+    objc2::rc::autoreleasepool(|_| {
+        // Private center so synthetic events cannot reach other tests' observers.
+        let center = NSNotificationCenter::new();
+        let (tx, rx) = mpsc::sync_channel(2);
+        let tx = Arc::new(tx);
+        let app = NSRunningApplication::currentApplication();
+        let pid = app.processIdentifier();
+        unsafe {
+            let key = ProtocolObject::from_ref(NSWorkspaceApplicationKey);
+            let info = objc2_foundation::NSDictionary::dictionaryWithObject_forKey(
+                app.as_ref() as &objc2::runtime::AnyObject,
+                key,
+            );
+            for (kind, name) in [
+                (0, NSWorkspaceDidLaunchApplicationNotification),
+                (2, NSWorkspaceDidTerminateApplicationNotification),
+            ] {
+                let token = add_observer(&center, Arc::clone(&tx), name, kind);
+                center.postNotificationName_object_userInfo(name, None, Some(&info));
+                center.removeObserver(token.as_ref());
+            }
+        }
+        assert!(matches!(rx.try_recv(), Ok(DaemonEvent::AppLaunched(p)) if p == pid));
+        assert!(matches!(rx.try_recv(), Ok(DaemonEvent::AppTerminated(p)) if p == pid));
+    });
+}
+
+#[test]
 fn extract_pid_reads_ns_workspace_application_key() {
     objc2::rc::autoreleasepool(|_| {
         use objc2_foundation::NSDictionary;

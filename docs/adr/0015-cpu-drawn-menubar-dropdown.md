@@ -94,3 +94,41 @@ sampled peak fell from about 150–156 MB to about 38–42 MB on macOS 27.2.1.
 A scrollable dropdown uses about 34 MB to open in that probe, up from about
 20 MB, while the row images are prepared. Dropdowns that fit on screen
 continue to draw directly without a row-image cache.
+
+## Follow-up: Share CPU-painted strips with Core Animation
+
+The previous renderer allocated both a bitmap and an image view per cached
+strip. Even with space-efficient allocation, a 40-workspace probe peaked
+at 32.72–33.88 MiB. Removing prefetch alone left a 29.41 MiB peak.
+Repainting a full layer on scroll reached 149.19 MiB.
+
+The dropdown now paints into 128-point IOSurface strips and presents each
+strip directly through a CALayer. A clipped viewport moves over the strips.
+Only visible strips are painted, and a strip that the compositor still uses
+gets fresh storage before repaint. The menu retains up to five strip slots.
+The hover highlight and scroll thumb move independently. A failed allocation
+falls back to direct drawing, where rapid scrolling can cost more memory.
+
+The viewport is capped at 400 points and 70% of usable screen height, with
+the existing minimum for tiny screens. Long lists require more scrolling
+on tall displays. Every row remains reachable. The flipped view owns the
+top-down coordinate system. Rendering, hover and clicks use the same
+pixel-aligned scroll offset while wheel deltas accumulate at full precision.
+
+On macOS 27.2.1 ARM64, an isolated AppKit probe using the production
+renderer, synthetic rows and space-efficient allocation recorded lifetime
+physical footprint peaks of 12.58–12.88 MiB for 300 scroll updates over
+40 empty workspaces, 10.50–10.74 MiB for 700 alternating highlights on five
+workspaces and 10.99 MiB for ten close/reopen cycles on 40 workspaces.
+The scroll probe with two app labels per workspace, including a long label
+and a final jump to the last row, reached 12.89–14.69 MiB. Offscreen inspection
+confirmed row order, text orientation, ellipsis, counts and the final Quit
+action. The peak counter was read before image capture. A separate run
+verified dismissal through the Escape handler, synthetic Space and display
+notifications, and disabling the menubar, followed by a successful reopen.
+
+The full UI goals are 8,000 KB idle and 10,000 KB peak. The isolated
+renderer already exceeds the peak goal. Before the strip change, enabling
+efficient allocation reduced the full eight-workspace daemon's peak from
+18,858 to 13,599 KB after pill flashes and opening and closing the menu.
+These are separate experiments. The final full-daemon peak remains unverified.

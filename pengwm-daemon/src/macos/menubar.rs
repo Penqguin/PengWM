@@ -1,27 +1,28 @@
+mod surface;
+
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::ptr::NonNull;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
+use surface::IoSurface;
 
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    define_class, msg_send, AnyThread, DefinedClass, Encoding, MainThreadMarker, MainThreadOnly,
+    Message, RefEncode,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType,
-    NSBezierPath, NSBitmapImageRep, NSColor, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSFont,
-    NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSImage, NSImageCacheMode, NSImageView, NSLineBreakMode, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSScreen, NSStatusBar, NSStatusItem, NSStringDrawing,
-    NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSVariableStatusItemLength, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification,
+    NSBezierPath, NSColor, NSEvent, NSEventMask, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSScreen, NSStatusBar,
+    NSStatusItem, NSStringDrawing, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
 };
 use objc2_foundation::{
     NSAttributedStringKey, NSDictionary, NSNotification, NSNotificationCenter, NSObject, NSPoint,
@@ -223,10 +224,11 @@ impl DropdownTarget {
         match action {
             layout::DropdownAction::OpenAccessibility => {
                 log::info!("menubar opening System Settings → Accessibility");
-                match std::process::Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    .spawn()
-                {
+                let mut command = crate::startup::child_command("/usr/bin/open");
+                command.arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                );
+                match command.spawn() {
                     Ok(child) => crate::child_reaper::track(child),
                     Err(e) => log::warn!("opening Accessibility settings failed: {e}"),
                 }
@@ -237,13 +239,13 @@ impl DropdownTarget {
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "pengwm".to_string());
                 log::info!("menubar launching {bin} update --yes");
-                match std::process::Command::new(bin)
+                let mut command = crate::startup::child_command(bin);
+                command
                     .args(["update", "--yes"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
+                    .stderr(Stdio::null());
+                match command.spawn() {
                     Ok(child) => crate::child_reaper::track(child),
                     Err(e) => log::warn!("launching pengwm update failed: {e}"),
                 }
@@ -774,10 +776,10 @@ fn open_dropdown(target: &DropdownTarget) {
                 | NSWindowCollectionBehavior::Stationary,
         );
 
-        let artwork = Rc::new(DropdownArtwork {
+        let artwork = DropdownArtwork {
             layout: dropdown_layout,
             styles: DrawTextStyles::new(),
-        });
+        };
         let view_allocated = DropdownView::alloc(mtm).set_ivars(ViewIvars {
             artwork,
             scroll: Cell::new(0.0),
@@ -862,11 +864,22 @@ fn open_dropdown(target: &DropdownTarget) {
 }
 
 struct ViewIvars {
-    artwork: Rc<DropdownArtwork>,
+    artwork: DropdownArtwork,
     scroll: Cell<f64>,
     scrolling: RefCell<Option<ScrollArtwork>>,
     highlight: OnceCell<Retained<DropdownIndicator>>,
     target: Retained<DropdownTarget>,
+}
+
+impl ViewIvars {
+    // Keep raw trackpad deltas in scroll. Only the displayed position is
+    // pixel-aligned, and the direct-draw fallback uses the raw value.
+    fn displayed_scroll(&self) -> f64 {
+        let raw = self.scroll.get();
+        self.scrolling.borrow().as_ref().map_or(raw, |tiles| {
+            self.artwork.layout.displayed_scroll(raw, tiles.scale)
+        })
+    }
 }
 
 struct DropdownArtwork {
@@ -874,11 +887,22 @@ struct DropdownArtwork {
     styles: DrawTextStyles,
 }
 
+/// Layer-composited scrolling surface: a clipped viewport layer holding a small
+/// pool of fixed-size IOSurface-backed row strips, plus hover and thumb layers.
+/// Scrolling moves the viewport's bounds and repaints at most the strips that
+/// entered the viewport, so memory is bounded by the viewport, not the list.
 struct ScrollArtwork {
-    viewport: Retained<RowViewport>,
-    thumb: Retained<DropdownIndicator>,
-    tiles: RefCell<BTreeMap<usize, Retained<NSImageView>>>,
+    viewport: Retained<AnyObject>,
+    hover: Retained<AnyObject>,
+    thumb: Retained<AnyObject>,
+    tiles: RefCell<Vec<TileLayer>>,
     scale: f64,
+}
+
+struct TileLayer {
+    layer: Retained<AnyObject>,
+    surface: IoSurface,
+    index: Option<usize>,
 }
 
 struct DrawTextStyles {
@@ -961,7 +985,7 @@ unsafe fn draw_single_line(
 }
 
 impl DropdownArtwork {
-    // SAFETY: called inside an AppKit view drawing callback.
+    // SAFETY: requires a current flipped AppKit graphics context.
     unsafe fn draw_rows(&self, top: f64, height: f64) {
         let styles = &self.styles;
         let row_right = self.layout.row_right_edge();
@@ -1086,6 +1110,23 @@ define_class!(
             true
         }
 
+        // Layer-composited dropdowns style the capsule through layer
+        // properties, so AppKit allocates no window-sized backing store for it.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            self.ivars()
+                .scrolling
+                .try_borrow()
+                .is_ok_and(|scrolling| scrolling.is_some())
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            if let Some(layer) = view_layer(self) {
+                style_capsule_layer(&layer);
+            }
+        }
+
         // SAFETY: matches `drawRect:` — AppKit calls this on the main thread when painting.
         #[unsafe(method(drawRect:))]
         unsafe fn draw_rect(&self, _dirty_rect: NSRect) {
@@ -1110,7 +1151,7 @@ define_class!(
 
                 let iv = self.ivars();
                 if iv.scrolling.borrow().is_none() {
-                    let scroll = iv.scroll.get();
+                    let scroll = iv.displayed_scroll();
                     iv.artwork.draw_rows(scroll, bounds.size.height);
                     if let Some(thumb) = iv.artwork.layout.scroll_thumb_rect(scroll) {
                         draw_indicator(appkit_rect(thumb), 0.28, layout::SCROLL_TRACK_WIDTH / 2.0);
@@ -1156,7 +1197,7 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let iv = self.ivars();
-            let Some(idx) = iv.artwork.layout.hit_test(point.x, point.y, iv.scroll.get()) else {
+            let Some(idx) = iv.artwork.layout.hit_test(point.x, point.y, iv.displayed_scroll()) else {
                 return;
             };
             let Some(action) = iv.artwork.layout.rows[idx].kind.action() else {
@@ -1191,30 +1232,39 @@ impl DropdownView {
     fn install_scroll_artwork(&self, scale: f64) {
         let iv = self.ivars();
         let layout = &iv.artwork.layout;
-        if !layout.is_scrollable() {
+        // AppKit flips the root for this top-down view. Keep the viewport
+        // unflipped so layers and hit-testing share the same coordinates.
+        self.setWantsLayer(true);
+        let root = view_layer(self).filter(|root| layer_is_flipped(root));
+        let Some(root) = root else {
+            self.setWantsLayer(false);
             return;
-        }
-        let mtm = self.mtm();
-        let viewport_bounds = NSRect::new(
+        };
+        let viewport_frame = NSRect::new(
             NSPoint::ZERO,
             NSSize::new(layout.row_right_edge(), layout.viewport_height),
         );
-        // SAFETY: the subclass has no ivars and inherits NSView's initializer.
-        let viewport: Retained<RowViewport> =
-            unsafe { msg_send![RowViewport::alloc(mtm), initWithFrame: viewport_bounds] };
-        viewport.setClipsToBounds(true);
         let artwork = ScrollArtwork {
-            viewport,
-            thumb: DropdownIndicator::new(mtm, 0.28, layout::SCROLL_TRACK_WIDTH / 2.0),
-            tiles: RefCell::new(BTreeMap::new()),
+            viewport: row_viewport(viewport_frame),
+            hover: indicator_layer(0.12, HOVER_CORNER_RADIUS),
+            thumb: indicator_layer(0.28, layout::SCROLL_TRACK_WIDTH / 2.0),
+            tiles: RefCell::new(Vec::with_capacity(layout.max_resident_tiles())),
             scale,
         };
-        // Attach before presentation so AppKit composes subsequent scrolls
-        // from the existing backing views.
-        if artwork.position(&iv.artwork, 0.0, mtm).is_some() {
-            self.addSubview(&artwork.viewport);
-            self.addSubview(&artwork.thumb);
+        without_implicit_animations(|| {
+            style_capsule_layer(&root);
+            add_sublayer(&root, &artwork.viewport);
+            add_sublayer(&root, &artwork.hover);
+            add_sublayer(&root, &artwork.thumb);
+        });
+        if artwork.position(&iv.artwork, 0.0).is_some() {
             iv.scrolling.replace(Some(artwork));
+        } else {
+            without_implicit_animations(|| {
+                remove_sublayers(&root);
+                reset_capsule_layer(&root);
+            });
+            self.setWantsLayer(false);
         }
     }
 
@@ -1224,14 +1274,22 @@ impl DropdownView {
         if iv.scroll.replace(next) == next {
             return;
         }
-        let positioned =
-            iv.scrolling.borrow().as_ref().is_some_and(|scrolling| {
-                scrolling.position(&iv.artwork, next, self.mtm()).is_some()
-            });
+        let displayed = iv.displayed_scroll();
+        let positioned = iv
+            .scrolling
+            .borrow()
+            .as_ref()
+            .is_some_and(|scrolling| scrolling.position(&iv.artwork, displayed).is_some());
         if !positioned {
-            if let Some(failed) = iv.scrolling.take() {
-                failed.viewport.removeFromSuperview();
-                failed.thumb.removeFromSuperview();
+            // Surface allocation failed: fall back to repainting the panel directly.
+            if iv.scrolling.take().is_some() {
+                if let Some(root) = view_layer(self) {
+                    without_implicit_animations(|| {
+                        remove_sublayers(&root);
+                        reset_capsule_layer(&root);
+                    });
+                }
+                self.setWantsLayer(false);
             }
             self.setNeedsDisplay(true);
         }
@@ -1240,7 +1298,7 @@ impl DropdownView {
     fn update_hover_from_event(&self, event: &NSEvent) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let iv = self.ivars();
-        let scroll = iv.scroll.get();
+        let scroll = iv.displayed_scroll();
         let layout = &iv.artwork.layout;
         let highlight = layout
             .hit_test(point.x, point.y, scroll)
@@ -1249,7 +1307,12 @@ impl DropdownView {
     }
 
     fn update_highlight(&self, frame: Option<NSRect>) {
-        let highlight = &self.ivars().highlight;
+        let iv = self.ivars();
+        if let Some(scrolling) = iv.scrolling.borrow().as_ref() {
+            scrolling.set_hover(frame);
+            return;
+        }
+        let highlight = &iv.highlight;
         if let Some(view) = highlight.get() {
             view.update(frame);
         } else if let Some(frame) = frame {
@@ -1263,116 +1326,96 @@ impl DropdownView {
 }
 
 impl ScrollArtwork {
-    fn position(
-        &self,
-        artwork: &Rc<DropdownArtwork>,
-        scroll: f64,
-        mtm: MainThreadMarker,
-    ) -> Option<()> {
+    fn position(&self, artwork: &DropdownArtwork, scroll: f64) -> Option<()> {
         let layout = &artwork.layout;
-        // Moving the tiled views reuses the bitmaps without redrawing the
-        // buffered panel.
+
         let visible = layout.scroll_tiles(scroll);
         let mut tiles = self.tiles.borrow_mut();
-        tiles.retain(|&index, view| {
-            let keep = visible.contains(&index);
-            if !keep {
-                view.removeFromSuperview();
+        without_implicit_animations(|| {
+            for tile in tiles.iter_mut() {
+                if tile.index.is_some_and(|index| !visible.contains(&index)) {
+                    set_layer_contents(&tile.layer, None);
+                    tile.index = None;
+                    set_layer_hidden(&tile.layer, true);
+                }
             }
-            keep
+            for index in visible {
+                if tiles.iter().any(|tile| tile.index == Some(index)) {
+                    continue;
+                }
+                // Keep the layer pool bounded by the visible range.
+                let slot = match tiles.iter().position(|tile| tile.index.is_none()) {
+                    Some(slot) => slot,
+                    None => {
+                        let tile = TileLayer::new(layout, self.scale)?;
+                        add_sublayer(&self.viewport, &tile.layer);
+                        tiles.push(tile);
+                        tiles.len() - 1
+                    }
+                };
+                let tile = &mut tiles[slot];
+                tile.paint(artwork, index, self.scale)?;
+                set_layer_origin(&tile.layer, 0.0, index as f64 * layout::ROW_TILE_HEIGHT);
+                set_layer_hidden(&tile.layer, false);
+                tile.index = Some(index);
+            }
+            let width = layout.row_right_edge();
+
+            set_layer_bounds(
+                &self.viewport,
+                NSRect::new(
+                    NSPoint::new(0.0, scroll),
+                    NSSize::new(width, layout.viewport_height),
+                ),
+            );
+            self.place_thumb(layout.scroll_thumb_rect(scroll).map(appkit_rect));
+            Some(())
+        })
+    }
+
+    fn place_thumb(&self, frame: Option<NSRect>) {
+        place_indicator(&self.thumb, frame);
+    }
+
+    fn set_hover(&self, frame: Option<NSRect>) {
+        without_implicit_animations(|| {
+            place_indicator(&self.hover, frame);
         });
-        for index in visible {
-            let top = index as f64 * layout::ROW_TILE_HEIGHT;
-            let origin = NSPoint::new(0.0, top - scroll);
-            match tiles.entry(index) {
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    entry.get().setFrameOrigin(origin);
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let image = render_row_tile(artwork, top, self.scale, mtm)?;
-                    let view = NSImageView::imageViewWithImage(&image, mtm);
-                    view.setFrame(NSRect::new(origin, image.size()));
-                    view.setWantsLayer(true);
-                    self.viewport.addSubview(&view);
-                    entry.insert(view);
-                }
-            }
-        }
-        self.thumb
-            .update(layout.scroll_thumb_rect(scroll).map(appkit_rect));
-        Some(())
     }
 }
 
-define_class!(
-    #[unsafe(super = NSView)]
-    #[thread_kind = MainThreadOnly]
-    #[name = "PengwmDropdownRowViewport"]
-    struct RowViewport;
-
-    impl RowViewport {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
-        }
+impl TileLayer {
+    /// Each layer presents one fixed-size strip directly.
+    fn new(layout: &layout::DropdownLayout, scale: f64) -> Option<Self> {
+        let width = layout.row_right_edge();
+        let surface = IoSurface::new(
+            (width * scale).ceil() as usize,
+            (layout::ROW_TILE_HEIGHT * scale).ceil() as usize,
+        )?;
+        let layer = ca_layer();
+        set_layer_scale(&layer, scale);
+        set_layer_frame(
+            &layer,
+            NSRect::new(NSPoint::ZERO, NSSize::new(width, layout::ROW_TILE_HEIGHT)),
+        );
+        set_layer_hidden(&layer, true);
+        Some(Self {
+            layer,
+            surface,
+            index: None,
+        })
     }
-);
 
-define_class!(
-    #[unsafe(super = NSView)]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = (Rc<DropdownArtwork>, f64)]
-    #[name = "PengwmDropdownRowTile"]
-    struct RowTile;
-
-    impl RowTile {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(drawRect:))]
-        unsafe fn draw_rect(&self, _dirty_rect: NSRect) {
-            let (artwork, top) = self.ivars();
-            autoreleasepool(|_| artwork.draw_rows(*top, self.bounds().size.height));
-        }
+    fn paint(&mut self, artwork: &DropdownArtwork, index: usize, scale: f64) -> Option<()> {
+        let top = index as f64 * layout::ROW_TILE_HEIGHT;
+        let painted = self.surface.paint(scale, || {
+            // SAFETY: invoked with the strip's graphics context current.
+            autoreleasepool(|_| unsafe { artwork.draw_rows(top, layout::ROW_TILE_HEIGHT) });
+        });
+        painted.then(|| {
+            set_layer_contents(&self.layer, Some(self.surface.as_object()));
+        })
     }
-);
-
-fn render_row_tile(
-    artwork: &Rc<DropdownArtwork>,
-    top: f64,
-    scale: f64,
-    mtm: MainThreadMarker,
-) -> Option<Retained<NSImage>> {
-    let size = NSSize::new(
-        artwork.layout.row_right_edge(),
-        (artwork.layout.content_height - top).min(layout::ROW_TILE_HEIGHT),
-    );
-    let bounds = NSRect::new(NSPoint::ZERO, size);
-    let bitmap = unsafe {
-        // SAFETY: null planes request AppKit-owned RGBA storage.
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(), std::ptr::null_mut(), (size.width * scale).ceil() as isize,
-            (size.height * scale).ceil() as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
-        )?
-    };
-    bitmap.setSize(size);
-    // SAFETY: initializes the offscreen NSView whose drawRect paints the tile.
-    let view: Retained<RowTile> = unsafe {
-        let view = RowTile::alloc(mtm).set_ivars((Rc::clone(artwork), top));
-        msg_send![super(view), initWithFrame: bounds]
-    };
-    view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
-    let image = NSImage::initWithSize(NSImage::alloc(), size);
-    image.setCacheMode(NSImageCacheMode::Never);
-    image.addRepresentation(&bitmap);
-    Some(image)
 }
 
 define_class!(
@@ -1453,6 +1496,192 @@ fn build_menubar_icon() -> Retained<NSImage> {
     image
 }
 
+// ---------------------------------------------------------------------------
+// Layer composition: IOSurface-backed strips and bare `CALayer`s.
+//
+// Core Animation is driven through `msg_send!` and CoreGraphics/IOSurface through
+// a handful of C declarations so the daemon takes no new crate dependencies.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+// SAFETY: `CGColorRef` is an opaque pointer to a `CGColor` struct.
+unsafe impl RefEncode for CGColor {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColor", &[]));
+}
+
+fn ca_layer() -> Retained<AnyObject> {
+    let class = AnyClass::get(c"CALayer").expect("QuartzCore is linked through AppKit");
+    // SAFETY: `+[CALayer layer]` returns a new autoreleased layer.
+    unsafe { msg_send![class, layer] }
+}
+
+/// Core Animation animates most layer property changes implicitly; the dropdown
+/// must move and swap strips immediately.
+fn without_implicit_animations<R>(f: impl FnOnce() -> R) -> R {
+    let class = AnyClass::get(c"CATransaction");
+    if let Some(class) = class {
+        // SAFETY: plain class-method calls on `CATransaction`.
+        unsafe {
+            let _: () = msg_send![class, begin];
+            let _: () = msg_send![class, setDisableActions: Bool::YES];
+        }
+    }
+    let result = f();
+    if let Some(class) = class {
+        // SAFETY: balances the `begin` above.
+        unsafe {
+            let _: () = msg_send![class, commit];
+        }
+    }
+    result
+}
+
+fn view_layer(view: &NSView) -> Option<Retained<AnyObject>> {
+    // SAFETY: `-[NSView layer]` returns an optional `CALayer`.
+    unsafe { msg_send![view, layer] }
+}
+
+fn row_viewport(frame: NSRect) -> Retained<AnyObject> {
+    let layer = ca_layer();
+    set_layer_frame(&layer, frame);
+    set_layer_masks_to_bounds(&layer, true);
+    layer
+}
+
+fn layer_is_flipped(layer: &AnyObject) -> bool {
+    // SAFETY: `-[CALayer isGeometryFlipped]`.
+    let flipped: Bool = unsafe { msg_send![layer, isGeometryFlipped] };
+    flipped.as_bool()
+}
+
+fn add_sublayer(parent: &AnyObject, child: &AnyObject) {
+    // SAFETY: both are live `CALayer`s.
+    unsafe {
+        let _: () = msg_send![parent, addSublayer: child];
+    }
+}
+
+fn remove_sublayers(layer: &AnyObject) {
+    // SAFETY: `-[CALayer setSublayers:]` accepts `nil`.
+    unsafe {
+        let _: () = msg_send![layer, setSublayers: Option::<&AnyObject>::None];
+    }
+}
+
+fn set_layer_frame(layer: &AnyObject, frame: NSRect) {
+    // SAFETY: `-[CALayer setFrame:]`.
+    unsafe {
+        let _: () = msg_send![layer, setFrame: frame];
+    }
+}
+
+fn set_layer_bounds(layer: &AnyObject, bounds: NSRect) {
+    // SAFETY: `-[CALayer setBounds:]`.
+    unsafe {
+        let _: () = msg_send![layer, setBounds: bounds];
+    }
+}
+
+fn set_layer_origin(layer: &AnyObject, x: f64, y: f64) {
+    // SAFETY: `-[CALayer frame]` / `setFrame:`.
+    unsafe {
+        let mut frame: NSRect = msg_send![layer, frame];
+        if frame.origin.x != x || frame.origin.y != y {
+            frame.origin = NSPoint::new(x, y);
+            let _: () = msg_send![layer, setFrame: frame];
+        }
+    }
+}
+
+fn set_layer_scale(layer: &AnyObject, scale: f64) {
+    // SAFETY: `-[CALayer setContentsScale:]`.
+    unsafe {
+        let _: () = msg_send![layer, setContentsScale: scale];
+    }
+}
+
+fn set_layer_hidden(layer: &AnyObject, hidden: bool) {
+    // SAFETY: `-[CALayer setHidden:]`.
+    unsafe {
+        let _: () = msg_send![layer, setHidden: Bool::new(hidden)];
+    }
+}
+
+fn set_layer_masks_to_bounds(layer: &AnyObject, masks: bool) {
+    // SAFETY: `-[CALayer setMasksToBounds:]`.
+    unsafe {
+        let _: () = msg_send![layer, setMasksToBounds: Bool::new(masks)];
+    }
+}
+
+fn set_layer_contents(layer: &AnyObject, contents: Option<&AnyObject>) {
+    // SAFETY: `-[CALayer setContents:]` accepts an IOSurface or `nil`.
+    unsafe {
+        let _: () = msg_send![layer, setContents: contents];
+    }
+}
+
+fn set_layer_fill(layer: &AnyObject, color: &NSColor) {
+    // SAFETY: `-[NSColor CGColor]` is valid for the current autorelease pool and
+    // `-[CALayer setBackgroundColor:]` retains it.
+    unsafe {
+        let cg: *const CGColor = msg_send![color, CGColor];
+        let _: () = msg_send![layer, setBackgroundColor: cg];
+    }
+}
+
+/// Applies the dark translucent capsule of ADR-0012/0015 as layer properties.
+fn style_capsule_layer(layer: &AnyObject) {
+    let fill =
+        NSColor::colorWithSRGBRed_green_blue_alpha(28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 0.94);
+    let border = NSColor::colorWithWhite_alpha(1.0, 0.14);
+    set_layer_fill(layer, &fill);
+    set_layer_masks_to_bounds(layer, true);
+    // SAFETY: plain `CALayer` property setters; `border` yields a valid CGColor.
+    unsafe {
+        let _: () = msg_send![layer, setCornerRadius: layout::CORNER_RADIUS];
+        let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+        let border_cg: *const CGColor = msg_send![&*border, CGColor];
+        let _: () = msg_send![layer, setBorderColor: border_cg];
+    }
+}
+
+/// Undoes [`style_capsule_layer`] so the direct-draw fallback is not painted twice.
+fn reset_capsule_layer(layer: &AnyObject) {
+    // SAFETY: plain `CALayer` property setters.
+    unsafe {
+        let _: () = msg_send![layer, setBackgroundColor: std::ptr::null::<CGColor>()];
+        let _: () = msg_send![layer, setBorderWidth: 0.0f64];
+        let _: () = msg_send![layer, setCornerRadius: 0.0f64];
+    }
+}
+
+/// A fill-only layer (hover pill or scroll thumb) that costs no backing store.
+fn indicator_layer(alpha: f64, radius: f64) -> Retained<AnyObject> {
+    let layer = ca_layer();
+    set_layer_fill(&layer, &NSColor::colorWithWhite_alpha(1.0, alpha));
+    // SAFETY: `-[CALayer setCornerRadius:]`.
+    unsafe {
+        let _: () = msg_send![&*layer, setCornerRadius: radius];
+    }
+    set_layer_hidden(&layer, true);
+    layer
+}
+
+fn place_indicator(layer: &AnyObject, frame: Option<NSRect>) {
+    match frame {
+        Some(frame) => {
+            set_layer_frame(layer, frame);
+            set_layer_hidden(layer, false);
+        }
+        None => set_layer_hidden(layer, true),
+    }
+}
+
 /// Initialize the menubar controller on the main thread and apply initial visibility.
 pub fn init(
     mtm: MainThreadMarker,
@@ -1505,3 +1734,7 @@ pub fn set_enabled(enabled: bool) {
         cf::dispatch_main_async(sync_trampoline);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/menubar.rs"]
+mod tests;

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.27 — Lower daemon and dropdown memory on macOS (2026-12-12)
+
+- Enable macOS space-efficient allocation for the daemon by default. Explicit allocator settings still take precedence, and PengWM keeps its default out of child processes.
+- Skip creating an AppKit application in Headless mode. A live release test measured about 4.7 MB peak physical footprint.
+- Reuse CPU-painted dropdown strips and cap the panel at 400 points. All rows remain reachable by scrolling, and clicks and hover highlights follow the displayed row positions.
+
 ## v0.6.26 — Lower dropdown scrolling and workspace pill memory (2026-12-11)
 
 - Reuse rendered rows in tall menubar dropdowns to reduce memory spikes during scrolling. Preparing those rows uses more memory when a tall dropdown first opens.

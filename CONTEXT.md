@@ -159,6 +159,10 @@ One binary, in-process UI (ADR-0011, revised by ADR-0012 and ADR-0015). The `NSS
 - **`BarMessage`** — strictly in-process (no serde derives since ADR-0011): `State(BarState)` (workspace names/window counts/active marker) and transient `Pill` / `PillHide` / `PillRetain`, delivered through `UiHandle`.
 - The custom status bar remains removed. The in-process menubar icon and transient workspace pills are PengWM's UI surfaces; workspace layout uses display bounds supplied by macOS and has no custom bar reservation.
 
+**Peak footprint** — The highest physical memory charged to one PengWM daemon during its lifetime, including startup and short spikes while switching workspaces or using the Menubar dropdown.
+
+**Idle footprint** — The physical memory still charged to PengWM after activity settles. A cold idle reading precedes the first interaction. A warm idle reading follows it.
+
 ## Command Vocabulary
 
 One `Command` type is the single vocabulary every surface feeds into `StateManager::on_command`:

@@ -11,6 +11,7 @@ pub mod launchd;
 pub mod location;
 pub mod macos;
 mod socket_guard;
+pub mod startup;
 pub mod state;
 pub mod ui;
 pub mod update_check;

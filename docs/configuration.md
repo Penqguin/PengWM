@@ -136,7 +136,8 @@ skeleton metadata, plus verified live-window homes and pending overflow order.
 
 The menu-bar item lists workspaces and their apps, marks the active workspace,
 and switches workspaces when you click one. **Quit PengWM** behaves like
-[`pengwm quit`](commands.md#quit).
+[`pengwm quit`](commands.md#quit). Long lists scroll within a panel up to 400 points tall
+or 70% of the usable screen height, whichever is smaller.
 
 | Key       | Type | Default | Description                                        |
 | --------- | ---- | ------- | -------------------------------------------------- |

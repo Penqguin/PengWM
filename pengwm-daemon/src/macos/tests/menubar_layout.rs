@@ -476,20 +476,80 @@ fn clamp_scroll_handles_bounds_and_non_finite_values() {
 }
 
 #[test]
-fn scroll_tiles_cover_the_viewport_without_caching_the_whole_menu() {
+fn fractional_scroll_places_hit_testing_and_highlight_on_the_rendered_edge() {
+    let layout = build_layout(false, Some(many_workspaces_state(12)), None, 500.0);
+    let raw = 0.26;
+    let displayed = layout.displayed_scroll(raw, 2.0);
+    assert_eq!(displayed, 0.5);
+    let highlight = layout.hover_highlight_rect(0, displayed).unwrap();
+    let bottom = layout.rows[0].top + layout.rows[0].height - displayed;
+    assert_eq!(highlight.y + highlight.height, bottom - 1.0);
+    assert_eq!(layout.hit_test(20.0, bottom - 0.01, displayed), Some(0));
+    assert_eq!(layout.hit_test(20.0, bottom, displayed), None);
+    assert_eq!(layout.hit_test(20.0, bottom, raw), Some(0));
+    assert_eq!(layout.displayed_scroll(0.26, 1.0), 0.0);
+    assert_eq!(layout.displayed_scroll(0.26 + 0.26, 1.0), 1.0);
+}
+
+#[test]
+fn scroll_tiles_cover_exactly_the_viewport_without_prefetch() {
     let layout = build_layout(false, Some(many_workspaces_state(60)), None, 700.0);
     let tile_count = (layout.content_height / ROW_TILE_HEIGHT).ceil() as usize;
     assert_eq!(layout.scroll_tiles(-1.0).start, 0);
     assert_eq!(layout.scroll_tiles(f64::NAN), layout.scroll_tiles(0.0));
     assert_eq!(layout.scroll_tiles(layout.max_scroll + 1.0).end, tile_count);
 
-    for offset in [0.0, 256.0, 511.5, layout.max_scroll] {
+    for offset in [0.0, ROW_TILE_HEIGHT, 511.5, 777.7, layout.max_scroll] {
         let tiles = layout.scroll_tiles(offset);
+        assert_eq!(tiles.start, (offset / ROW_TILE_HEIGHT) as usize);
+        assert_eq!(
+            tiles.end,
+            (((offset + layout.viewport_height) / ROW_TILE_HEIGHT).ceil() as usize).min(tile_count)
+        );
         assert!(tiles.start as f64 * ROW_TILE_HEIGHT <= offset);
         assert!(tiles.end as f64 * ROW_TILE_HEIGHT >= offset + layout.viewport_height);
-        assert!(tiles.len() <= (layout.viewport_height / ROW_TILE_HEIGHT).ceil() as usize + 3);
+        assert!(tiles.len() <= layout.max_resident_tiles());
         assert!(tiles.len() < tile_count);
     }
+}
+
+#[test]
+fn resident_tile_bound_follows_the_viewport_not_the_content() {
+    let short = build_layout(false, Some(many_workspaces_state(30)), None, 700.0);
+    let tall = build_layout(false, Some(many_workspaces_state(400)), None, 700.0);
+    assert!(short.is_scrollable() && tall.is_scrollable());
+    assert_eq!(short.max_resident_tiles(), tall.max_resident_tiles());
+    assert!(tall.max_resident_tiles() * 2 < (tall.content_height / ROW_TILE_HEIGHT) as usize);
+
+    for layout in [&short, &tall] {
+        let bound = layout.max_resident_tiles();
+        let mut offset = 0.0;
+        while offset <= layout.max_scroll + 7.0 {
+            assert!(
+                layout.scroll_tiles(offset).len() <= bound,
+                "offset {offset}"
+            );
+            offset += 7.0;
+        }
+    }
+
+    let fits = build_layout(false, Some(many_workspaces_state(2)), None, 700.0);
+    assert!(!fits.is_scrollable());
+    assert_eq!(fits.max_resident_tiles(), fits.scroll_tiles(0.0).len());
+}
+
+#[test]
+fn large_displays_bound_the_surface_pool_and_keep_the_last_action_reachable() {
+    let layout = build_layout(false, Some(many_workspaces_state(400)), None, 2160.0);
+    assert_eq!(layout.viewport_height, 400.0);
+    assert!(layout.max_resident_tiles() <= 5);
+    let last = layout.rows.last().unwrap();
+    let y = last.top + last.height / 2.0 - layout.max_scroll;
+    assert_eq!(
+        layout.hit_test(20.0, y, layout.max_scroll),
+        Some(layout.rows.len() - 1)
+    );
+    assert_eq!(last.kind.action(), Some(DropdownAction::Quit));
 }
 
 #[test]

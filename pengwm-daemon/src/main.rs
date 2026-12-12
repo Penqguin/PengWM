@@ -53,12 +53,9 @@ mod macos_main {
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSApplicationDidFinishLaunchingNotification,
-        NSEvent, NSEventModifierFlags, NSEventType,
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     };
-    use objc2_foundation::{
-        NSNotificationCenter, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer,
-    };
+    use objc2_foundation::{NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
     use pengwm_core::command::{BarMessage, BarState, Command};
     use pengwm_daemon::config::Settings;
     use pengwm_daemon::event_loop::{DaemonEvent, EventLoop};
@@ -359,18 +356,10 @@ mod macos_main {
     /// skipping `NSApplication.run()`, `menubar`, and `hud` to stay at the
     /// `CFRunLoopRunInMode` memory floor (ADR-0012).
     pub fn run_headless(settings: Settings, dispatcher: Arc<Mutex<KeyDispatcher>>) {
-        let mtm = MainThreadMarker::new().expect("daemon_main must run on the main thread");
+        MainThreadMarker::new().expect("daemon_main must run on the main thread");
+        // NSWorkspace delivers lifecycle events on the CF run loop. Creating
+        // NSApplication here would retain UI state for the daemon's lifetime.
         let (event_tx_slot, quit_requested, _signal_sources) = objc2::rc::autoreleasepool(|_| {
-            let app = NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-            let center = NSNotificationCenter::defaultCenter();
-            unsafe {
-                center.postNotificationName_object(
-                    NSApplicationDidFinishLaunchingNotification,
-                    Some(&app),
-                );
-            }
-
             macos::cf::install_main_run_loop_waker();
             ui::set_wake_hook(macos::cf::wake_main_run_loop);
 
@@ -609,6 +598,8 @@ fn init_logger() {
 }
 
 fn daemon_main() {
+    #[cfg(target_os = "macos")]
+    pengwm_daemon::startup::configure_allocator();
     init_logger();
 
     // Single-instance guard, before everything (including the Accessibility

@@ -34,7 +34,11 @@ pub fn remove_agent_job() {
         return;
     }
     let sh = format!("launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true");
-    match std::process::Command::new("sh").arg("-c").arg(&sh).status() {
+    match crate::startup::child_command("sh")
+        .arg("-c")
+        .arg(&sh)
+        .status()
+    {
         Ok(_) => log::info!("LaunchAgent job deregistered ({AGENT_LABEL}) — quit stays quit"),
         Err(e) => log::debug!("launchctl bootout failed to spawn: {e}"),
     }

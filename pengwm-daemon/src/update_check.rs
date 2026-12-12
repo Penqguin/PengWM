@@ -91,7 +91,10 @@ impl UpdateScheduler {
 }
 
 fn check(latest: &Mutex<Option<String>>) {
-    match release::check(env!("CARGO_PKG_VERSION")) {
+    match release::check_with_curl(
+        env!("CARGO_PKG_VERSION"),
+        crate::startup::child_command("/usr/bin/curl"),
+    ) {
         release::UpdateCheck::UpdateAvailable { latest: tag } => {
             let skipped = read_skipped_tag();
             if is_skipped(&tag, &skipped) {

@@ -6,7 +6,7 @@
   — unit-testable on any platform. macOS FFI lives entirely in `pengwm-daemon`.
 - **IPC:** CLI commands are sent over a Unix Domain Socket at `/tmp/pengwm.sock`
   as JSON serialized `Command` enums.
-- **Single-threaded state:** On macOS, `NSApplication.run()` drives the
+- **Single-threaded state:** In UI mode, `NSApplication.run()` drives the
   main thread with `AXObserver`, `CGEventTap`, and the 50 ms drain `NSTimer`
   scheduled on `kCFRunLoopCommonModes` / `NSRunLoopCommonModes`, calling
   `EventLoop::drain_and_tick()` to dispatch all macOS notifications, CLI
@@ -323,10 +323,16 @@ window for unreadable elements.
 Per [ADR-0011](adr/0011-single-process-menubar-and-pills.md) and [ADR-0012](adr/0012-cpu-drawn-pills-and-headless-fast-path.md), `pengwm` chooses between two startup-selected runtime modes on macOS:
 
 - **UI mode** (`[menubar] enabled = true` or `pill_enabled = true` at startup): the `NSStatusItem` menubar (`macos::menubar`) and transient workspace pills (`macos::hud`) run **in-process** on `pengwm`'s `NSApplication.run()` main thread (`[menubar].enabled` and `pill_enabled` hot-toggle live on `reload-config`; self-PID excluded in `EventLoop::assemble` so pill windows are never tiled).
-- **Headless mode** (`[menubar] enabled = false` and `pill_enabled = false` at startup): skips `NSApplication.run()`, `macos::menubar`, and `macos::hud`, pumping the daemon on `CFRunLoopRunInMode` (~7.2 MB `phys_footprint`). Enabling menubar or pills from Headless mode via `reload-config` logs a warning and requires restarting `pengwm`.
+- **Headless mode** (`[menubar] enabled = false` and `pill_enabled = false` at startup): runs `CFRunLoopRunInMode` without creating `NSApplication`, a status item or pill windows. `NSWorkspace` observers still receive app lifecycle events. Enabling menubar or pills from Headless mode requires restarting `pengwm`.
+
+On macOS, the daemon re-executes once with `MallocSpaceEfficient=1` unless
+the caller already set the variable. This lets libmalloc see the setting at
+process startup for manual launches and existing LaunchAgents alike. The
+daemon strips its own default from child commands. CLI commands bypass this
+step. See [the release measurements](adr/0012-cpu-drawn-pills-and-headless-fast-path.md#follow-up-daemon-allocation-and-headless-startup).
 
 ```
-StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + NSMenu rebuilt in menuWillOpen:)
+StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + CPU-drawn panel)
                    │           └─ switchWorkspace / quitPengwm ──▶ DaemonEvent::Command ──▶ mpsc + wake
                    └────────▶ macos::hud (HudSlot + dispatch_async_f + one-shot expiry NSTimer)
 ```

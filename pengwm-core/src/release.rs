@@ -35,7 +35,12 @@ pub enum UpdateCheck {
 
 /// Ask GitHub for the latest release and compare it against `current`.
 pub fn check(current: &str) -> UpdateCheck {
-    let body = match fetch() {
+    check_with_curl(current, Command::new("/usr/bin/curl"))
+}
+
+/// Allow the daemon to apply its child environment policy to the update check.
+pub fn check_with_curl(current: &str, curl: Command) -> UpdateCheck {
+    let body = match fetch(curl) {
         Ok(body) => body,
         Err(reason) => return UpdateCheck::Failed { reason },
     };
@@ -54,8 +59,8 @@ pub fn check(current: &str) -> UpdateCheck {
 }
 
 /// Fetch the latest-release JSON via the system curl.
-fn fetch() -> Result<String, String> {
-    let output = Command::new("/usr/bin/curl")
+fn fetch(mut curl: Command) -> Result<String, String> {
+    let output = curl
         .args([
             "-fsSL",
             "--max-time",

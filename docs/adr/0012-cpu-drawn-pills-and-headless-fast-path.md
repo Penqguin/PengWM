@@ -59,3 +59,37 @@ exposes the label as static text to Accessibility. A pills-only test across
 three fresh launches on macOS 27.2.1 recorded 12.26–12.50 MB lifetime peaks
 after the change, compared with 12.42–12.52 MB before it. Closing the pill
 removes its window, while the process still settles at about 12 MB after use.
+
+## Follow-up: Daemon allocation and Headless startup
+
+The macOS daemon now requests space-efficient allocation before libmalloc
+initializes. A single exec preserves launchd supervision and works with
+existing installations. An explicit `MallocSpaceEfficient` value wins.
+PengWM removes its injected setting and marker from child commands, including
+workspace autostart and updates. If exec fails, startup continues with the
+original allocator. The CLI does not re-execute.
+
+Headless mode no longer creates an accessory `NSApplication` or synthesizes
+a launch notification. The CF run loop delivers `NSWorkspace` events directly.
+A temporary GUI app launched in the background and exited during a live test.
+The daemon received both events with the expected PID and continued to serve
+IPC and handle shutdown.
+
+On macOS 27.2.1 (ARM64), fresh release launches with six managed windows
+across eight workspaces gave the following readings in decimal KB. The
+initial sample followed IPC readiness by one second. The peak came from
+`proc_pid_rusage` after ten requests to select the current workspace and
+a 900 ms settle interval.
+
+| Run | Cold idle | Warm idle | Lifetime peak |
+| --- | ---: | ---: | ---: |
+| Headless, previous build with allocator setting 0 | 7,389 | 7,406 | 7,422 |
+| Headless, previous build with setting 1 | 5,505 | 5,554 | 5,554 |
+| Headless, revised startup | 4,702 | 4,702 | 4,719 |
+| Headless, revised startup plus app lifecycle events and debug logging | 4,833 | 4,915 | 4,948 |
+| Pills only, revised startup | 6,505 | 8,766 | 9,110 |
+
+The Headless goals are 5,000 KB idle and 6,000 KB peak. Pills alone target
+7,000 KB idle and 10,000 KB peak. The warm pills reading exceeds the idle
+goal. Each row is one run. Sleep, display hotplug and extended workloads
+can produce different peaks.

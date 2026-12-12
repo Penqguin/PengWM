@@ -194,7 +194,11 @@ pub fn maybe_autostart(entries: &[WorkspaceEntry], use_session: bool) -> Vec<std
         }
         for cmd in &entry.autostart {
             log::info!("Autostart for workspace '{}': {}", entry.name, cmd);
-            match std::process::Command::new("sh").arg("-c").arg(cmd).spawn() {
+            match crate::startup::child_command("sh")
+                .arg("-c")
+                .arg(cmd)
+                .spawn()
+            {
                 Ok(child) => children.push(child),
                 Err(e) => {
                     log::warn!(
