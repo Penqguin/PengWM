@@ -7,6 +7,10 @@ Integrity Protection enabled.
 
 [Getting started](docs/getting-started.md) · [Configuration](docs/configuration.md) · [Commands](docs/commands.md) · [Troubleshooting](docs/troubleshooting.md)
 
+## Demo
+
+[Watch the PengWM demo](docs/images/pengwm-demo.mp4)
+
 ## Quick Start
 
 On macOS 14 (Sonoma) or later, enable **Displays have separate Spaces** in
