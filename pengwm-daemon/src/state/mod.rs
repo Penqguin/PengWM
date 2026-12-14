@@ -36,17 +36,10 @@ use self::store::WindowStore;
 
 static UNKNOWN_APP_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("unknown"));
 
-/// Propagate the popup overlay ratio from settings to every workspace.
-/// One definition for the two callers: construction and config reload.
-fn set_popup_ratio(workspaces: &mut [Workspace], ratio: f64) {
-    for ws in workspaces.iter_mut() {
-        ws.popup_ratio = ratio;
-    }
-}
-
-fn set_magnify_ratio(workspaces: &mut [Workspace], ratio: f64) {
-    for ws in workspaces.iter_mut() {
-        ws.magnify_ratio = ratio;
+fn apply_workspace_ratios(workspaces: &mut [Workspace], windows: &crate::config::WindowsConfig) {
+    for ws in workspaces {
+        ws.popup_ratio = windows.popup_ratio;
+        ws.magnify_ratio = windows.magnify_ratio;
     }
 }
 
@@ -163,14 +156,12 @@ impl StateManager {
             &settings,
             maybe_session.as_ref(),
         );
-        let workspaces = assembled.workspaces;
+        let mut workspaces = assembled.workspaces;
         let displays = assembled.displays;
         let use_session = assembled.use_session;
         let entries = assembled.entries;
         let (gap_outer, gap_inner) = (assembled.gap_outer, assembled.gap_inner);
-        let mut workspaces = workspaces;
-        set_popup_ratio(&mut workspaces, settings.windows.popup_ratio);
-        set_magnify_ratio(&mut workspaces, settings.windows.magnify_ratio);
+        apply_workspace_ratios(&mut workspaces, &settings.windows);
 
         let mut autostart_children = crate::child_reaper::ChildReaper::new();
         if !use_session && !cfg!(test) {
@@ -219,7 +210,7 @@ impl StateManager {
             restricted_apps: settings.restricted_apps,
             ui,
             excluded_pids,
-            float_apps: settings.windows.float_apps.clone(),
+            float_apps: settings.windows.float_apps,
             float_level_overlays: settings.windows.float_level_overlays,
             new_window_placement: settings.windows.new_window_placement,
             layout_writer: LayoutWriter::new(),
@@ -291,11 +282,6 @@ impl StateManager {
         self.os.app_identity(pid)
     }
 
-    /// Global workspace a window of `pid` routes to per the app routing
-    /// config — the one ask with the `OsAdapter` identity reads; the
-    /// planner stays pure over the already-fetched bundle/name options.
-    /// The options come from the caller's `AppIdentity` so a pass pays
-    /// the NSWorkspace scans once per pid, not once per window.
     pub(super) fn routed_workspace_for(&self, identity: &AppIdentity) -> Option<usize> {
         if self.new_window_placement != crate::config::NewWindowPlacement::AppRules {
             return None;
@@ -378,17 +364,16 @@ impl StateManager {
         self.restricted_apps = updated_settings.restricted_apps;
         self.cached_hidden_strategy = updated_settings.windows.hidden_strategy;
         self.cached_fullscreen_strategy = updated_settings.windows.fullscreen;
-        self.float_apps = updated_settings.windows.float_apps.clone();
+        apply_workspace_ratios(&mut self.workspaces, &updated_settings.windows);
+        self.float_apps = updated_settings.windows.float_apps;
         self.float_level_overlays = updated_settings.windows.float_level_overlays;
         self.new_window_placement = updated_settings.windows.new_window_placement;
-        set_popup_ratio(&mut self.workspaces, updated_settings.windows.popup_ratio);
-        set_magnify_ratio(&mut self.workspaces, updated_settings.windows.magnify_ratio);
         self.focus_first_on_switch = updated_settings.focus_first_on_switch;
         self.displays
             .set_entries(if updated_settings.workspaces.is_empty() {
                 crate::config::default_workspaces()
             } else {
-                updated_settings.workspaces.clone()
+                updated_settings.workspaces
             });
         for idx in 0..self.workspaces.len() {
             self.fill_workspace_slots(idx);

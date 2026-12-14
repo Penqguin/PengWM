@@ -540,6 +540,8 @@ fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
     let mut settings = crate::config::Settings::default();
     settings.menubar.enabled = false;
     settings.pill_enabled = false;
+    settings.windows.popup_ratio = 0.65;
+    settings.windows.magnify_ratio = 0.85;
     let handle = crate::adapter_test::TestHandle::new(make_adapter(1));
     let mut sm = super::super::StateManager::new(
         tx,
@@ -550,6 +552,10 @@ fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
         vec![],
     );
     assert!(!sm.pill_enabled);
+    assert!(sm.workspaces.len() > 1);
+    for ws in &sm.workspaces {
+        assert_eq!((ws.popup_ratio, ws.magnify_ratio), (0.65, 0.85));
+    }
 
     let path = std::env::temp_dir().join(format!(
         "pengwm-headless-reload-{}.toml",
@@ -557,13 +563,28 @@ fn headless_reload_config_applies_non_ui_settings_suppresses_pills_and_acks() {
     ));
     std::fs::write(
         &path,
-        "gap_outer = 24\ngap_inner = 12\nmain_ratio = 0.7\npill_enabled = true\npill_duration_ms = 900\n\n[menubar]\nenabled = true\n",
+        "gap_outer = 24
+gap_inner = 12
+main_ratio = 0.7
+pill_enabled = true
+pill_duration_ms = 900
+
+[menubar]
+enabled = true
+
+[windows]
+popup_ratio = 0.7
+magnify_ratio = 0.9
+",
     )
     .unwrap();
 
     sm.reload_config_from(&path);
     let _ = std::fs::remove_file(&path);
 
+    for ws in &sm.workspaces {
+        assert_eq!((ws.popup_ratio, ws.magnify_ratio), (0.7, 0.9));
+    }
     assert_eq!(sm.gap_outer, 24.0);
     assert_eq!(sm.gap_inner, 12.0);
     assert!((sm.main_ratio - 0.7).abs() < f64::EPSILON);

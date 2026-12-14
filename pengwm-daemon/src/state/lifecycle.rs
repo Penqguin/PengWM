@@ -1,20 +1,14 @@
 use std::time::Instant;
 
-use crate::adapter::WindowClass;
-use crate::adapter::WindowListing;
+use crate::adapter::{WindowClass, WindowListing};
+use crate::event_loop::DaemonEvent;
 use pengwm_core::layout::Rect;
 use pengwm_core::tree::WindowId;
 use pengwm_core::workspace::PendingKind;
 
 use super::store::RoutingVerdict;
 use super::{AppIdentity, StateManager};
-use crate::event_loop::DaemonEvent;
 
-/// Owns the window/app lifecycle: creation, destruction, hide/show, focus,
-/// moves, and app launch/termination/activation. Routing and event-specific
-/// publication stay here; membership transitions execute in `membership`,
-/// focus acceptance and temporal decisions in `focus`.
-/// Shared helpers are `pub(super)` so reconciliation uses the same funnels.
 impl StateManager {
     pub fn on_window_created(&mut self, window_id: WindowId, pid: i32) {
         let identity = self.app_identity(pid);
@@ -44,13 +38,8 @@ impl StateManager {
             return;
         }
 
-        // The class rides the element cache — but routing is the moment
-        // popup-vs-tile is DECIDED, so the subrole is re-read fresh here
-        // (`window_class_fresh`): first-read-wins in the cache froze a
-        // burst-read Dialog lie (Firefox after a hotplug) into a
-        // permanent popup fate. A fresh read that fails (unreadable
-        // element) falls back to the cached answer, exactly like the
-        // old default read did.
+        // Firefox can briefly report a dialog after a display change.
+        // Recheck before routing and use the cached class if AX fails.
         let class = self
             .os
             .window_class_fresh(window_id)
@@ -83,8 +72,6 @@ impl StateManager {
                 self.publish_bar_state();
                 return;
             }
-            // An Untracked class with the level gate enabled, or an app in
-            // `float_apps`, remains outside workspace membership.
             if class == WindowClass::Untracked && self.float_level_overlays
                 || self.app_is_float_app(identity)
             {
@@ -93,9 +80,7 @@ impl StateManager {
                     window_id,
                     pid
                 );
-                // The verdict is the store's now: the class rode the
-                // evictable element cache, and fallback re-classification
-                // can lose the original CG-level evidence.
+                // Keep the decision after the AX element cache evicts this window.
                 self.store.register(window_id, pid);
                 self.store.note_routed(window_id, RoutingVerdict::Untracked);
                 self.publish_bar_state();
@@ -112,34 +97,16 @@ impl StateManager {
             return;
         }
 
-        // The one placement ask (`state::persistence`): the seatbelt —
-        // the most current fact about this window, and a rediscovery
-        // answer only (ADR-0005: a birth never re-homes to a
-        // remembered workspace). Then the config entry match (what the
-        // app *is*). Then the active workspace — unassigned windows
-        // open where the user is.
         let rediscovery = self.rediscovery_hint(window_id, pid);
         self.store.register(window_id, pid);
-        // The stale record's pending intent and opening order ride the
-        // seatbelt answer only: a confirmed destroy was already removed,
-        // so a new window opens with a fresh order and the placement
-        // policy's kind, not the dead window's.
-        if let Some(hint) = rediscovery {
+        let (preferred, kind) = if let Some(hint) = rediscovery {
             self.store.restore_order(window_id, hint.order);
-        }
-        let routed = self.routed_workspace_for(identity);
-        let preferred = rediscovery
-            .map(|hint| hint.workspace_idx)
-            .or(routed)
-            .unwrap_or_else(|| self.active_workspace_idx());
-        let kind = if let Some(hint) = rediscovery {
-            hint.pending
-                .map(|p| p.kind)
-                .unwrap_or(PendingKind::Returning)
-        } else if routed.is_some() {
-            PendingKind::Explicit
+            let kind = hint.pending.map_or(PendingKind::Returning, |p| p.kind);
+            (hint.workspace_idx, kind)
+        } else if let Some(idx) = self.routed_workspace_for(identity) {
+            (idx, PendingKind::Explicit)
         } else {
-            PendingKind::Traveling
+            (self.active_workspace_idx(), PendingKind::Traveling)
         };
         log::debug!(
             "WindowCreated tiled: {} pid={} app={:?} bundle={:?} workspace={} display={} origin={:?} size={:?}",
@@ -155,15 +122,8 @@ impl StateManager {
         self.store.note_routed(window_id, RoutingVerdict::Tiled);
         self.store
             .note_identity(window_id, self.os.window_identity(window_id));
-        // The shared admit funnel executes the routing tail now: a member
-        // of a hidden workspace takes the hide placement inside
-        // `admit_window_with_identity` (→ `place_admitted`), reusing this
-        // pass's already-fetched `AppIdentity`.
         self.admit_window_with_identity(window_id, preferred, kind, Some((pid, identity)));
-        // One in-memory focus for both shapes: `add_window` focused the
-        // window if admission tiled it, and this sets `focused_overlay`
-        // if it is still waiting — including on a hidden workspace, so
-        // the overlay is focused when the user switches there.
+        // Remember pending overlay focus even when the workspace is hidden.
         self.workspaces[preferred].focus_window(window_id);
         if self.workspaces[preferred]
             .pending_window(window_id)
@@ -174,19 +134,12 @@ impl StateManager {
             self.os.focus_window(window_id);
             self.note_wm_focused_window(window_id, Instant::now());
         }
-        // Discovery-time fast path: a window discovered already fullscreen
-        // (daemon restart, or created straight into fullscreen) tiles for
-        // one instant, then its refused first write would catch it anyway —
-        // parking decides with its own probe.
+        // Windows discovered at startup may already be fullscreen.
         self.try_park_fullscreen(window_id);
         self.publish_bar_state();
     }
 
-    /// Attach a popup to the workspace active on the monitor containing the
-    /// window's current rect — a dialog centers on the screen the app drew
-    /// it on (Q8). Falls back to the active workspace, the same canonical
-    /// fallback the tree-routing path uses. No capacity check: popups never
-    /// consume `max_tiles`.
+    /// Keep dialogs on the display where the app opened them.
     fn add_popup_to_workspace(&mut self, window_id: WindowId) {
         let rect = self.os.window_rect(window_id);
         let target = self
@@ -196,9 +149,6 @@ impl StateManager {
         self.admit_discovered_popup(window_id, target);
     }
 
-    /// Flat index of the workspace active on the monitor whose bounds
-    /// contain `rect`'s center. `None` when no display contains it (or that
-    /// display shows no workspace).
     fn workspace_for_containing_monitor(&self, rect: Option<Rect>) -> Option<usize> {
         let rect = rect?;
         let cx = rect.x + rect.width / 2.0;
@@ -213,20 +163,13 @@ impl StateManager {
         None
     }
 
-    /// `restricted_apps` semantics: every manageable window of these bundles
-    /// becomes a workspace-bound popup — never tiled. Bundle id matched
-    /// case-insensitively, like the workspace `apps` routing. The bundle
-    /// comes from the pass's `AppIdentity` — see that type for why it is
-    /// not re-read here.
     pub(super) fn app_is_restricted(&self, bundle: Option<&str>) -> bool {
         self.restricted_apps
             .iter()
             .any(|app| bundle.is_some_and(|b| b.eq_ignore_ascii_case(app)))
     }
 
-    /// Shared admission policy for fresh discoveries and verified restart
-    /// recovery. Popup and untracked handling still belongs to discovery;
-    /// this predicate answers only whether a window may enter the tile tree.
+    /// Discovery and restart recovery share the same tiling rules.
     pub(super) fn window_is_tileable(
         &self,
         class: Option<WindowClass>,
@@ -239,33 +182,18 @@ impl StateManager {
             && !self.app_is_restricted(identity.bundle.as_deref())
     }
 
-    /// `float_apps` semantics (ADR-0002): every window of these apps is
-    /// untracked — never tiled, on top across workspace switches until
-    /// closed. Matched case-insensitively against the bundle id OR the
-    /// display name (the config doc's promise; games especially have
-    /// canonical bundles absent from a real install). Two layers, per the
-    /// "permanent for all users" rule: the user's own `float_apps`
-    /// config, then the built-in game/client ignore list
-    /// (`BUILTIN_GAME_FLOAT_APPS`) that no config can remove — replace
-    /// the AppIdentity-threaded call in place of a bare-bundle ask.
+    /// Built-in game exclusions still apply when the user replaces `float_apps`.
     pub(super) fn app_is_float_app(&self, identity: &AppIdentity) -> bool {
         let bundle = identity.bundle.as_deref();
         let name = identity.name.as_deref();
-        let matches = |app: &str| {
-            bundle.is_some_and(|b| b.eq_ignore_ascii_case(app))
-                || name.is_some_and(|n| n.eq_ignore_ascii_case(app))
-        };
-        self.float_apps.iter().any(|app| matches(app))
-            || self
-                .builtin_game_float_apps()
-                .iter()
-                .any(|app| matches(app))
-    }
-
-    /// Built-in game/client float list — a function seam rather than a
-    /// bare constant use so tests can pin the contents without a global.
-    fn builtin_game_float_apps(&self) -> &'static [&'static str] {
-        crate::config::BUILTIN_GAME_FLOAT_APPS
+        self.float_apps
+            .iter()
+            .map(String::as_str)
+            .chain(crate::config::BUILTIN_GAME_FLOAT_APPS.iter().copied())
+            .any(|app| {
+                bundle.is_some_and(|b| b.eq_ignore_ascii_case(app))
+                    || name.is_some_and(|n| n.eq_ignore_ascii_case(app))
+            })
     }
 
     pub fn on_window_destroyed(&mut self, window_id: WindowId) {
