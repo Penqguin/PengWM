@@ -2,17 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::StateManager;
 
-/// Owns the AX blackout, wake resync lifecycle (arm → probe → commit),
-/// judgment suppression while blacked out, and unified topology healing.
-///
-/// Two rules govern every structural sweep:
-/// - **No structural judgment while a resync is pending.** Every sweep asks
-///   `may_judge` instead of re-deriving suppression.
-/// - **`NoAnswer` is no judgment.** Sweeps unwrap `WindowListing::as_answered`,
-///   accepting empty `Answered` lists and stopping `NoAnswer` cold.
-///
-/// Wake state stays private in `WakeState`, passing `gone_grace()` one-way into
-/// `LayoutWriter` and resolving all time checks against caller-supplied `now`.
+/// Tracks post-sleep AX blackout state (arm → probe → commit) and settle timing.
 #[derive(Default)]
 pub(super) struct WakeState {
     pending: Option<WakeResync>,
@@ -116,12 +106,6 @@ impl StateManager {
         log::info!("System woke — deferring resync until AX responds");
     }
 
-    /// True within the post-commit settle window where listings may answer
-    /// before window-element reads do.
-    pub(super) fn in_wake_settle(&self, now: Instant) -> bool {
-        self.wake.in_settle(now)
-    }
-
     /// Tick hook: retry the pending wake resync until AX answers or the
     /// deadline expires, then commit.
     pub(super) fn drive_wake_resync(&mut self, now: Instant) {
@@ -135,13 +119,11 @@ impl StateManager {
         }
     }
 
-    /// True while a wake resync is still waiting on AX.
     #[cfg(test)]
     pub(super) fn wake_resync_pending(&self) -> bool {
         self.wake.is_pending()
     }
 
-    /// The one funnel every judgment sweep asks: "may I judge?"
     pub(super) fn may_judge(&self, sweep: &str) -> bool {
         if !self.wake.is_pending() {
             return true;
@@ -160,11 +142,6 @@ impl StateManager {
             TopologyHealMode::Incremental => self.os.sync_displays(),
             TopologyHealMode::Force | TopologyHealMode::WakeCommit => self.os.refresh_displays(),
         };
-        if !matches!(mode, TopologyHealMode::WakeCommit)
-            && self.displays.is_in_sync(&self.workspaces, &displays)
-        {
-            return None;
-        }
         let previous: Vec<_> = self.workspaces.iter().map(|ws| ws.monitor_id).collect();
         let primary = self.os.primary_display_id();
         let mut sync = self.displays.sync(&mut self.workspaces, &displays, primary);
@@ -203,8 +180,8 @@ impl StateManager {
         Some(sync.relayout)
     }
 
-    /// Incremental topology heal for the 2 s tick poll (gated by C-level display snapshots).
-    pub fn run_topology_sync(&mut self) {
+    #[cfg(test)]
+    pub(super) fn run_topology_sync(&mut self) {
         self.run_topology_sync_at(Instant::now());
     }
 
@@ -270,7 +247,7 @@ impl StateManager {
         log::info!("System woke — resyncing windows and displays");
         self.refresh_space_gate(now, true);
         let _ = self.heal_topology(TopologyHealMode::WakeCommit, now);
-        self.last_window_sweep = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        self.last_window_sweep = super::reconcile::immediate_sweep_timestamp(now);
         self.last_full_pid_discovery = now;
         self.refresh_os_focus_baseline();
         self.discover_listed_windows(polled, "wake resync");

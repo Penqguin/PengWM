@@ -1,9 +1,4 @@
-//! Owns focus timing, delta-gated OS reconciliation, passive click intent,
-//! and acceptance — not membership or output assignment.
-//!
-//! Observations enter through explicit-time operations in both production and
-//! tests. Workspace and DisplaySet retain focus truth; this module owns when to
-//! update it and preserves publication and fullscreen-parking checkpoints.
+//! Focus timing, delta-gated OS reconciliation, passive click intent, and acceptance.
 use std::time::{Duration, Instant};
 
 use crate::adapter::ClickTarget;
@@ -61,12 +56,7 @@ impl StateManager {
         self.focus.last_observed_os_focus.and_then(|(_, wid)| wid)
     }
 
-    pub(super) fn init_focus_state(&mut self) {
-        self.focus.last_observed_os_focus = Some(self.read_os_focus());
-    }
-
-    /// Refresh the observed OS focus baseline on wake commit without
-    /// clobbering any armed quiet-settle work.
+    /// Snapshot the current OS focus as the delta-reconciliation baseline.
     pub(super) fn refresh_os_focus_baseline(&mut self) {
         self.focus.last_observed_os_focus = Some(self.read_os_focus());
     }
@@ -99,16 +89,18 @@ impl StateManager {
 
     fn focus_output_without_tree(&mut self, display_id: u32, desktop_click_until: Option<Instant>) {
         self.clear_switch_protection();
-        self.focus.dirty_since = None;
-        self.focus.pending_transition = None;
+        self.note_empty_output_selected();
         self.focus.desktop_click_until = desktop_click_until;
-        self.focus.last_observed_os_focus = Some(self.read_os_focus());
         self.displays.set_focused_output(display_id);
         self.publish_bar_state();
     }
 
     fn is_switch_protected(&self, now: Instant) -> bool {
         self.focus.switch_until.is_some_and(|u| now < u)
+    }
+
+    fn is_desktop_click_grace(&self, now: Instant) -> bool {
+        self.focus.desktop_click_until.is_some_and(|u| now < u)
     }
 
     fn is_switch_previous_window(&self, window_id: WindowId) -> bool {
@@ -151,7 +143,7 @@ impl StateManager {
             );
             return;
         }
-        if self.focus.desktop_click_until.is_some_and(|u| now < u)
+        if self.is_desktop_click_grace(now)
             && self
                 .store
                 .pid_for(window_id)
@@ -168,6 +160,10 @@ impl StateManager {
         self.accept_focus_at(window_id, now);
     }
 
+    pub fn on_app_activated(&mut self, pid: i32) {
+        self.on_app_activated_at(pid, Instant::now());
+    }
+
     pub(super) fn on_app_activated_at(&mut self, pid: i32, now: Instant) {
         log::debug!("App activated: pid={}", pid);
         if !self.excluded_pids.contains(&pid) {
@@ -178,7 +174,7 @@ impl StateManager {
         self.sync_untracked_windows_at([pid], now);
         let wid = self.os.focused_window_for_pid(pid);
         self.focus.last_observed_os_focus = Some((Some(pid), wid));
-        if self.focus.desktop_click_until.is_some_and(|u| now < u) && self.is_finder_pid(pid) {
+        if self.is_desktop_click_grace(now) && self.is_finder_pid(pid) {
             log::debug!(
                 "on_app_activated: ignoring Finder activation of pid={} (wid={:?}) during desktop-click grace",
                 pid,
@@ -299,7 +295,7 @@ impl StateManager {
             }
         }
 
-        if self.focus.desktop_click_until.is_some_and(|u| now < u) {
+        if self.is_desktop_click_grace(now) {
             if current.0.is_some_and(|pid| self.is_finder_pid(pid)) {
                 self.focus.last_observed_os_focus = Some(current);
                 if for_command {
@@ -382,10 +378,7 @@ impl StateManager {
             log::debug!("on_window_focused: ignoring parked window {}", window_id);
             return;
         }
-        // Fullscreen enter usually re-fires focused-window-changed — the
-        // cheap fast path into parking, which decides with its own probe.
-        // Cheap even when idle: focused events are rare, and the gate
-        // answers "no" in one AX read.
+        // Fast path into fullscreen parking when entering fullscreen fires focus.
         if self.try_park_fullscreen(window_id) {
             return;
         }
@@ -409,9 +402,7 @@ impl StateManager {
         if self.store.is_cross_workspace_overlay(window_id) {
             if let Some(rect) = self.os.window_rect(window_id) {
                 let displays = self.os.active_displays();
-                if let Some(mon_id) =
-                    crate::state::untracked::display_containing_point(&displays, rect)
-                {
+                if let Some(mon_id) = super::untracked::display_containing_point(&displays, rect) {
                     self.apply_output_focus_with_switch_guard(
                         window_id,
                         mon_id,
@@ -449,34 +440,20 @@ impl StateManager {
         self.displays.set_focused_output(mon_id);
     }
 
-    /// Re-read OS focus after the quiet period (docs/specs/0005-focus-timing.md).
-    /// OS observation outranks notification arrival order. With OS None, try
-    /// settled memory if it is still visible; otherwise leave the seat alone.
-    ///
-    /// Suppressed while a wake resync is pending: the drain's answer is an
-    /// AX read (`frontmost_pid` / the focused-window ask), and through the
-    /// blackout it reads None → ladder (b) would use settled focus memory
-    /// on blackout evidence while the resync is still probing. The settle
-    /// stays armed (not consumed) and commits on the first post-commit
-    /// tick — the resync commit itself refreshes the OS focus baseline, so
-    /// the settle's inputs are healthy by then.
+    /// Re-read OS focus after the quiet period; kept armed during wake
+    /// blackouts and active switch protection.
     pub(in crate::state) fn commit_settled_focus(&mut self, now: Instant) {
         let Some(since) = self.focus.dirty_since else {
             return;
         };
         if !self.may_judge("focus settle") {
-            // Armed, not consumed: the settle window resumed after wake.
             return;
         }
-        if now.duration_since(since) < FOCUS_QUIET_PERIOD {
+        if now.saturating_duration_since(since) < FOCUS_QUIET_PERIOD {
             return;
         }
-        // An explicit switch owns this stretch of focus truth; keep quiet
-        // settling armed so it settles once switch protection expires.
-        if let Some(until) = self.focus.switch_until {
-            if now < until {
-                return;
-            }
+        if self.is_switch_protected(now) {
+            return;
         }
         self.focus.dirty_since = None;
         let current = self.read_os_focus();

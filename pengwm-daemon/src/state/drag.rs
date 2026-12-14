@@ -130,7 +130,7 @@ impl DragState {
         // holds window still over a target).
         if let (Some(drag), Some(target)) = (self.drag_window, self.overlap_target) {
             if let Some(start) = self.overlap_start {
-                if now.duration_since(start) >= SWAP_HOLD_DURATION {
+                if now.saturating_duration_since(start) >= SWAP_HOLD_DURATION {
                     if let Some(ws_idx) = position_of_window(workspaces, drag) {
                         let action = DragTickAction::Swap {
                             workspace_idx: ws_idx,
@@ -149,15 +149,14 @@ impl DragState {
         // Only snap back when there's no active overlap target — otherwise the
         // 500 ms idle timeout would kill the swap before the 2 s hold.
         if let Some(last_move) = self.last_move {
-            if self.overlap_target.is_none() && now.duration_since(last_move) >= DRAG_IDLE_TIMEOUT {
-                if self.drag_window.is_some() {
-                    let action = DragTickAction::SnapBack {
-                        workspace_idx: active_workspace_idx,
-                    };
-                    self.clear();
-                    return action;
-                }
+            if self.overlap_target.is_none()
+                && now.saturating_duration_since(last_move) >= DRAG_IDLE_TIMEOUT
+                && self.drag_window.is_some()
+            {
                 self.clear();
+                return DragTickAction::SnapBack {
+                    workspace_idx: active_workspace_idx,
+                };
             }
         }
 

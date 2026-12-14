@@ -6,21 +6,8 @@ use serde::{Deserialize, Serialize};
 use pengwm_core::workspace::Workspace;
 
 mod string_key_map {
-    use serde::{de, Deserializer, Serializer};
+    use serde::{de, Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
-
-    fn format_u32(mut n: u32, buf: &mut [u8; 10]) -> &str {
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        std::str::from_utf8(&buf[i..]).expect("ASCII digits are valid UTF-8")
-    }
 
     pub fn serialize<S>(map: &BTreeMap<u32, usize>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -28,9 +15,8 @@ mod string_key_map {
     {
         use serde::ser::SerializeMap;
         let mut ser = serializer.serialize_map(Some(map.len()))?;
-        let mut buf = [0u8; 10];
-        for (&k, &v) in map {
-            ser.serialize_entry(format_u32(k, &mut buf), &v)?;
+        for (k, v) in map {
+            ser.serialize_entry(&k.to_string(), v)?;
         }
         ser.end()
     }
@@ -39,94 +25,36 @@ mod string_key_map {
     where
         D: Deserializer<'de>,
     {
-        struct U32Key(u32);
-
-        impl<'de> de::Deserialize<'de> for U32Key {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                struct KeyVisitor;
-
-                impl de::Visitor<'_> for KeyVisitor {
-                    type Value = U32Key;
-
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a u32 integer encoded as a string key")
-                    }
-
-                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                        v.parse::<u32>().map(U32Key).map_err(E::custom)
-                    }
-                }
-
-                deserializer.deserialize_str(KeyVisitor)
-            }
-        }
-
-        struct MapVisitor;
-
-        impl<'de> de::Visitor<'de> for MapVisitor {
-            type Value = BTreeMap<u32, usize>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a map with stringified u32 keys")
-            }
-
-            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-            where
-                M: de::MapAccess<'de>,
-            {
-                let mut map = BTreeMap::new();
-                while let Some((U32Key(k), v)) = access.next_entry()? {
-                    map.insert(k, v);
-                }
-                Ok(map)
-            }
-        }
-
-        deserializer.deserialize_map(MapVisitor)
+        let raw = BTreeMap::<String, usize>::deserialize(deserializer)?;
+        raw.into_iter()
+            .map(|(k, v)| {
+                k.parse::<u32>()
+                    .map(|id| (id, v))
+                    .map_err(de::Error::custom)
+            })
+            .collect()
     }
 }
 
-/// Versioned on-disk session snapshot. Stored at
-/// `~/.local/share/pengwm/state.toml` (or `$XDG_STATE_HOME/pengwm/state.toml`).
-///
-/// Deliberately carries no routing `entries`: routing is a config-owned
-/// birth decision (`Settings.workspaces`), and a snapshot that carried it
-/// became a second source of truth — a session saved by an older binary
-/// shadowed every later default/config change and re-saved itself on each
-/// quit (the stale-entries fork). The session owns dynamic state only:
-/// workspace topology, active seats, gaps, and the window placement
-/// records (below) the seatbelt projects each save.
+/// Versioned on-disk session snapshot (`~/.local/share/pengwm/state.toml`).
+/// Stores dynamic state only; app routing entries remain config-owned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub version: u32,
     pub workspaces: Vec<Workspace>,
     #[serde(with = "string_key_map")]
     pub active: BTreeMap<u32, usize>,
-    /// Where each window lived at save time, identified by durable
-    /// identity (bundle + title), not by the ephemeral `WindowId`. Empty
-    /// on a fresh init; old files load with an empty default. Diagnostic
-    /// data since ADR-0005: projected every save, never consumed at
-    /// restore — a new window routes by config, then the active
-    /// workspace.
+    /// Diagnostic bundle/title snapshot projected on save (never consumed at restore, ADR-0005).
     #[serde(default)]
     pub placements: Vec<WindowPlacement>,
     #[serde(default)]
-    /// Same-boot, same-process recovery evidence, distinct from diagnostic
-    /// app/title placements. Unverifiable records follow fresh routing.
+    /// Same-boot, same-process recovery evidence (ADR-0008).
     pub live_windows: Vec<LivePlacement>,
     pub gap_outer: f64,
     pub gap_inner: f64,
 }
 
-/// One window's remembered home: the workspace **name** (names are stable
-/// across restore; indices are not) plus the identity evidence captured
-/// at note time. `WindowId` is deliberately absent — it dies with the
-/// daemon process. Bundle and title survive it, across a WM restart *and*
-/// a reboot; the pid is deliberately absent too — it is app-level
-/// identity, so an app's next window could wrongly inherit it.
+/// Diagnostic window home identified by workspace name, bundle, and title.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowPlacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,15 +105,8 @@ pub fn session_file_path() -> PathBuf {
         .join("state.toml")
 }
 
-/// Sanitize a workspace for persistence: keep name/monitor/geometry/preset
-/// and split topology, but strip all window leaves so stale WindowIds don't
-/// survive a reboot. We keep Split nodes with their ratios so the layout
-/// skeleton survives; window children are pruned.
-///
-/// For now we do a simpler sanitize: return an empty workspace with the same
-/// metadata. The split skeleton is lost, but the workspace is clean and
-/// routing will recreate splits. This satisfies "topology only + re-route"
-/// without complex arena surgery. A future enhancement can keep Split nodes.
+/// Return an empty workspace preserving name, monitor geometry, and preset
+/// position so ephemeral `WindowId`s and focus/magnify state are not persisted.
 pub fn sanitize_workspace(ws: &Workspace) -> Workspace {
     let mut sanitized = Workspace::new(
         ws.name.clone(),
@@ -193,15 +114,10 @@ pub fn sanitize_workspace(ws: &Workspace) -> Workspace {
         ws.monitor_origin(),
         ws.monitor_size(),
     );
-    // Preserve preset position; magnify never persists. Focus/tree reset.
     sanitized.preset_index = ws.preset_index;
     sanitized
 }
 
-/// Build a Session snapshot from the live `StateManager` fields, sanitizing
-/// workspaces so no WindowIds are persisted (they die with the process;
-/// `placements` carries the durable identity instead). Routing entries are
-/// config-owned and never ride the snapshot (see the `Session` docs).
 pub fn snapshot_from(
     workspaces: &[Workspace],
     active: &BTreeMap<u32, usize>,

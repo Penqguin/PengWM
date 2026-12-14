@@ -5,11 +5,7 @@ use pengwm_core::workspace::Workspace;
 
 use crate::adapter::DisplayInfo;
 
-/// Result of pure workspace/display assembly. Caller (StateManager) owns
-/// `Vec<Workspace>` mutation and `Router` creation; this just
-/// decides which workspaces exist, where they are, and what gaps to use.
-/// No file I/O, no process spawning, no `cfg(test)` — I/O seam is the
-/// function argument.
+/// Result of pure workspace/display assembly (no file I/O or process spawning).
 pub struct Assembled {
     pub workspaces: Vec<Workspace>,
     pub displays: DisplaySet,
@@ -19,14 +15,24 @@ pub struct Assembled {
     pub use_session: bool,
 }
 
+fn resolved_entries(settings: &Settings) -> Vec<WorkspaceEntry> {
+    if settings.workspaces.is_empty() {
+        default_workspaces()
+    } else {
+        settings.workspaces.clone()
+    }
+}
+
 /// Upgrade the shipped five-name default session to the current numbered
 /// defaults. User-defined workspace names remain stable and untouched.
 pub fn migrate_legacy_default_session(session: &mut Session, settings: &Settings) {
     const OLD_NAMES: [&str; 5] = ["Development", "Browsing", "Notes", "Music", "Messaging"];
-    let entries = if settings.workspaces.is_empty() {
-        default_workspaces()
+    let default_entries;
+    let entries: &[WorkspaceEntry] = if settings.workspaces.is_empty() {
+        default_entries = default_workspaces();
+        &default_entries
     } else {
-        settings.workspaces.clone()
+        &settings.workspaces
     };
     if entries.len() != 8
         || entries
@@ -43,7 +49,7 @@ pub fn migrate_legacy_default_session(session: &mut Session, settings: &Settings
         return;
     }
 
-    for (workspace, entry) in session.workspaces.iter_mut().zip(&entries) {
+    for (workspace, entry) in session.workspaces.iter_mut().zip(entries) {
         workspace.name.clone_from(&entry.name);
     }
     let Some(template) = session.workspaces.first() else {
@@ -76,13 +82,8 @@ pub fn migrate_legacy_default_session(session: &mut Session, settings: &Settings
     }
 }
 
-/// Pure assembly: from display infos + settings + optional session, produce
-/// the workspace vec, display set, and gaps. No `OsAdapter` needed beyond
-/// the display infos slice (already queried by caller). Entries always
-/// resolve from `Settings` — routing is a config-owned birth decision, so a
-/// session never shadows it (Config owns routing; the Session owns only
-/// dynamic state). Historically the session forked entries from here, and a
-/// state.toml written by an older binary pinned stale app routing forever.
+/// Assemble workspaces, display seats, and gaps from config and optional session.
+/// App routing entries always come from `settings` so old sessions never shadow config.
 pub fn assemble(
     display_infos: &[DisplayInfo],
     primary_id: u32,
@@ -90,25 +91,15 @@ pub fn assemble(
     maybe_session: Option<&Session>,
 ) -> Assembled {
     let use_session = maybe_session.is_some_and(|sess| !sess.workspaces.is_empty());
-    let entries = if settings.workspaces.is_empty() {
-        default_workspaces()
-    } else {
-        settings.workspaces.clone()
-    };
+    let entries = resolved_entries(settings);
 
     let mut displays = DisplaySet::with_max_tiles(entries.clone(), settings.max_tiles);
     let mut workspaces = Vec::new();
 
     if use_session {
         let sess = maybe_session.unwrap();
-        // Migrate pre-global-pool sessions: one tree per name (first wins).
-        // Membership, geometry and seats are NOT decided here: after
-        // restoring only the session-saved seats whose display still exists,
-        // everything else — orphan remap, missing seats, stale geometry —
-        // goes through `DisplaySet::sync_with`, the one owner of seat
-        // assignment. A session saved on one display must never tell the
-        // active map a boot-time output shows workspace 0 while workspace
-        // 0's geometry stays on the old display (the AirPlay bug).
+        // Deduplicate by workspace name, restore still-live seats, then let
+        // `DisplaySet::sync` heal orphans, missing seats, and stale geometry.
         let mut seen = std::collections::HashSet::new();
         for ws in &sess.workspaces {
             if !seen.insert(ws.name.clone()) {
@@ -121,7 +112,7 @@ pub fn assemble(
                 displays.active_mut().insert(*mon_id, *idx);
             }
         }
-        displays.sync_with(&mut workspaces, display_infos, primary_id);
+        displays.sync(&mut workspaces, display_infos, primary_id);
         // Focused output: primary when live, else first active.
         if display_infos.iter().any(|d| d.id == primary_id) {
             displays.set_focused_output(primary_id);
@@ -142,10 +133,6 @@ pub fn assemble(
 
     let (gap_outer, gap_inner) = if use_session {
         let sess = maybe_session.unwrap();
-        // The session snapshot owns the boot-time gaps while
-        // `restore_last_session` is on — named out loud, because "gap
-        // config edits do nothing until reload" is exactly the sort of
-        // silently-won precedence the config lore should never repeat.
         if (sess.gap_outer - settings.gap_outer as f64).abs() > f64::EPSILON
             || (sess.gap_inner - settings.gap_inner as f64).abs() > f64::EPSILON
         {
@@ -175,19 +162,10 @@ pub fn assemble(
     }
 }
 
-/// Spawn autostart commands for fresh init (not session restore). One run per
-/// global workspace regardless of its `monitor` hint (#4/Q16): the hint is
-/// placement, not a spawn gate, so undocked launches stay reproducible.
-/// Returns the spawned child handles so `StateManager` reaps them via
-/// `try_wait()` on the 2 s sweep without spawning reaper threads.
-/// No-op when `use_session` is true.
-pub fn maybe_autostart(entries: &[WorkspaceEntry], use_session: bool) -> Vec<std::process::Child> {
-    if use_session {
-        return Vec::new();
-    }
+/// Spawn configured autostart commands on fresh init (one run per workspace
+/// regardless of monitor hint) and return child handles for non-blocking reaping.
+pub fn spawn_autostart(entries: &[WorkspaceEntry]) -> Vec<std::process::Child> {
     let mut children = Vec::new();
-    // cfg(test) guard is now on the caller — this function is pure spawning
-    // and can be tested by passing empty entries.
     for entry in entries {
         if entry.autostart.is_empty() {
             continue;

@@ -2,32 +2,24 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use pengwm_core::tree::WindowId;
-use pengwm_core::workspace::{position_of_member, PendingWindow, Workspace};
+use pengwm_core::workspace::PendingWindow;
+#[cfg(test)]
+use pengwm_core::workspace::{position_of_member, Workspace};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The routing decision for a tracked window, recorded once at routing
-/// (first-classification-wins) and owned by the store from then on. The
-/// alternative — re-reading `OsAdapter::window_kind` everywhere — fails
-/// exactly when it matters: the element cache evicts on stale elements and
-/// the fallback discovery re-classifies from scratch, so a `float_apps`
-/// window would silently read `Standard` again and start getting managed
-/// by the WM that promised never to touch it (ADR-0002).
+/// First-classification-wins routing decision (ADR-0002), retained in the store
+/// so AX element-cache eviction never reclassifies a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingVerdict {
     /// Tiled into a workspace tree (or waiting to tile at capacity).
     Tiled,
     /// Workspace-bound popup: dialogs, floating panels, restricted apps.
     Popup,
-    /// Cross-workspace untracked overlay (level-gated or `float_apps`):
-    /// never tiled, never parked, always re-raised after visibility changes.
+    /// Cross-workspace untracked overlay (level-gated or `float_apps`).
     Untracked,
 }
 
-/// Why a window left the tiling tree while staying tracked. `Hide` is the
-/// minimize/app-hide path (cmd-H, dock) — it reveals through the normal
-/// shown flow; `Fullscreen` is the native-fullscreen probe — it reveals as
-/// a plain tileable window the moment the `AXFullScreen` probe says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ParkReason {
     /// Minimized to the Dock or hidden in place (`AXMinimized`/`AXHidden`).
@@ -36,13 +28,6 @@ pub enum ParkReason {
     Fullscreen,
 }
 
-/// What a parked window remembers: the workspace index it came from,
-/// whether it parks as a popup (dialogs / floating / restricted apps) or as
-/// a tree window, and the reason it left the tree. One parking map, one
-/// reveal funnel for both kinds — the kind bit changes which membership the
-/// caller re-adds to; the reason bit only changes *when* the caller is
-/// allowed to fire the reveal (hidden windows wait for `window_is_hidden`,
-/// fullscreen windows for its probe to falsify).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParkedEntry {
     pub idx: usize,
@@ -51,24 +36,12 @@ pub struct ParkedEntry {
     pub reason: ParkReason,
 }
 
-/// Single owner of wid↔pid↔parked state. Parked windows leave the tiling
-/// tree but stay in `window_pids` so they can be retiled by
-/// `on_window_shown` (hide) or `on_fullscreen_exit` (fullscreen); the
-/// `parked` map remembers the workspace index they came from (and kind +
-/// reason), so the reveal funnel can route them back. Finding, remembering,
-/// and removal split at the seam: the store finds + remembers and returns
-/// the index; the caller (`StateManager`) mutates the workspace and
-/// re-layouts. Reconcile stays testable via a `Fn(WindowId)->bool`
-/// predicate (no `as_any_mut` downcast). This is the deep module that
-/// concentrates the "parked means untiled but still tracked" invariant.
+/// Tracks window↔PID ownership, parked windows, routing verdicts, and identities.
 pub struct WindowStore {
     window_pids: HashMap<WindowId, i32>,
     pid_to_windows: HashMap<i32, Vec<WindowId>>,
     parked: HashMap<WindowId, ParkedEntry>,
-    /// The routing verdict per tracked window — the answer to "what is
-    /// this window to me", durable across element-cache eviction.
     routed: HashMap<WindowId, RoutingVerdict>,
-    /// A session-local decision, independent of the window's birth verdict.
     popped_out: HashSet<WindowId>,
     last_reconcile: Instant,
     orders: HashMap<WindowId, u64>,
@@ -94,15 +67,8 @@ impl WindowStore {
     #[cfg(test)]
     pub fn with_last_reconcile(last: Instant) -> Self {
         Self {
-            window_pids: HashMap::new(),
-            pid_to_windows: HashMap::new(),
-            parked: HashMap::new(),
-            routed: HashMap::new(),
-            popped_out: HashSet::new(),
-            orders: HashMap::new(),
-            next_order: 0,
-            identities: HashMap::new(),
             last_reconcile: last,
+            ..Self::new()
         }
     }
 
@@ -140,9 +106,6 @@ impl WindowStore {
         windows
     }
 
-    /// Every per-window map the store keys by WindowId, cleared at once.
-    /// The one eviction shape: `unregister` (single window) and
-    /// `remove_pid` (a dying app's whole set) share it.
     fn forget_window_state(&mut self, window_id: WindowId) {
         self.window_pids.remove(&window_id);
         self.parked.remove(&window_id);
@@ -240,25 +203,15 @@ impl WindowStore {
 
     // -- routing verdict ------------------------------------------------------
 
-    /// Record the routing verdict for a tracked window. First call wins:
-    /// routing runs once per window birth, and ADR-0002's first-
-    /// classification-wins applies to the verdict too. From here on every
-    /// consumer asks the store instead of re-deriving from the
-    /// (evictable) element cache, and a stopped-asking question is one
-    /// fewer place the float machinery can silently unbecome.
+    /// Record the routing verdict for a tracked window (first call wins).
     pub fn note_routed(&mut self, window_id: WindowId, verdict: RoutingVerdict) {
         self.routed.entry(window_id).or_insert(verdict);
     }
 
-    /// The recorded routing verdict, if the window was routed. `None` for
-    /// windows registered but never routed (excluded-at-routing or dropped
-    /// classes) — callers proceed exactly as before such windows existed.
     pub fn routing_verdict(&self, window_id: WindowId) -> Option<RoutingVerdict> {
         self.routed.get(&window_id).copied()
     }
 
-    /// True when the window's routing verdict is Untracked. The durable
-    /// ask: survives element-cache eviction and fallback re-classification.
     pub fn is_untracked(&self, window_id: WindowId) -> bool {
         self.routing_verdict(window_id) == Some(RoutingVerdict::Untracked)
     }
@@ -290,22 +243,14 @@ impl WindowStore {
 
     // -- parked state ----------------------------------------------------------
 
-    /// True when the window is parked by a hide (minimize / app-hidden):
-    /// untiled but still tracked, waiting for the shown flow.
     pub fn is_hidden(&self, window_id: WindowId) -> bool {
         self.parked_reason(window_id) == Some(ParkReason::Hide)
     }
 
-    /// True when the window is parked native-fullscreen: untiled but still
-    /// tracked, waiting for the `window_is_fullscreen` probe to falsify.
     pub fn is_fullscreen_parked(&self, window_id: WindowId) -> bool {
         self.parked_reason(window_id) == Some(ParkReason::Fullscreen)
     }
 
-    /// True whether the window is parked for any reason. Callers that must
-    /// ignore a window regardless of *why* it left the tree (drag/move
-    /// handling, focus tracking) use this; callers that care which reveal
-    /// flow applies use `is_hidden` / `is_fullscreen_parked`.
     pub fn is_parked(&self, window_id: WindowId) -> bool {
         self.parked.contains_key(&window_id)
     }
@@ -314,10 +259,25 @@ impl WindowStore {
         self.parked.get(&window_id).map(|e| e.reason)
     }
 
-    /// Remember a leave-the-tree transition and report the index. The caller
-    /// removes the window from the tree and re-layouts — tree mutation stays
-    /// with the tree owner; the store only owns parked state. `None` when the
-    /// window is not a tree member (popups park via `park_popup`).
+    pub fn park_at(
+        &mut self,
+        window_id: WindowId,
+        idx: usize,
+        pending: Option<PendingWindow>,
+        reason: ParkReason,
+    ) {
+        self.parked.insert(
+            window_id,
+            ParkedEntry {
+                idx,
+                popup: false,
+                pending,
+                reason,
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub fn park(
         &mut self,
         window_id: WindowId,
@@ -325,21 +285,15 @@ impl WindowStore {
         reason: ParkReason,
     ) -> Option<usize> {
         let idx = position_of_member(workspaces, window_id)?;
-        self.parked.insert(
+        self.park_at(
             window_id,
-            ParkedEntry {
-                idx,
-                popup: false,
-                pending: workspaces[idx].pending_window(window_id),
-                reason,
-            },
+            idx,
+            workspaces[idx].pending_window(window_id),
+            reason,
         );
         Some(idx)
     }
 
-    /// Remember a parked popup's workspace. Popups need no capacity or
-    /// routing: they re-attach to the same workspace on reveal. Fullscreen
-    /// parking never applies — popups sit outside the tree by definition.
     pub fn park_popup(&mut self, window_id: WindowId, idx: usize) {
         self.parked.insert(
             window_id,
@@ -352,10 +306,7 @@ impl WindowStore {
         );
     }
 
-    /// A parked-fullscreen window was reported hidden (minimized with its
-    /// Space active / app Cmd-H): upgrade the reason, keep the remembered
-    /// idx. Fullscreen-exit no longer reveals this window — the normal
-    /// hidden flow owns it. Never promotes Hide → Fullscreen.
+    /// Upgrade a fullscreen park to a hidden park when the window is minimized/hidden.
     pub fn upgrade_park_to_hide(&mut self, window_id: WindowId) {
         if let Some(entry) = self.parked.get_mut(&window_id) {
             if entry.reason == ParkReason::Fullscreen {
@@ -364,18 +315,10 @@ impl WindowStore {
         }
     }
 
-    /// Forget a parked entry and return what it remembered (workspace index,
-    /// popup kind, reason), if any. The caller decides the final placement:
-    /// popups re-attach to the remembered workspace; tree windows go through
-    /// `admit_window` (the remembered idx is the preferred slot —
-    /// a full home hosts a waiting overlay).
     pub fn reveal(&mut self, window_id: WindowId) -> Option<ParkedEntry> {
         self.parked.remove(&window_id)
     }
 
-    /// The workspace index a parked window remembers — read-only sibling
-    /// of `reveal`. The native-space gate homes a parked window through
-    /// this (its tree membership is gone while parked).
     pub fn parked_idx(&self, window_id: WindowId) -> Option<usize> {
         self.parked.get(&window_id).map(|entry| entry.idx)
     }
@@ -427,14 +370,10 @@ impl WindowStore {
         );
     }
 
-    /// Drain every parked entry with what it remembered. The caller retiles
-    /// each (remembered, routed, or active workspace; popups re-attach).
     pub fn reveal_all(&mut self) -> Vec<(WindowId, ParkedEntry)> {
         self.parked.drain().collect()
     }
 
-    /// Snapshot of every fullscreen-parked window id, for the per-tick exit
-    /// probe. The parked set is tiny by construction, so the probe is cheap.
     pub fn fullscreen_parked(&self) -> Vec<WindowId> {
         self.parked
             .iter()
@@ -443,9 +382,6 @@ impl WindowStore {
             .collect()
     }
 
-    /// Snapshot of every Hide-parked window id — the hidden reconcile's
-    /// show candidates. Paired with `fullscreen_parked` so callers can
-    /// scope their reads to the reason whose reveal funnel they own.
     pub fn hide_parked(&self) -> Vec<WindowId> {
         self.parked
             .iter()
@@ -454,10 +390,8 @@ impl WindowStore {
             .collect()
     }
 
-    /// True when `RECONCILE_INTERVAL` has elapsed since the last reconcile.
-    /// When true, also advances the timestamp so the next call is debounced.
     pub fn should_reconcile(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.last_reconcile) >= RECONCILE_INTERVAL {
+        if now.saturating_duration_since(self.last_reconcile) >= RECONCILE_INTERVAL {
             self.last_reconcile = now;
             true
         } else {
@@ -465,20 +399,6 @@ impl WindowStore {
         }
     }
 
-    /// Compute the two reconcile sets without mutating anything. The caller is
-    /// responsible for iterating the returned vectors and calling `hide` /
-    /// `admit_window` (tree) or `hide_popup` / `add_popup`.
-    ///
-    /// Membership counts a window that is tiled *or* a workspace-bound popup,
-    /// so missed app-hide events on popups reconcile like tree windows.
-    /// `hidden` is the batched `OsAdapter::windows_are_hidden` verdict map in
-    /// prod (one sweep-scoped read; per-pid app-hidden resolved by the
-    /// adapter); tests pass a hand-built map. A window absent from the map
-    /// reads as visible.
-    ///
-    /// Membership is one pass over the trees — the set answers for every
-    /// tracked window afterwards — instead of a `position_of_member` arena
-    /// walk per window.
     #[cfg(test)]
     pub fn pending_for_reconcile(
         &self,
@@ -489,9 +409,8 @@ impl WindowStore {
         self.pending_for_reconcile_with_members(&members, hidden)
     }
 
-    /// Variant of [`Self::pending_for_reconcile`] accepting a pre-collected
-    /// workspace membership set so `reconcile_hidden_windows` builds `members`
-    /// once per 1 s reconcile.
+    /// Compute `(to_hide, to_show)` against a pre-collected membership set and
+    /// batched OS hidden verdicts (fullscreen-parked windows are excluded).
     pub fn pending_for_reconcile_with_members(
         &self,
         members: &HashSet<WindowId>,

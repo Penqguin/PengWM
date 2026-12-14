@@ -12,7 +12,7 @@ impl StateManager {
     }
 
     pub(super) fn retain_workspace_pills(&self) {
-        if !self.pill_enabled || self.ui.is_headless() {
+        if !self.pill_enabled {
             return;
         }
         let display_ids = self

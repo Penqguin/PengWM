@@ -113,7 +113,7 @@ impl LayoutWriter {
                 continue;
             }
             if let Some(pin) = self.pin_state.get(&window_id) {
-                if pin.target != target || !self.pin_backoff_active(window_id, now) {
+                if pin.target != target || !pin.is_backoff_active(now) {
                     needs_apply = true;
                 }
                 continue;
@@ -237,17 +237,7 @@ impl LayoutWriter {
     fn pin_would_backoff(&self, window_id: WindowId, target: Rect, now: Instant) -> bool {
         self.pin_state
             .get(&window_id)
-            .is_some_and(|pin| pin.target == target && self.pin_backoff_active(window_id, now))
-    }
-
-    fn pin_backoff_active(&self, window_id: WindowId, now: Instant) -> bool {
-        self.pin_state.get(&window_id).is_some_and(|pin| {
-            if pin.strikes >= Self::PIN_CAP {
-                return true;
-            }
-            pin.strikes >= Self::PIN_STRIKES
-                && now.saturating_duration_since(pin.last_attempt) < Self::PIN_BACKOFF
-        })
+            .is_some_and(|pin| pin.target == target && pin.is_backoff_active(now))
     }
 
     fn should_write(
@@ -271,7 +261,7 @@ impl LayoutWriter {
         if let Some(pin) = self.pin_state.get(&window_id).copied() {
             if pin.target != target {
                 self.pin_state.remove(&window_id);
-            } else if self.pin_backoff_active(window_id, now) {
+            } else if pin.is_backoff_active(now) {
                 log::debug!(
                     "layout_writer: window {} pinned, backing off write (retry in {:?})",
                     window_id,
@@ -415,6 +405,14 @@ struct PinState {
     strikes: u32,
     last_attempt: Instant,
     target: Rect,
+}
+
+impl PinState {
+    fn is_backoff_active(self, now: Instant) -> bool {
+        self.strikes >= LayoutWriter::PIN_CAP
+            || (self.strikes >= LayoutWriter::PIN_STRIKES
+                && now.saturating_duration_since(self.last_attempt) < LayoutWriter::PIN_BACKOFF)
+    }
 }
 
 #[cfg(test)]

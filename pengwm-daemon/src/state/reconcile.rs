@@ -13,40 +13,23 @@ use super::StateManager;
 /// sleeps.
 const OBSERVER_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
-/// Owns the tick path: the hidden-state reconcile (predicate-injected, no
-/// downcast), the missed-window sweep, and the drag-to-swap tick. Shared
-/// helpers stay `pub(super)` for the test harness.
+const WINDOW_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(super) fn immediate_sweep_timestamp(now: Instant) -> Instant {
+    now.checked_sub(WINDOW_SWEEP_INTERVAL).unwrap_or(now)
+}
+
 impl StateManager {
     pub fn on_tick(&mut self) {
         self.on_tick_at(Instant::now());
     }
 
     pub(super) fn on_tick_at(&mut self, now: Instant) {
-        // Native-Space gate first: every consumer below must see this
-        // tick's limbo set. The poll is throttled inside; the
-        // ActiveSpaceDidChange notification forces the prompt path.
         self.refresh_space_gate(now, false);
-
-        // A wake resync waits here for AX to come back, ahead of every
-        // consumer below: at commit it rebuilds the derived state the
-        // sweeps and the focus settle read, and its pending state is
-        // what each consumer's `may_judge` gate keys on. Driven first
-        // so a commit in this tick frees every gate in the same tick.
         self.drive_wake_resync(now);
-
-        // Focus-truth settle: after the click/bounce quiet window, commit
-        // the OS's actually-focused window (or the fallback ladder).
         self.commit_settled_focus(now);
-
-        // Placement persistence: a dirty session drains to disk at most
-        // once per interval. The projection reads no OS state, so this
-        // is safe mid-blackout and costs nothing when clean.
         self.save_session_if_dirty(now);
 
-        // Fallback hidden reconcile via predicate — no downcast. The
-        // fullscreen exit probe rides the same interval: one tick of
-        // latency to catch a unfullscreen, guaranteed, because the parked
-        // set is tiny and probed unconditionally.
         if self.store.should_reconcile(now) {
             self.reconcile_hidden_windows();
             self.reconcile_fullscreen_windows();
@@ -54,35 +37,13 @@ impl StateManager {
             self.reconcile_aged_observers();
         }
 
-        // Safety net for windows whose WindowCreated notification never
-        // arrived (Firefox tear-offs / incognito often don't fire it, or
-        // fire while transiently non-manageable so the observer drops it).
-        // The poll classifies instead of dropping now: popups reach
-        // `on_window_created` and land in their workspace's popup set.
-        const WINDOW_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
         if now.saturating_duration_since(self.last_window_sweep) >= WINDOW_SWEEP_INTERVAL {
             self.last_window_sweep = now;
-            // Topology heals first: a missed/out-of-order display event used
-            // to leave stale geometry that the misplaced sweep below would
-            // then re-assert every 2s (writes into no-man's land, forever).
-            // The poll is one cheap CG query; a no-op answer costs nothing.
             self.run_topology_sync_at(now);
             self.reconcile_new_windows_at(now);
-            // Tracked-but-misplaced: login-time Firefox often drifts or fails
-            // its first write (not-yet-resizable) and gets stuck — manual
-            // re-tile is skipped via `applied_rects`, and the new-window
-            // sweep above ignores tracked ids. Re-assert those here.
             self.reconcile_misplaced_windows(now);
-            // Cache-vs-store diff: elements cached for windows the store
-            // doesn't track have no eviction path of their own — released
-            // here. Runs after the sweep so windows it just registered
-            // keep their fresh elements.
             self.prune_untracked_elements();
-            // Periodic delta-gated OS focus reconciliation catches silent
-            // focus drift (including apps that omit AX focus notifications)
-            // without overwriting explicit empty-output or desktop intent.
             self.reconcile_os_focus_periodic(now);
-            // Non-blocking autostart child reaping (replaces per-child wait threads).
             self.reap_autostart_children();
         }
 
@@ -111,28 +72,11 @@ impl StateManager {
         }
     }
 
-    /// Recover from missed `AppTerminated` notifications: any pid we still
-    /// observe or still track windows for, but that NSWorkspace no longer
-    /// reports running, goes through the normal `on_app_terminated` funnel.
-    ///
-    /// NSWorkspace liveness is the one authoritative non-AX evidence for
-    /// death: a dead app's own AX poll is *always* empty — the "zero
-    /// listing is no judgment" blackout signature — so the listing sweep
-    /// can never untrack it, and only this diff can. Runs `on_app_terminated`
-    /// rather than a bespoke cleanup so the missed path and the notified
-    /// path retire an app exactly the same way.
-    ///
-    /// Suppressed while a wake resync is pending, mirroring the listing
-    /// sweep: the resync re-attaches and re-polls everything at commit, and
-    /// the next sweep cleans up after it.
+    /// Recover from missed `AppTerminated` notifications using OS liveness.
     fn reconcile_dead_pids(&mut self) {
         if !self.may_judge("dead-pid sweep") {
             return;
         }
-        // Suspects: every pid with adapter-side cached resources (attached
-        // observer, cached app element, or identity memo), every pid whose
-        // windows we still track, plus every pid holding an unconfirmed
-        // seatbelt entry.
         let mut suspect: HashSet<i32> = self.os.cached_pids().into_iter().collect();
         suspect.extend(self.store.all_pids().keys().copied());
         suspect.extend(self.persistence.seatbelt_pids());
@@ -149,12 +93,6 @@ impl StateManager {
         }
     }
 
-    /// Replace observers attached longer than `OBSERVER_MAX_AGE`.
-    ///
-    /// Suppressed while a wake resync is pending: during the post-wake AX
-    /// blackout, observer rebuilds or immediate re-enrollments can fail or see
-    /// stale state, and the wake resync's own commit pass already re-attaches
-    /// and re-polls every running app.
     fn reconcile_aged_observers(&mut self) {
         if !self.may_judge("observer age refresh") {
             return;
@@ -162,10 +100,6 @@ impl StateManager {
         self.os.refresh_aged_observers(OBSERVER_MAX_AGE);
     }
 
-    /// Evict cached elements for windows the store doesn't track — the one
-    /// rule that gives every cached ref a release path, no matter which
-    /// notification was missed. The store keeps parked and popup members
-    /// tracked, preserving their cached elements.
     fn prune_untracked_elements(&self) {
         let evicted = self
             .os
@@ -178,33 +112,15 @@ impl StateManager {
         }
     }
 
-    /// Re-check every tracked window's actual hidden/minimized state and bring
-    /// the tree in line: untile windows the OS reports as hidden, and retile
-    /// ones that became visible again. Uses predicate injection so tests don't
-    /// need `as_any_mut` downcast.
-    ///
-    /// Suppressed while a wake resync is pending, like every other
-    /// judgment sweep: this one is the most dangerous — the blackout
-    /// signature here is "everything reads not-hidden," which would mass-
-    /// reveal every Hide-parked window (consuming each park and re-tiling
-    /// through dead elements) exactly as the machine wakes. The wake
-    /// resync's own commit pass re-tiles every visible workspace, and the
-    /// next post-commit sweep re-derives hidden state under healthy AX.
+    /// Reconcile OS hidden/minimized state against workspace membership.
+    /// Suppressed during wake blackout: AX reads "not hidden" for everything
+    /// while blacked out, which would mass-reveal parked windows.
     fn reconcile_hidden_windows(&mut self) {
         if !self.may_judge("hidden reconcile") {
             return;
         }
-        // One batched read for the whole sweep — but only for the windows
-        // whose verdict this reconcile can act on: current tree/popup
-        // members (hide candidates) and Hide-parked windows (show
-        // candidates). Fullscreen-parked windows and Untracked overlays
-        // are deliberately absent: `pending_for_reconcile` can only
-        // discard their answers (fullscreen reveal is owned by the
-        // probe, overlays have no reveal funnel), so polling them paid
-        // up to two AX RPCs each per second for an unusable verdict.
-        // The read set narrows with the verdicts; the adapter's
-        // app-hidden resolution follows (one app element per pid that
-        // still has a candidate).
+        // Only poll current members and Hide-parked windows (skipping
+        // fullscreen-parked windows and untracked overlays).
         let members: HashSet<WindowId> = self
             .workspaces
             .iter()
@@ -220,32 +136,21 @@ impl StateManager {
         let (to_hide, to_show) = self
             .store
             .pending_for_reconcile_with_members(&members, &hidden);
-        // Hide first, then show — order doesn't matter but hide frees capacity.
+        // Hide first to free tile capacity before showing.
         for wid in to_hide {
-            // Only hide if still a member (pending set already checked, but
-            // window may have been destroyed between pending calc and now).
             if self.window_may_act(wid) && self.find_workspace_of_any(wid).is_some() {
                 self.on_window_hidden(wid);
             }
         }
         for wid in to_show {
-            // Only show if hidden-tracked; pending already checked.
             if self.window_may_act(wid) && self.store.is_hidden(wid) {
                 self.on_window_shown(wid);
             }
         }
     }
 
-    /// Per-tick fullscreen exit probe: every fullscreen-parked window that
-    /// no longer reports `AXFullScreen` reveals through the normal funnel
-    /// (remembered workspace, capacity overflow beyond). Probing the parked
-    /// set — never the tree — is what makes unconditional probing cheap.
-    ///
-    /// Suppressed while a wake resync is pending: a blacked-out AX reports
-    /// *every* attribute as unreadable (→ `false`), which would mass-reveal
-    /// fullscreened windows into a dead layout pass. The gate is the
-    /// blackout module's `may_judge` — the same funnel the listing sweep
-    /// and the dead-pid sweep ask.
+    /// Reveal fullscreen-parked windows once `AXFullScreen` clears.
+    /// Suppressed during wake blackout because unreadable attributes read `false`.
     fn reconcile_fullscreen_windows(&mut self) {
         if !self.may_judge("fullscreen reconcile") {
             return;
@@ -257,12 +162,8 @@ impl StateManager {
         }
     }
 
-    /// Safety net for windows whose WindowCreated notification never
-    /// arrived (Firefox tear-offs / incognito often don't fire it, or
-    /// fire while transiently non-manageable so the observer drops it).
-    /// Also heals missing/unsettled observers on known/observed apps every 2 s,
-    /// while gating full `running_app_pids()` discovery to every 10 s.
-    /// Delegates to the shared discovery loop; see `sync_untracked_windows_filtered`.
+    /// Poll observed/tracked PIDs every 2 s (and all running PIDs every 10 s)
+    /// to catch windows that missed `WindowCreated` (e.g. Firefox tear-offs).
     fn reconcile_new_windows_at(&mut self, now: Instant) {
         if !self.may_judge("discovery sweep") {
             return;
@@ -330,7 +231,7 @@ impl StateManager {
 
     #[cfg(test)]
     pub(super) fn force_window_sweep_for_test(&mut self) {
-        self.last_window_sweep = Instant::now() - Duration::from_secs(5);
+        self.last_window_sweep = immediate_sweep_timestamp(Instant::now());
     }
 
     #[cfg(test)]

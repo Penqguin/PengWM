@@ -4,15 +4,9 @@ use pengwm_core::tree::WindowId;
 
 use super::StateManager;
 
-/// Owns the stacking-restoration funnel (ADR-0002). Untracked windows
-/// are store-tracked, tree-less overlays: macOS keeps a level ≠ 0 window
-/// above the normal layer on its own, but a level-0 `float_apps` window
-/// (System Settings) stacks against the newly shown tree after every
-/// workspace switch. `reveal_stack` restores stacking at every visibility
-/// transition — explicit switches, `reveal_all`
-/// and the wake resync: the shown workspace's popups re-assert on top
-/// (the switch-back raise, Q9) and the untracked overlays follow, because
-/// macOS stacking after un-hide is unspecified.
+/// Stacking restoration after visibility transitions (ADR-0002): raises the
+/// shown workspace's popups/overlays, then untracked level-0 `float_apps` and
+/// popped-out windows so they stay above newly revealed tiles.
 impl StateManager {
     /// Capture before the switch's AX writes; logical workspace focus
     /// deliberately has no entry for these overlays.
@@ -32,12 +26,7 @@ impl StateManager {
         (display_containing_point(displays, rect) == Some(monitor)).then_some(id)
     }
 
-    /// Restore stacking after a visibility change. `monitor` scopes the
-    /// pass to the monitor whose visible workspace changed (the
-    /// containing-rect resolution is the helper popups share); `None`
-    /// restores on every monitor (wake resync / reveal_all: stacking is
-    /// globally unset). Previously only the explicit-switch path raised
-    /// popups; the other transitions left them buried under the tree.
+    /// Restore stacking for `monitor`, or every active un-gated monitor when `None`.
     pub(super) fn reveal_stack(&mut self, monitor: Option<u32>) {
         if let Some(monitor) = monitor {
             if !self.display_may_act(monitor) {
@@ -48,9 +37,7 @@ impl StateManager {
                 return;
             }
         }
-        // Popups of the workspace(s) coming into view are raised first,
-        // then the untracked overlays — overlays end above popups, as the
-        // explicit switch path always stacked them.
+        // Raise workspace popups/overlays first, then cross-workspace overlays on top.
         let shown: Vec<usize> = match monitor {
             Some(mon) => self.displays.visible_on(mon).into_iter().collect(),
             None => self
@@ -70,14 +57,12 @@ impl StateManager {
         self.raise_untracked_windows(monitor);
     }
 
-    /// Raise untracked windows after a visibility change. `monitor` scopes
-    /// the pass to the monitor whose visible workspace changed (the
-    /// containing-rect resolution is the helper popups share); `None`
-    /// raises on every monitor (wake resync: stacking is globally unset).
-    ///
-    /// Asks the store's routing verdict or session-local pop-out state,
-    /// not the evictable element cache.
+    /// Raise cross-workspace overlays (untracked and popped-out windows) on
+    /// `monitor`, or across all un-gated displays when `None`.
     pub(super) fn raise_untracked_windows(&mut self, monitor: Option<u32>) {
+        if !self.store.has_cross_workspace_overlays() {
+            return;
+        }
         if let Some(monitor) = monitor {
             if !self.display_may_act(monitor) {
                 return;
@@ -126,9 +111,7 @@ impl StateManager {
     }
 }
 
-/// Flat id of the display whose bounds contain `rect`'s center. The shared
-/// containment math: arguments in, one answer — no monitor arithmetic at
-/// any call site.
+/// ID of the display whose bounds contain `rect`'s center.
 pub(super) fn display_containing_point(displays: &[DisplayInfo], rect: Rect) -> Option<u32> {
     let cx = rect.x + rect.width / 2.0;
     let cy = rect.y + rect.height / 2.0;

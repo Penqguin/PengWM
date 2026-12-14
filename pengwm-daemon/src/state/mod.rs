@@ -1,4 +1,4 @@
-use crate::adapter::OsAdapter;
+use crate::adapter::{AppIdentity, OsAdapter};
 use crate::config::Settings;
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
@@ -9,7 +9,7 @@ use pengwm_core::workspace::Workspace;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod blackout;
 mod bootstrap;
@@ -110,13 +110,7 @@ pub struct StateManager {
     autostart_children: crate::child_reaper::ChildReaper,
 }
 
-use crate::adapter::AppIdentity;
-
-/// A per-manager harness session path: unique within the process so
-/// parallel test threads never race on one file. Not `#[cfg(test)]`:
-/// the `cfg!(test)` branch that calls it is a runtime `false` in prod
-/// builds, not a cfg-stripped one — the function must exist everywhere
-/// even though only the test build reaches it.
+/// Unique per-manager session path for parallel test threads.
 fn test_session_path() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -146,11 +140,11 @@ impl StateManager {
             None
         };
         if let Some(session) = maybe_session.as_mut() {
-            crate::state::bootstrap::migrate_legacy_default_session(session, &settings);
+            bootstrap::migrate_legacy_default_session(session, &settings);
         }
 
         let primary_id = os.primary_display_id();
-        let assembled = crate::state::bootstrap::assemble(
+        let assembled = bootstrap::assemble(
             &display_infos,
             primary_id,
             &settings,
@@ -165,10 +159,7 @@ impl StateManager {
 
         let mut autostart_children = crate::child_reaper::ChildReaper::new();
         if !use_session && !cfg!(test) {
-            autostart_children.track_many(crate::state::bootstrap::maybe_autostart(
-                &entries,
-                use_session,
-            ));
+            autostart_children.track_many(bootstrap::spawn_autostart(&entries));
         }
 
         let mut boot_pids = os.running_app_pids();
@@ -228,16 +219,11 @@ impl StateManager {
             // during the bootstrap poll, and apps launching concurrently may
             // miss early notifications — the first sweep + misplaced reconcile
             // is the startup second pass.
-            last_window_sweep: Instant::now() - Duration::from_secs(5),
+            last_window_sweep: reconcile::immediate_sweep_timestamp(Instant::now()),
             last_full_pid_discovery: Instant::now(),
             wake: blackout::WakeState::default(),
             persistence: persistence::SessionPersistence::new(
                 if cfg!(test) {
-                    // Tests exercise the real save funnel against a harness
-                    // path, never the user's file (mirrors the
-                    // deterministic-fresh-state rule for restore above).
-                    // Unique per manager: tests run in parallel threads
-                    // within one process and must not race on one file.
                     test_session_path()
                 } else {
                     session::session_file_path()
@@ -267,19 +253,13 @@ impl StateManager {
             }
         }
 
-        state.init_focus_state();
+        state.refresh_os_focus_baseline();
         state.publish_bar_state();
         state
     }
 
     fn active_workspace_idx(&self) -> usize {
         self.displays.active_workspace_idx(&self.workspaces)
-    }
-
-    /// The identity reads for one pid (see `AppIdentity`): one memoized
-    /// adapter ask, not two `runningApplications` scans.
-    pub(super) fn app_identity(&self, pid: i32) -> AppIdentity {
-        self.os.app_identity(pid)
     }
 
     pub(super) fn routed_workspace_for(&self, identity: &AppIdentity) -> Option<usize> {
@@ -435,7 +415,7 @@ impl StateManager {
             "hide_windows_for_workspace idx={} mon={} strategy={:?} placement={:?} windows={:?}",
             workspace_idx,
             self.workspaces[workspace_idx].monitor_id,
-            self.windows_hidden_strategy(),
+            self.cached_hidden_strategy,
             placement,
             placements.keys()
         );
@@ -444,14 +424,12 @@ impl StateManager {
             .seed_hidden(placement.rect(), placements.keys().copied(), now);
     }
 
-    /// The hide placement for tree windows of one workspace — shared across all
-    /// workspace and single-window hide paths.
     fn hidden_placement_for_workspace(
         &self,
         workspace_idx: usize,
     ) -> pengwm_core::layout::HidePlacement {
         let ws = &self.workspaces[workspace_idx];
-        match self.windows_hidden_strategy() {
+        match self.cached_hidden_strategy {
             crate::config::HiddenStrategy::BottomEdge => {
                 // The park corner must be universally offscreen. With
                 // displays side by side, the workspace's OWN monitor corner
@@ -479,14 +457,9 @@ impl StateManager {
         }
     }
 
-    fn windows_hidden_strategy(&self) -> crate::config::HiddenStrategy {
-        self.cached_hidden_strategy
-    }
-
     /// True when native-fullscreen windows should park (leave the tree).
     /// Fullscreen-parked entries can outlive a config switch to `tile`; the
-    /// exit probe keeps servicing them regardless (they only drain through
-    /// a genuine unfullscreen).
+    /// exit probe keeps servicing them until a genuine unfullscreen.
     pub(super) fn fullscreen_parking_enabled(&self) -> bool {
         matches!(
             self.cached_fullscreen_strategy,
@@ -494,13 +467,9 @@ impl StateManager {
         )
     }
 
-    /// Re-tile every window currently tracked as hidden back into its
-    /// remembered (or routed) workspace, then restore stacking and publish.
-    /// Membership and placement execute through the transition module.
     fn reveal_all(&mut self) {
         if self.return_all_members() {
             self.reveal_stack(None);
-            self.publish_bar_state();
         }
         #[cfg(test)]
         self.assert_identity_invariant();
@@ -594,10 +563,6 @@ impl StateManager {
     }
 
     /// Push the current UI state snapshot to the menubar.
-    /// Primary-only bar over the global pool (#4/Q14): every workspace is
-    /// listed, each output's visible workspace carries the active marker
-    /// (`is_visible`, so two outputs → two markers); `active_workspace`
-    /// is the focused one.
     fn publish_bar_state(&mut self) {
         if !self.menubar_enabled || !self.ui.receives_bar_messages() {
             return;

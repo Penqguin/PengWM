@@ -463,7 +463,7 @@ fn click_window_followed_by_immediate_command_before_os_activates_does_not_rever
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(100));
     sm.on_window_focused(100);
-    sm.init_focus_state();
+    sm.refresh_os_focus_baseline();
     assert!(handle.rect(100).unwrap().x < handle.rect(300).unwrap().x);
 
     let t0 = Instant::now();
@@ -519,7 +519,7 @@ fn non_workspace_overlay_click_does_not_snap_back_on_command_or_settle() {
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(100));
     sm.on_window_focused(100);
-    sm.init_focus_state();
+    sm.refresh_os_focus_baseline();
     assert_eq!(sm.displays.focused_output(), Some(1));
 
     // Click non-activating Untracked overlay 900 on Display 2 while OS remains on 100.
@@ -548,7 +548,7 @@ fn rapid_focus_then_command_with_deferred_os_activation_does_not_revert() {
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(100));
     sm.on_window_focused(100);
-    sm.init_focus_state();
+    sm.refresh_os_focus_baseline();
     assert!(handle.rect(100).unwrap().x < handle.rect(200).unwrap().x);
 
     handle.set_defer_focus_window(true);
@@ -628,7 +628,7 @@ fn workspace_switch_onto_empty_display_survives_late_pre_switch_event_and_settle
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(100));
     sm.on_window_focused(100);
-    sm.init_focus_state();
+    sm.refresh_os_focus_baseline();
     assert_eq!(sm.displays.focused_output(), Some(1));
     assert_eq!(sm.workspaces[1].window_count(), 0);
 
@@ -768,7 +768,7 @@ fn command_during_pending_transition_repairs_bounce_poisoned_focus() {
     handle.set_frontmost(Some(42));
     handle.set_focused_window(42, Some(100));
     sm.on_window_focused(100);
-    sm.init_focus_state();
+    sm.refresh_os_focus_baseline();
     assert!(handle.rect(100).unwrap().x < handle.rect(200).unwrap().x);
 
     // Click window 200 on Display 1 at t = 0.

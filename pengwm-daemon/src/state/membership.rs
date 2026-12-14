@@ -65,25 +65,24 @@ impl StateManager {
             }
             self.detach_member(source, id);
             self.store.set_popped_out(id, true);
-            self.layout_writer.forget(id);
-            self.space_gate.cancel_deferred_hide(id);
             // No home while popped out, including in restart/rediscovery data.
-            self.forget_placement(id);
-            self.drag.clear_for_window(id);
+            self.persistence.forget(id);
+            self.clear_window_ephemeral_state(id);
             self.apply_layout(source);
             self.os.raise_window(id);
         }
         #[cfg(test)]
         self.assert_identity_invariant();
-        self.publish_bar_state();
     }
 
-    /// Move `wid` from workspace `from` to `to`, re-laying-out visible ends.
-    /// Shared by workspace moves and cross-display moves. The admit tail
-    /// (`StateManager::place_admitted`) owns the destination placement:
-    /// a window thrown at a hidden workspace takes the same hide
-    /// placement a routed one does, or it would float over the source
-    /// screen until the next switch. Full targets host a bound overlay.
+    fn clear_window_ephemeral_state(&mut self, id: WindowId) {
+        self.drag.clear_for_window(id);
+        self.layout_writer.forget(id);
+        self.space_gate.cancel_deferred_hide(id);
+    }
+
+    /// Move `wid` from workspace `from` to `to`, re-laying-out visible ends
+    /// and hiding at hidden destinations.
     pub(super) fn transfer_window(&mut self, from: usize, to: usize, wid: WindowId) {
         let popup = self.detach_member(from, wid);
         if self.displays.is_visible(from, &self.workspaces) {
@@ -273,22 +272,23 @@ impl StateManager {
     }
 
     /// Capture before removal: both the seatbelt and Park inspect membership.
-    /// Placement is owned by the enclosing operation so hidden siblings all
-    /// park before any freed slot is offered to the remaining candidates.
     fn park_current_member(&mut self, id: WindowId, reason: ParkReason) -> Option<usize> {
-        self.note_where(id);
         let idx = self.find_workspace_of_any(id)?;
+        self.park_member_at(id, idx, reason);
+        Some(idx)
+    }
+
+    fn park_member_at(&mut self, id: WindowId, idx: usize, reason: ParkReason) {
+        self.note_where(id);
         if self.workspaces[idx].is_popup(id) {
             debug_assert_eq!(reason, ParkReason::Hide);
             self.store.park_popup(id, idx);
         } else {
-            self.store.park(id, &self.workspaces, reason)?;
+            self.store
+                .park_at(id, idx, self.workspaces[idx].pending_window(id), reason);
         }
         self.detach_member(idx, id);
-        self.drag.clear_for_window(id);
-        self.layout_writer.forget(id);
-        self.space_gate.cancel_deferred_hide(id);
-        Some(idx)
+        self.clear_window_ephemeral_state(id);
     }
 
     /// Preserve discovery's existing popup placement: only visible workspaces
@@ -331,7 +331,7 @@ impl StateManager {
             return false;
         };
         debug_assert!(idx < self.workspaces.len());
-        self.park_current_member(window_id, ParkReason::Hide);
+        self.park_member_at(window_id, idx, ParkReason::Hide);
         if self.displays.is_visible(idx, &self.workspaces) {
             self.apply_layout(idx);
         }
@@ -381,7 +381,7 @@ impl StateManager {
             .map(|e| e.idx)
             .filter(|&idx| idx < self.workspaces.len())
             .unwrap_or_else(|| {
-                let identity = self.app_identity(pid);
+                let identity = self.os.app_identity(pid);
                 self.rediscovery_hint(window_id, pid)
                     .map(|hint| hint.workspace_idx)
                     .or_else(|| self.routed_workspace_for(&identity))
@@ -453,8 +453,6 @@ impl StateManager {
         if let Some(idx) = self.find_workspace_of_any(window_id) {
             let is_visible = self.displays.is_visible(idx, &self.workspaces);
             self.detach_member(idx, window_id);
-            // Preserve the checkpoint: freed slots are promoted/placed before
-            // unregistering and retiring the removed window's cached element.
             if is_visible {
                 self.apply_layout(idx);
             }
@@ -464,23 +462,16 @@ impl StateManager {
         } else if confirmed_destroy {
             self.note_placement_closed(window_id, 0, true);
         }
-        self.drag.clear_for_window(window_id);
-        self.layout_writer.forget(window_id);
-        self.space_gate.cancel_deferred_hide(window_id);
-        // One funnel for OS-side eviction: destroyed notification, missed
-        // notification sweep, and gone-grace all reach here, so the cached
-        // element and its registrations never outlive the window on any path.
+        self.clear_window_ephemeral_state(window_id);
         self.os.forget_window(window_id);
     }
 
-    /// Synchronously retire a terminated or dead PID and all of its windows
-    /// in one atomic transaction without bouncing through `event_tx`.
+    /// Synchronously retire a terminated or dead PID and all of its windows.
     pub(super) fn retire_pid(&mut self, pid: i32) {
         self.os.detach_observer(pid);
         let windows = self.store.remove_pid(pid);
-        // The seatbelt dies with the pid: a recycled pid must not inherit
-        // the dead app's homes.
-        self.expire_pid(pid);
+        // Expire seatbelt entries so a recycled PID cannot inherit old homes.
+        self.persistence.expire_pid(pid);
 
         // Detach every window owned by `pid` before running `apply_layout` so
         // a dying pending window is never momentarily promoted into a freed
@@ -493,15 +484,10 @@ impl StateManager {
                 }
                 self.detach_member(idx, window_id);
             }
-            self.drag.clear_for_window(window_id);
-            self.space_gate.cancel_deferred_hide(window_id);
-            self.layout_writer.forget(window_id);
+            self.clear_window_ephemeral_state(window_id);
             self.os.forget_window(window_id);
         }
-        // Evict what the per-window loop can't see: elements the observer
-        // cached for windows the store never tracked (an excluded app's
-        // post-bootstrap windows route out before `register`). Without
-        // this, those refs outlive the app forever.
+        // Evict observer-cached elements the store never tracked (e.g. excluded apps).
         self.os.forget_pid(pid);
 
         affected_visible.sort_unstable();

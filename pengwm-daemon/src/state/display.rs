@@ -6,15 +6,9 @@ use pengwm_core::workspace::Workspace;
 
 use crate::adapter::DisplayInfo;
 
-/// Owns the display ↔ workspace registry: `active_workspaces` (which flat
-/// workspace index is visible per monitor) and the `workspace_entries` that
-/// define the named workspace set cloned per display. `Vec<Workspace>` itself
-/// stays on `StateManager` and is borrowed per call — so `WindowStore`,
-/// `DragState` doesn't need to reach through a registry.
-/// `active` is a `BTreeMap` so iteration order is deterministic (no HashMap
-/// random fallback in `active_workspace_idx`). Also owns the routing policy
-/// (`max_tiles` + per-monitor overflow/routing) so callers have one interface
-/// for "workspaces on monitor X" (Q1 deepening).
+/// Owns the display ↔ workspace registry (`active` per monitor, configured
+/// `entries`, `max_tiles`, and `focused_output`). `active` is a `BTreeMap` so
+/// fallback iteration order is deterministic.
 pub struct DisplaySet {
     active: BTreeMap<u32, usize>,
     entries: Vec<WorkspaceEntry>,
@@ -78,8 +72,6 @@ impl DisplaySet {
     }
 
     /// Whether flat workspace `idx` is the visible one on its monitor.
-    /// Moved up from `StateManager::is_workspace_visible` so visibility
-    /// reads sit with the `active` map they query (locality).
     pub fn is_visible(&self, idx: usize, workspaces: &[Workspace]) -> bool {
         if idx >= workspaces.len() {
             return false;
@@ -88,9 +80,7 @@ impl DisplaySet {
         self.active.get(&mon).copied() == Some(idx)
     }
 
-    /// Visible workspace on `monitor`, falling back to the first workspace
-    /// owned by that monitor. Unifies the active-or-first fallback
-    /// duplicated in focus/move-to-display (locality).
+    /// Visible workspace on `monitor`, falling back to the first workspace owned by it.
     pub fn visible_or_first(&self, monitor: u32, workspaces: &[Workspace]) -> Option<usize> {
         match self.active.get(&monitor).copied() {
             Some(idx) if idx < workspaces.len() => Some(idx),
@@ -98,8 +88,7 @@ impl DisplaySet {
         }
     }
 
-    /// Resolve a 1-based global workspace id `n` (from `Command::Workspace`)
-    /// into a flat workspace index. Global config order, any output (#1/Q4).
+    /// Resolve a 1-based global workspace id `n` into a flat workspace index.
     pub fn resolve_workspace(&self, n: usize, workspaces: &[Workspace]) -> Option<usize> {
         if n == 0 || n > workspaces.len() {
             return None;
@@ -107,16 +96,10 @@ impl DisplaySet {
         Some(n - 1)
     }
 
-    /// Decide a switch to global workspace `target` from the focused output
-    /// (#1/Q2): no-op when already shown here; swap assignment when visible
-    /// on another output (the other output falls back to the workspace just
-    /// left); plain pull when hidden. Mutates `active` + seats (via
-    /// `reseat`, id + geometry in one call, from the `displays` snapshot)
-    /// and answers what the caller must hide, re-layout and focus —
-    /// DisplaySet answers, commands execute. `focus_first` selects
-    /// spatial-first over MRU; empty destinations answer `focus: None`. The
-    /// answer never mutates `focused_node`. Pure over the snapshot: no
-    /// `OsAdapter` in the planner, so tests drive display vectors.
+    /// Decide a switch to global workspace `target` from the focused output:
+    /// no-op when already shown here; focus-only when visible on another output
+    /// (i3 rule); otherwise pull the hidden workspace onto the focused output.
+    /// Mutates `active` and reseats pulled workspaces; does not mutate `focused_node`.
     pub fn plan_switch(
         &mut self,
         target: usize,
@@ -247,21 +230,12 @@ impl DisplaySet {
             .map(|e| e.name.as_str())
     }
 
-    /// Flat workspace index by **name** — the one name→index conversion.
-    /// First match wins: duplicate names are a config mistake this
-    /// resolves deterministically (and the placement ask and config
-    /// routing both resolve through here, so a rename orphaning a saved
-    /// record fails in exactly one way).
+    /// Flat workspace index by name (first match wins).
     pub fn index_of_name(&self, workspaces: &[Workspace], name: &str) -> Option<usize> {
         workspaces.iter().position(|ws| ws.name == name)
     }
 
-    /// Flat workspace index a new window should land in: the global
-    /// workspace matching the app's configured name (#1/Q5), wherever it
-    /// currently lives. No auto-pull: the window lands there even when it
-    /// is hidden on another output. `None` when the app isn't assigned.
-    /// Identity arrives as already-fetched options (see
-    /// `configured_workspace_name`).
+    /// Flat workspace index matching the app's configured workspace name, if any.
     pub fn routed_workspace_idx(
         &self,
         workspaces: &[Workspace],
@@ -272,9 +246,7 @@ impl DisplaySet {
         self.index_of_name(workspaces, name)
     }
 
-    /// Closest display in `direction` from `from`, by center-to-center vector,
-    /// over an already-fetched display list. Pure math — the FFI-free seam
-    /// `sync_with` proved for sync applies to direction too.
+    /// Closest display in `direction` from `from`, by center-to-center vector.
     fn display_in_direction(
         displays: &[DisplayInfo],
         from: u32,
@@ -309,11 +281,8 @@ impl DisplaySet {
         best.map(|(id, _)| id)
     }
 
-    /// Initialize the global pool: one `Workspace` per config entry, each
-    /// output showing exactly one workspace. `monitor` affinity is an
-    /// initial-output hint (#1/Q3); output `i` initially shows entry `i`
-    /// (wrapping), the rest are hidden. Sets `focused_output` to `primary_id`.
-    /// Returns the number of workspaces created (for tests).
+    /// Initialize the global pool: one `Workspace` per config entry, with each
+    /// output initially showing entry `i` (wrapping). Sets `focused_output` to `primary_id`.
     pub fn init_workspaces(
         &mut self,
         workspaces: &mut Vec<Workspace>,
@@ -377,30 +346,8 @@ impl DisplaySet {
         }
     }
 
-    /// One healing pass over the whole topology — the single owner of seat
-    /// assignment (`Workspace.monitor_id` + display geometry). Polls the
-    /// adapter's *live* display list and makes the pool match it: dead seats
-    /// leave `active`, orphaned workspaces are remapped to primary, a newly
-    /// live output is seated with the first hidden workspace, and every
-    /// workspace on a live output reads that output's current geometry.
-    /// Replacing `on_added`/`on_removed`/`on_resized` (which trusted one
-    /// CG event each): a missed, dropped, or out-of-order event costs one
-    /// call of this — a hotplug hint, the tick, or a wake resync — and the
-    /// topology is healed. Answers a `TopologySync`; the caller executes.
-    pub fn sync(
-        &mut self,
-        workspaces: &mut [Workspace],
-        infos: &[DisplayInfo],
-        mut primary: u32,
-    ) -> TopologySync {
-        if !infos.iter().any(|d| d.id == primary) {
-            primary = infos.first().map(|d| d.id).unwrap_or(primary);
-        }
-        self.sync_with(workspaces, infos, primary)
-    }
-
     /// True when `self.active` and `workspaces` already match `infos` in both
-    /// display IDs and monitor geometries, so `sync_with` would be a no-op.
+    /// display IDs and monitor geometries, so `sync` would be a no-op.
     /// Zero heap allocations.
     pub fn is_in_sync(&self, workspaces: &[Workspace], infos: &[DisplayInfo]) -> bool {
         if workspaces.is_empty() || infos.is_empty() {
@@ -443,47 +390,36 @@ impl DisplaySet {
         true
     }
 
-    /// The pure planner behind `sync`, driven by an already-retrieved display
-    /// snapshot. `bootstrap::assemble` (no `OsAdapter` in scope) feeds this
-    /// its query result; tests drive the same math with mock values.
-    pub fn sync_with(
+    /// Reconcile workspace seats and monitor geometries against `infos`:
+    /// drop dead seats, remap orphaned workspaces to `primary_id`, seat newly
+    /// live outputs, and update changed geometries.
+    pub fn sync(
         &mut self,
         workspaces: &mut [Workspace],
         infos: &[DisplayInfo],
-        primary_id: u32,
+        mut primary_id: u32,
     ) -> TopologySync {
         if self.is_in_sync(workspaces, infos) {
             return TopologySync::empty();
         }
-
-        let mut was_inline = [0usize; 16];
-        let mut was_len = 0usize;
-        let mut was_overflow: Vec<usize> = Vec::new();
-        for &idx in self.active.values() {
-            if was_inline[..was_len].contains(&idx) || was_overflow.contains(&idx) {
-                continue;
-            }
-            if was_len < was_inline.len() {
-                was_inline[was_len] = idx;
-                was_len += 1;
-            } else {
-                was_overflow.push(idx);
-            }
+        if !infos.iter().any(|d| d.id == primary_id) {
+            primary_id = infos.first().map(|d| d.id).unwrap_or(primary_id);
         }
+
+        let mut was_visible: Vec<usize> = self.active.values().copied().collect();
+        was_visible.sort_unstable();
+        was_visible.dedup();
 
         let mut changed = false;
         let mut shown: Vec<usize> = Vec::new();
         let mut geometry_changed: Vec<usize> = Vec::new();
 
-        // 1. Purge dead seats: a display that vanished in reality cannot keep
-        //    a visible-workspace claim.
+        // 1. Purge dead seats.
         let mut dead_focused = false;
         self.active.retain(|id, _| {
             let keep = infos.iter().any(|d| d.id == *id);
             if !keep {
                 changed = true;
-                // Focus follows a seat that died: answer switches ("here") on a
-                // surviving output instead of an id the adapter can never return.
                 if self.focused_output == Some(*id) {
                     dead_focused = true;
                 }
@@ -494,11 +430,7 @@ impl DisplaySet {
             self.focused_output = Some(primary_id);
         }
 
-        // 2. Orphans → primary. A workspace whose display is gone must not
-        //    keep retrying writes into no-man's land; its seat is merely
-        //    hidden on primary (never pulled onto a busy output). The bare
-        //    id write is deliberate: primary's current geometry is unknown
-        //    here, and the geometry-heal pass that follows reads it.
+        // 2. Remap orphaned workspaces to primary (geometry updates in step 4).
         for ws in workspaces.iter_mut() {
             if !infos.iter().any(|d| d.id == ws.monitor_id) {
                 ws.monitor_id = primary_id;
@@ -506,11 +438,7 @@ impl DisplaySet {
             }
         }
 
-        // 3. Every live output owns exactly one workspace: by existing
-        //    assignment first, then the first hidden workspace re-pointed at
-        //    real geometry (what `plan_switch` does on a pull). An output the
-        //    pool cannot serve stays unmanaged rather than claiming a
-        //    workspace whose geometry belongs to another display.
+        // 3. Seat live outputs: existing assignment first, else first hidden workspace.
         for info in infos {
             if self.active.contains_key(&info.id) {
                 continue;
@@ -529,9 +457,7 @@ impl DisplaySet {
             }
         }
 
-        // 4. Geometry self-heals: every workspace on a live output reads that
-        //    output's current geometry (resizes, insets, AirPlay resolution
-        //    drift) — visible ones get re-laid out, hidden ones get re-parked.
+        // 4. Heal geometries for all workspaces on live outputs.
         for info in infos {
             for (i, ws) in workspaces.iter_mut().enumerate() {
                 if ws.monitor_id == info.id
@@ -550,12 +476,10 @@ impl DisplaySet {
             return TopologySync::empty();
         }
 
-        // 5. Broadcast the membership changes the pass made.
+        // 5. Collect membership/layout updates for the caller.
         let is_now_visible = |idx: usize| self.active.values().any(|&v| v == idx);
-        let hidden = was_inline[..was_len]
-            .iter()
-            .chain(was_overflow.iter())
-            .copied()
+        let hidden = was_visible
+            .into_iter()
             .filter(|&idx| !is_now_visible(idx))
             .collect();
         let repark = geometry_changed
@@ -577,14 +501,9 @@ impl DisplaySet {
     }
 }
 
-/// A decided workspace switch: `show` becomes visible on the focused output,
-/// `hide` is the now-hidden sibling to park offscreen, `relayout` the
-/// workspace needing `apply_layout`, `focus` the window the caller must
-/// raise via the `OsAdapter` seam (`None` when the destination is empty).
-/// `focus_only` marks the i3 cross-output case: the workspace is visible on
-/// another output, so focus moves there and nothing is hidden, re-seated or
-/// re-laid-out. Answered (plus assignment mutation) by `DisplaySet`,
-/// executed by the caller.
+/// Outcome of [`DisplaySet::plan_switch`]. `focus_only` is true when `show`
+/// was already visible on another output (focus moves there; callers may still
+/// re-layout if traveling overflow carried across).
 #[derive(Debug)]
 pub struct SwitchDecision {
     pub show: usize,
@@ -594,13 +513,8 @@ pub struct SwitchDecision {
     pub focus_only: bool,
 }
 
-/// A decided topology sync: `shown` are workspaces newly seated on a live
-/// output, `hidden` are the ones that just lost their seat (park offscreen),
-/// `repark` are already-hidden workspaces whose geometry healed (their parked
-/// windows sit at dead coordinates — re-park them at the fresh geometry),
-/// `relayout` the visible set needing `apply_layout`. Answered by
-/// `DisplaySet` (one `sync` pass), executed by the caller: hide + re-park +
-/// layout + bar stay with `StateManager`.
+/// Outcome of [`DisplaySet::sync`]: newly seated (`shown`), displaced (`hidden`),
+/// hidden with updated geometry (`repark`), and visible (`relayout`) workspaces.
 #[derive(Debug)]
 pub struct TopologySync {
     pub shown: Vec<usize>,
@@ -619,10 +533,6 @@ impl TopologySync {
         }
     }
 
-    /// True when the pass changed nothing: callers skip the whole
-    /// hide/repark/layout/publish machinery. A topology poll that saw the
-    /// same topology as before answers `empty` — that is what makes the
-    /// tick's repeated sync cheap.
     pub fn is_noop(&self) -> bool {
         self.shown.is_empty()
             && self.hidden.is_empty()

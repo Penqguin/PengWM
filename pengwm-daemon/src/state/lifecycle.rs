@@ -11,7 +11,7 @@ use super::{AppIdentity, StateManager};
 
 impl StateManager {
     pub fn on_window_created(&mut self, window_id: WindowId, pid: i32) {
-        let identity = self.app_identity(pid);
+        let identity = self.os.app_identity(pid);
         self.route_window_created(window_id, pid, &identity);
         #[cfg(test)]
         self.assert_identity_invariant();
@@ -150,17 +150,9 @@ impl StateManager {
     }
 
     fn workspace_for_containing_monitor(&self, rect: Option<Rect>) -> Option<usize> {
-        let rect = rect?;
-        let cx = rect.x + rect.width / 2.0;
-        let cy = rect.y + rect.height / 2.0;
-        for display in self.os.active_displays() {
-            let (ox, oy) = display.origin;
-            let (w, h) = (display.size.0 as f64, display.size.1 as f64);
-            if Rect::new(ox as f64, oy as f64, w, h).contains_point(cx, cy) {
-                return self.displays.visible_on(display.id);
-            }
-        }
-        None
+        let display_id =
+            super::untracked::display_containing_point(&self.os.active_displays(), rect?)?;
+        self.displays.visible_on(display_id)
     }
 
     pub(super) fn app_is_restricted(&self, bundle: Option<&str>) -> bool {
@@ -200,12 +192,8 @@ impl StateManager {
         self.destroy_window_common(window_id, true);
     }
 
-    /// An untrack driven by indirect evidence only — the listing sweep
-    /// ("its app no longer lists it"), a Gone write outcome, the
-    /// unknown-destroyed probe. No destroyed notification was seen for
-    /// this id, so the seatbelt tombstone stays trusted: an app that
-    /// temporarily stops listing a live window is exactly the
-    /// misjudgment the seatbelt's rediscovery exists for.
+    /// Indirect untrack (listing sweep, Gone grace, unknown-destroyed probe):
+    /// retains the seatbelt entry in case a live window was transiently unlisted.
     pub(super) fn on_window_unlisted(&mut self, window_id: WindowId) {
         self.destroy_window_common(window_id, false);
     }
@@ -239,14 +227,7 @@ impl StateManager {
         self.assert_identity_invariant();
     }
 
-    /// True when the window is native fullscreen but this StateManager is
-    /// still acting on it — parked, removed from the tree, siblings
-    /// reflowed. The parking gate owns the `AXFullScreen` probe; callers
-    /// answer the after-write *decision* (`AfterWrite::ProbeFullscreen`)
-    /// or a focus event, and never decide fullscreen geometry themselves.
-    /// Anything fullscreen-parked or exempt (popups) reports `false`; the
-    /// strategy knob gates the whole mechanism (`[windows] fullscreen =
-    /// "tile"` = legacy behavior).
+    /// Park a native-fullscreen window out of the tree and reflow its siblings.
     pub(super) fn try_park_fullscreen(&mut self, window_id: WindowId) -> bool {
         if !self.park_fullscreen_member(window_id) {
             return false;
@@ -257,8 +238,7 @@ impl StateManager {
         true
     }
 
-    /// The window left native fullscreen: reveal it through the same funnel
-    /// as `on_window_shown` — remembered workspace, waiting there as an overlay when full. Popups never get here (they are exempt from parking).
+    /// Reveal a window that left native fullscreen back into its remembered workspace.
     pub fn on_fullscreen_exit(&mut self, window_id: WindowId) {
         if !self.return_fullscreen_member(window_id) {
             return;
@@ -268,14 +248,7 @@ impl StateManager {
         self.assert_identity_invariant();
     }
 
-    /// The verdict-tree invariant, enforced by the test harness after
-    /// every identity-mutating funnel (ADR-0003): an unparked Popup must
-    /// sit in some workspace's popup set and never a tree member;
-    /// Untracked must be a member of nothing and never parked; an
-    /// unparked Tiled must never sit in a popup set. (The positive
-    /// Tiled⇒tree-member side is deliberately unchecked: capacity-
-    /// overflow windows are legitimately tracked-but-untiled between
-    /// layouts.)
+    /// Enforce ADR-0003 verdict/membership invariants in tests.
     #[cfg(test)]
     pub(super) fn assert_identity_invariant(&self) {
         for &wid in self.store.all_window_pids().keys() {
@@ -344,23 +317,12 @@ impl StateManager {
             log::debug!("on_window_moved: ignoring parked window {}", window_id);
             return;
         }
-        // Popups are free-drag after placement (placed once at creation and
-        // on wake); untracked windows are user-positioned overlays with no
-        // placement at all. Both: never displaced-noted (nothing re-centers
-        // them) and never a drag-swap participant. The verdict is the
-        // durable ask — one lookup, no per-workspace scan.
+        // Popups and untracked overlays are user-positioned, never drag-swapped.
         if self.store.is_cross_workspace_overlay(window_id)
             || self.store.routing_verdict(window_id) == Some(RoutingVerdict::Popup)
         {
             return;
         }
-        // The event's rect IS the OS read — the notification callback read
-        // the full rect on its own element moments ago, on this same
-        // thread, and only fired the event because that read succeeded.
-        // A re-read here would buy the same values a second time (the
-        // coalescing the old comment feared affects notification
-        // frequency, never these coords) at two more AX round-trips per
-        // move event — dozens per second during a drag.
         self.layout_writer
             .note_displaced(window_id, Some(rect), now);
         let Some(ws_idx) = pengwm_core::workspace::position_of_window(&self.workspaces, window_id)
@@ -372,27 +334,6 @@ impl StateManager {
             .on_moved(window_id, rect.x, rect.y, &self.workspaces, &rects, now);
     }
 
-    /// Poll apps for windows the store has never seen and tile them via the
-    /// normal `on_window_created` path (classification, routing, capacity,
-    /// layout all shared — no duplicate logic). One discovery loop for the
-    /// tick sweep, the app-activate fast path, and wake resync — callers
-    /// pass one pid or all running pids. Only brand-new window ids are
-    /// touched: tracked-but-untiled windows are hidden (owned by
-    /// `WindowStore`), popups (owned by the workspace), or intentionally
-    /// overflowed at capacity.
-    ///
-    /// The same poll also serves the reverse direction: each pid's listing
-    /// is diffed against its tracked windows, and a tracked window the app
-    /// no longer lists is untracked immediately — the fast close-detector
-    /// for missed destroyed notifications (see `untrack_unlisted_windows`).
-    ///
-    /// Suppressed while a wake resync is pending, like every judgment
-    /// sweep: the sweep's poll is the listing evidence that drives both
-    /// its halves (untrack and discovery), and through the blackout a
-    /// partially answering app risks the first-call-wins routing verdict
-    /// being recorded from unreadable class reads (a real popup routed as
-    /// a tiled `Standard` sibling — a verdict a later re-read can't fix).
-    /// The resync commit runs its own discovery pass from its own poll.
     #[cfg(test)]
     pub(super) fn sync_untracked_windows(&mut self, pids: impl IntoIterator<Item = i32>) {
         self.sync_untracked_windows_at(pids, Instant::now());
@@ -403,9 +344,6 @@ impl StateManager {
         pids: impl IntoIterator<Item = i32>,
         now: Instant,
     ) {
-        if !self.may_judge("discovery sweep") {
-            return;
-        }
         let pids: Vec<i32> = pids
             .into_iter()
             .filter(|pid| !self.excluded_pids.contains(pid))
@@ -413,22 +351,19 @@ impl StateManager {
         self.sync_untracked_windows_filtered(&pids, now);
     }
 
-    /// Shared discovery/untrack body for callers that have already filtered
-    /// `excluded_pids` (such as `reconcile_new_windows_at`).
+    /// Poll `pids` (already filtered against `excluded_pids`), untrack closed
+    /// windows, and route any newly discovered windows.
     pub(super) fn sync_untracked_windows_filtered(&mut self, pids: &[i32], now: Instant) {
         if !self.may_judge("discovery sweep") {
             return;
         }
         let listings = self.os.poll_windows_for_pids(pids);
-        // Untrack dead members first, so the discovery layouts below
-        // compute targets against a tree that no longer holds them.
         self.untrack_unlisted_windows_at(&listings, now);
         self.discover_listed_windows(listings, "sync_untracked");
     }
 
-    /// Route every untracked window present in `listings`, batching
-    /// `App identity` only for pids that actually own an untracked window
-    /// (zero work on steady-state sweeps).
+    /// Route untracked windows in `listings`, batching `app_identities` only
+    /// for PIDs that actually have an untracked window.
     pub(super) fn discover_listed_windows(
         &mut self,
         listings: Vec<(i32, WindowListing)>,
@@ -450,21 +385,21 @@ impl StateManager {
         untracked_pids.sort_unstable();
         untracked_pids.dedup();
         let identities = self.os.app_identities(&untracked_pids);
+        let default_identity = AppIdentity::default();
         for (pid, listing) in listings {
             let Some(listed) = listing.as_answered() else {
                 continue;
             };
-            let identity = identities.get(&pid);
+            let identity = identities.get(&pid).unwrap_or(&default_identity);
             for &window_id in listed {
                 if !self.store.contains(window_id) {
-                    let identity = identity.cloned().unwrap_or_default();
                     log::info!(
                         "{}: discovered untracked window {} pid {}",
                         source,
                         window_id,
                         pid
                     );
-                    self.route_window_created(window_id, pid, &identity);
+                    self.route_window_created(window_id, pid, identity);
                 }
             }
         }
@@ -472,167 +407,82 @@ impl StateManager {
         self.assert_identity_invariant();
     }
 
-    /// Untrack every tracked window its own pid's listing no longer
-    /// contains. The app listed other windows but not ours: evidence of
-    /// death that needs no grace and no destroyed notification — the
-    /// missed-notification paths (1Password exit, a Preview window opened
-    /// from Finder, a stale ref failing CFEqual) previously stranded the
-    /// dead window in the tree until some unrelated event triggered a
-    /// layout, then the write-path grace added up to 10s more.
-    ///
-    /// Judgement rules that make the fast path safe outside wake:
-    /// - **A `NoAnswer` listing is no judgment.** An app AX could not
-    ///   answer for is the post-wake blackout signature, not a mass close.
-    /// - **A live element outranks the omission.** An answered listing
-    ///   that omits a window whose element still answers is a listing
-    ///   artifact, not death: macOS Space transitions make apps answer
-    ///   without their off-Space windows (visible tiled members
-    ///   included), so the omission is judged only after the element
-    ///   read says the window no longer exists. The fast close-detector
-    ///   is unchanged — a closed window's element is dead, the read
-    ///   fails, the untrack proceeds.
-    /// - **An answered listing judges, empty included.** Closing the app's
-    ///   only window (a PDF in Preview, the 1Password vault) leaves the
-    ///   app running with *zero* windows — the app's own "I have none"
-    ///   verdict is the fast close-detector for exactly the case the
-    ///   destroyed notification is most likely to miss.
-    /// - **A member of a hidden workspace is never judged.** macOS omits
-    ///   off-Space windows from listings, and only *listed* windows get
-    ///   their element refs re-polled — so a hidden member fails both
-    ///   discriminators below while perfectly alive (the wake repro:
-    ///   sleep → sweep untracks it → rediscovery re-homes it onto the
-    ///   active workspace). Tree membership *is* the evidence it is
-    ///   alive; its death verdict defers to reveal time, where the
-    ///   write path's gone grace owns cleanup.
-    /// - **Suppressed while a wake resync is pending** for the same
-    ///   reason: during the blackout even live apps list nothing, and a
-    ///   partial listing from a recovering app is ambiguous.
-    ///
-    /// Untracking runs the normal `on_window_destroyed` path (remove,
-    /// retile, bar publish), so a closed window's siblings re-tile within
-    /// one sweep cycle.
-    pub(super) fn untrack_unlisted_windows(&mut self, listings: &[(i32, WindowListing)]) {
-        self.untrack_unlisted_windows_at(listings, Instant::now());
-    }
-
-    pub(super) fn untrack_unlisted_windows_at(
-        &mut self,
-        listings: &[(i32, WindowListing)],
-        now: Instant,
-    ) {
-        if !self.may_judge("untrack_unlisted") {
-            return;
-        }
+    /// Untrack tracked windows omitted from an answered listing, skipping
+    /// off-Space/hidden/Space-gated/live-element/wake-settle false positives.
+    fn untrack_unlisted_windows_at(&mut self, listings: &[(i32, WindowListing)], now: Instant) {
         for (pid, listing) in listings {
             let Some(listed) = listing.as_answered() else {
-                // NoAnswer: the blackout signature, no judgment.
                 continue;
             };
-            let tracked = self
+            let missing: Vec<WindowId> = self
                 .store
                 .windows_for(*pid)
-                .map(|w| w.to_vec())
+                .map(|tracked| {
+                    tracked
+                        .iter()
+                        .copied()
+                        .filter(|wid| !listed.contains(wid))
+                        .collect()
+                })
                 .unwrap_or_default();
-            for window_id in tracked {
-                if !listed.contains(&window_id) {
-                    // A member of a hidden workspace is *supposed* to be
-                    // unlisted (off-Space omission) and its element ref is
-                    // never refreshed (only listed windows are re-polled) —
-                    // both discriminators below can misread it as dead. See
-                    // the rule above: tree membership shields it; the
-                    // verdict defers to reveal time.
-                    if let Some(idx) = self.find_workspace_of_any(window_id) {
-                        if !self.displays.is_visible(idx, &self.workspaces) {
-                            log::debug!(
-                                "untrack_unlisted: window {} pid {} unlisted but a member of hidden workspace {} — alive by membership, not judged",
-                                window_id,
-                                pid,
-                                idx
-                            );
-                            continue;
-                        }
-                    }
-                    // A window homed to a display showing a non-first
-                    // native desktop is off the WM's active surface: its
-                    // listing omission is as ambiguous as an off-Space
-                    // one, and the element read can fail across the
-                    // transition. Defer the death verdict to the return
-                    // resync / the write path's gone grace.
-                    if !self.window_may_act(window_id) {
+            for window_id in missing {
+                // Hidden-workspace members are omitted off-Space and never re-polled;
+                // defer their death verdict to reveal time.
+                if let Some(idx) = self.find_workspace_of_any(window_id) {
+                    if !self.displays.is_visible(idx, &self.workspaces) {
                         log::debug!(
-                            "untrack_unlisted: window {} pid {} homed to a Space-gated display — not judged",
+                            "untrack_unlisted: window {} pid {} unlisted but a member of hidden workspace {} — alive by membership, not judged",
                             window_id,
-                            pid
+                            pid,
+                            idx
                         );
                         continue;
                     }
-                    // An answered listing that omits a window whose
-                    // element still answers is a listing artifact, not a
-                    // death. macOS Space transitions make apps answer
-                    // `kAXWindows` without their off-Space windows —
-                    // visible tiled members included — so judging the
-                    // omission untracked the whole desktop on every
-                    // Space round-trip, and rediscovery re-routed each
-                    // window (config-routed apps back to their entry;
-                    // manually-moved windows onto the active workspace —
-                    // the user's repro). The element read is the
-                    // discriminator: a genuinely closed window's element
-                    // is dead, the read fails, and the untrack proceeds
-                    // exactly as before. Destroyed notifications, app
-                    // termination and the dead-pid sweep still own real
-                    // deaths; the fullscreen-parked Space guard is
-                    // subsumed by the same rule (a parked window's
-                    // element answers while its Space is inactive).
-                    if self.os.window_rect(window_id).is_some() {
-                        log::debug!(
-                            "untrack_unlisted: window {} pid {} unlisted but its element still answers — listing artifact, not a death",
-                            window_id,
-                            pid
-                        );
-                        continue;
-                    }
-                    // Unreadable element: death only once AX is healthy.
-                    // The resync commits on any answered listing while
-                    // element reads can still be blacked out (its own
-                    // commit pass runs inside the settle window it just
-                    // opened) — an unreadable element there is the
-                    // blackout's signature, not a death. The sweep
-                    // re-judges once the settle window passes.
-                    if self.in_wake_settle(now) {
-                        log::debug!(
-                            "untrack_unlisted: window {} pid {} unlisted and unreadable inside the wake settle window — blackout signature, not a death",
-                            window_id,
-                            pid
-                        );
-                        continue;
-                    }
-                    log::info!(
-                        "untrack_unlisted: window {} pid {} no longer listed by its app, untracking",
+                }
+                if !self.window_may_act(window_id) {
+                    log::debug!(
+                        "untrack_unlisted: window {} pid {} homed to a Space-gated display — not judged",
                         window_id,
                         pid
                     );
-                    self.on_window_unlisted(window_id);
+                    continue;
                 }
+                // macOS omits off-Space windows from `kAXWindows` during Space
+                // transitions; if the element still answers, it's not dead.
+                if self.os.window_rect(window_id).is_some() {
+                    log::debug!(
+                        "untrack_unlisted: window {} pid {} unlisted but its element still answers — listing artifact, not a death",
+                        window_id,
+                        pid
+                    );
+                    continue;
+                }
+                // Right after wake commit, listings may answer before element reads recover.
+                if self.wake.in_settle(now) {
+                    log::debug!(
+                        "untrack_unlisted: window {} pid {} unlisted and unreadable inside the wake settle window — blackout signature, not a death",
+                        window_id,
+                        pid
+                    );
+                    continue;
+                }
+                log::info!(
+                    "untrack_unlisted: window {} pid {} no longer listed by its app, untracking",
+                    window_id,
+                    pid
+                );
+                self.on_window_unlisted(window_id);
             }
         }
     }
 
-    /// A destroyed notification arrived for an element that could not be
-    /// mapped to a window id. The owning pid still tells us who reported
-    /// the death: poll that pid and untrack its tracked-but-unlisted
-    /// windows — the same evidence the sweep uses, scoped to the one app
-    /// that reported a death, so the response is immediate rather than
-    /// waiting for the next 2s sweep.
+    /// Re-poll `pid` immediately when an unmapped destroyed notification arrives.
     pub fn on_unknown_window_destroyed(&mut self, pid: i32) {
         if self.excluded_pids.contains(&pid) || !self.may_judge("unknown-destroyed probe") {
             return;
         }
         let listing = self.os.poll_windows_for_pid(pid);
-        if listing.as_answered().is_none() {
-            // NoAnswer: no judgment (blackout signature).
-            return;
-        }
-        self.untrack_unlisted_windows(&[(pid, listing)]);
+        self.untrack_unlisted_windows_at(&[(pid, listing)], Instant::now());
     }
     pub fn on_app_launched(&mut self, pid: i32) {
         log::info!("App launched: pid={}", pid);
@@ -662,9 +512,5 @@ impl StateManager {
     pub fn on_app_terminated(&mut self, pid: i32) {
         log::info!("App terminated: pid={}", pid);
         self.retire_pid(pid);
-    }
-
-    pub fn on_app_activated(&mut self, pid: i32) {
-        self.on_app_activated_at(pid, Instant::now());
     }
 }

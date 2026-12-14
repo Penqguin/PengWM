@@ -341,7 +341,12 @@ impl StateManager {
             Some((known_pid, identity)) if known_pid == pid => {
                 identity.bundle.as_deref().map(str::to_owned)
             }
-            _ => self.app_identity(pid).bundle.as_deref().map(str::to_owned),
+            _ => self
+                .os
+                .app_identity(pid)
+                .bundle
+                .as_deref()
+                .map(str::to_owned),
         };
         let title = self.os.window_title(window_id);
         let pending = self.workspaces[idx].pending_window(window_id);
@@ -368,14 +373,6 @@ impl StateManager {
             .note_closed(window_id, pid, confirmed, |wid| store.contains(wid));
     }
 
-    pub(super) fn forget_placement(&mut self, window_id: WindowId) {
-        self.persistence.forget(window_id);
-    }
-
-    pub(super) fn expire_pid(&mut self, pid: i32) {
-        self.persistence.expire_pid(pid);
-    }
-
     #[cfg(test)]
     pub(super) fn capture_placements(&self) -> Vec<WindowPlacement> {
         self.persistence.capture_placements(&self.workspaces)
@@ -390,6 +387,16 @@ impl StateManager {
         let mut records: Vec<_> = records.iter().collect();
         // Rebuild existing tiles before offering their slots to waiting windows.
         records.sort_by_key(|p| (p.pending.is_some() || p.parked.is_some(), p.order));
+        let mut id_counts: std::collections::HashMap<(i32, &str), usize> =
+            std::collections::HashMap::with_capacity(records.len());
+        for record in &records {
+            *id_counts
+                .entry((
+                    record.identity.pid,
+                    record.identity.accessibility_id.as_str(),
+                ))
+                .or_insert(0) += 1;
+        }
         for record in &records {
             let id = record.identity.window_id;
             if self.find_workspace_of_any(id).is_some() || self.store.is_parked(id) {
@@ -399,27 +406,25 @@ impl StateManager {
                 continue;
             }
             let Some(idx) = self
-                .workspaces
-                .iter()
-                .position(|ws| ws.name == record.workspace)
+                .displays
+                .index_of_name(&self.workspaces, &record.workspace)
             else {
                 continue;
             };
-            let duplicates = records
-                .iter()
-                .filter(|other| {
-                    other.identity.pid == record.identity.pid
-                        && other.identity.accessibility_id == record.identity.accessibility_id
-                })
-                .count();
-            if duplicates != 1 || self.os.window_identity(id).as_ref() != Some(&record.identity) {
+            let key = (
+                record.identity.pid,
+                record.identity.accessibility_id.as_str(),
+            );
+            if id_counts.get(&key).copied() != Some(1)
+                || self.os.window_identity(id).as_ref() != Some(&record.identity)
+            {
                 continue;
             }
             let class = self
                 .os
                 .window_class_fresh(id)
                 .or_else(|| self.os.window_kind(id));
-            let app = self.app_identity(record.identity.pid);
+            let app = self.os.app_identity(record.identity.pid);
             if !self.window_is_tileable(class, &app) {
                 continue;
             }
