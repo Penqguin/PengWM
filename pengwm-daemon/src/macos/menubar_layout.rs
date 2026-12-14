@@ -5,41 +5,27 @@ use std::sync::Arc;
 
 use pengwm_core::command::BarState;
 
-/// Fixed width of the dropdown panel in points.
 pub const PANEL_WIDTH: f64 = 248.0;
-/// Corner radius of the outer capsule and hover highlight pill in points.
+/// Corner radius of the outer dropdown capsule in points.
 pub const CORNER_RADIUS: f64 = 10.0;
-/// Horizontal outer padding inside the panel capsule in points.
 pub const PADDING_X: f64 = 6.0;
-/// Vertical outer padding at the top and bottom of the panel content in points.
 pub const PADDING_Y: f64 = 6.0;
-/// Horizontal text inset within each row in points.
 pub const ITEM_PADDING_X: f64 = 10.0;
-/// Standard height of primary action, workspace, and info rows in points.
 pub const ROW_HEIGHT: f64 = 24.0;
-/// Height of indented window sub-rows in points.
 pub const SUBROW_HEIGHT: f64 = 20.0;
-/// Height of horizontal divider rows in points.
 pub const SEPARATOR_HEIGHT: f64 = 9.0;
-/// Vertical gap between the status bar button and the dropdown top edge in points.
 pub const MENU_GAP_Y: f64 = 4.0;
-/// Minimum margin between the dropdown panel and any display edge in points.
 pub const SCREEN_EDGE_MARGIN: f64 = 6.0;
-/// Maximum fraction of usable display height the dropdown viewport may occupy.
 pub const MAX_HEIGHT_RATIO: f64 = 0.70;
 /// Bound the number of full-resolution strips even on very tall displays.
 pub const MAX_VIEWPORT_HEIGHT: f64 = 400.0;
-/// Width of the CPU-drawn scroll thumb track in points.
 pub const SCROLL_TRACK_WIDTH: f64 = 4.0;
-/// Inset from the panel's right edge to the scroll thumb track in points.
 pub const SCROLL_TRACK_MARGIN: f64 = 3.0;
-/// Minimum height of the scroll thumb in points so it remains visible on long lists.
 pub const SCROLL_THUMB_MIN_HEIGHT: f64 = 24.0;
 /// Height of one strip of cached menu rows in points. Small strips keep the
 /// maximum allocation within two strips of the viewport height.
 pub const ROW_TILE_HEIGHT: f64 = 128.0;
 
-/// Axis-aligned 2D rectangle used for pure layout and coordinate-conversion math.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect2D {
     pub x: f64,
@@ -49,7 +35,6 @@ pub struct Rect2D {
 }
 
 impl Rect2D {
-    /// Constructs a `Rect2D` from origin and size.
     pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             x,
@@ -59,14 +44,11 @@ impl Rect2D {
         }
     }
 
-    /// Returns `true` when `(x, y)` lies within the half-open rectangle
-    /// `[self.x, self.x + self.width) × [self.y, self.y + self.height)`.
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
 }
 
-/// Action triggered when a clickable dropdown row is activated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownAction {
     OpenAccessibility,
@@ -76,7 +58,6 @@ pub enum DropdownAction {
     Quit,
 }
 
-/// Static action row kind with compile-time label and action mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticAction {
     OpenAccessibility,
@@ -86,7 +67,6 @@ pub enum StaticAction {
 }
 
 impl StaticAction {
-    /// Returns the static display label for this action row.
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenAccessibility => "PengWM needs Accessibility \u{26A0}",
@@ -96,7 +76,6 @@ impl StaticAction {
         }
     }
 
-    /// Returns the [`DropdownAction`] invoked when this row is clicked.
     pub const fn action(self) -> DropdownAction {
         match self {
             Self::OpenAccessibility => DropdownAction::OpenAccessibility,
@@ -107,7 +86,6 @@ impl StaticAction {
     }
 }
 
-/// Static or single-header info row tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoKind {
     WaitingForAccessibility,
@@ -116,7 +94,6 @@ pub enum InfoKind {
     NoWorkspaces,
 }
 
-/// Visual and interactive kind of a single row in the menubar dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
     Action(StaticAction),
@@ -128,7 +105,6 @@ pub enum RowKind {
 }
 
 impl RowKind {
-    /// Returns the action invoked by clicking this row, or `None` for non-clickable rows.
     pub fn action(&self) -> Option<DropdownAction> {
         match self {
             Self::Action(kind) => Some(kind.action()),
@@ -139,7 +115,6 @@ impl RowKind {
         }
     }
 
-    /// Returns the vertical height in points reserved for this row kind.
     pub const fn height(&self) -> f64 {
         match self {
             Self::Action(_) | Self::Workspace { .. } | Self::Info(_) => ROW_HEIGHT,
@@ -149,7 +124,6 @@ impl RowKind {
     }
 }
 
-/// Positioned row entry inside the dropdown's top-down content coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowLayout {
     pub kind: RowKind,
@@ -157,16 +131,13 @@ pub struct RowLayout {
     pub height: f64,
 }
 
-/// Borrowed workspace row metadata resolved from the retained [`BarState`] snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceRow<'a> {
     pub label: &'a str,
     pub active: bool,
     pub count: Option<usize>,
-    pub id: u32,
 }
 
-/// Computed dropdown dimensions, row positions, scroll bounds, and optional frozen snapshot.
 #[derive(Debug, Clone)]
 pub struct DropdownLayout {
     pub rows: Vec<RowLayout>,
@@ -212,23 +183,19 @@ impl DropdownLayout {
         }
     }
 
-    /// Borrows workspace row metadata for `ws_idx` from the retained snapshot.
     pub fn workspace_row(&self, ws_idx: u32) -> Option<WorkspaceRow<'_>> {
         let ws = self.snapshot.as_deref()?.workspaces.get(ws_idx as usize)?;
         Some(WorkspaceRow {
             label: &ws.name,
             active: ws.active,
             count: (ws.window_count > 0).then_some(ws.window_count),
-            id: ws_idx.checked_add(1)?,
         })
     }
 
-    /// Returns `true` when content overflows the clamped viewport enough to scroll.
     pub fn is_scrollable(&self) -> bool {
         self.max_scroll > 0.5
     }
 
-    /// Clamps a scroll offset into `[0.0, self.max_scroll]`, treating non-finite inputs as `0.0`.
     pub fn clamp_scroll(&self, offset: f64) -> f64 {
         if !offset.is_finite() {
             return 0.0;

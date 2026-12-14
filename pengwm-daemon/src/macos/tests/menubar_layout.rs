@@ -264,7 +264,6 @@ fn build_layout_update_banner_and_populated_workspaces_parity() {
                     label: "1 · Term",
                     active: true,
                     count: Some(2),
-                    id: 1,
                 }),
             },
             RowSummary {
@@ -293,7 +292,6 @@ fn build_layout_update_banner_and_populated_workspaces_parity() {
                     label: "2 · Web",
                     active: false,
                     count: None,
-                    id: 2,
                 }),
             },
             RowSummary {
@@ -725,7 +723,6 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
             label: "1 · Term",
             active: true,
             count: Some(2),
-            id: 1,
         })
     );
     assert_eq!(
@@ -753,7 +750,6 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
             label: "1 · Code",
             active: true,
             count: Some(1),
-            id: 1,
         })
     );
     assert_eq!(

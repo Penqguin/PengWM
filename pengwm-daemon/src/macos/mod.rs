@@ -9,5 +9,7 @@ pub mod hud;
 pub mod menubar;
 pub(crate) mod menubar_layout;
 pub mod ns_workspace;
+#[cfg(target_os = "macos")]
+pub(crate) mod overlay;
 pub mod spaces;
 pub(crate) mod window_writer;

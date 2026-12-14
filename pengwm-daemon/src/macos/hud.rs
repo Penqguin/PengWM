@@ -43,7 +43,7 @@ pub fn notify_main_thread() {}
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
@@ -56,9 +56,8 @@ mod imp {
     use objc2_app_kit::{
         NSAccessibilityRole, NSAccessibilityStaticTextRole,
         NSApplicationDidChangeScreenParametersNotification, NSAttributedStringNSStringDrawing,
-        NSBackingStoreType, NSBezierPath, NSColor, NSFont, NSFontAttributeName,
-        NSForegroundColorAttributeName, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-        NSWindowStyleMask,
+        NSBackingStoreType, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+        NSScreen, NSView, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{
         NSAttributedString, NSDictionary, NSNotification, NSNotificationCenter, NSPoint, NSRect,
@@ -67,12 +66,12 @@ mod imp {
     use pengwm_core::command::PillCard;
 
     use super::{HudSlot, HudSlotRef};
-    use crate::macos::{cf, ns_workspace};
+    use crate::macos::{cf, ns_workspace, overlay};
 
-    /// Fixed pill geometry (points). Monospaced, CPU-drawn dark translucent capsule, centered.
     const PADDING_X: f64 = 14.0;
     const PADDING_Y: f64 = 7.0;
     const CORNER_RADIUS: f64 = 9.0;
+    const CAPSULE_ALPHA: f64 = 0.88;
     const FONT_SIZE: f64 = 12.0;
     /// Dead-center: the pill fully covers a mid-screen strip momentarily —
     /// that's the point ("where did things land"), and it's click-through.
@@ -103,7 +102,7 @@ mod imp {
     }
 
     impl HudPanel {
-        fn close_and_order_out(self) {
+        fn close_and_order_out(&self) {
             self.window.orderOut(None);
             self.window.close();
         }
@@ -120,7 +119,6 @@ mod imp {
         #[name = "PengwmHudPillView"]
         struct HudPillView;
 
-        // SAFETY: NSObjectProtocol imposes no runtime requirements.
         unsafe impl NSObjectProtocol for HudPillView {}
 
         impl HudPillView {
@@ -140,41 +138,11 @@ mod imp {
                 self.ivars().borrow().string()
             }
 
-            // SAFETY: matches `drawRect:` — AppKit calls this on the main thread
-            // whenever the view needs repainting.
             #[unsafe(method(drawRect:))]
             unsafe fn draw_rect(&self, _dirty_rect: NSRect) {
                 let bounds = self.bounds();
-                let fill = NSColor::colorWithSRGBRed_green_blue_alpha(
-                    28.0 / 255.0,
-                    28.0 / 255.0,
-                    30.0 / 255.0,
-                    0.88,
-                );
-                fill.setFill();
-                let capsule = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    bounds,
-                    CORNER_RADIUS,
-                    CORNER_RADIUS,
-                );
-                capsule.fill();
-
-                if bounds.size.width > 1.0 && bounds.size.height > 1.0 {
-                    let stroke_rect = NSRect::new(
-                        NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
-                        NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0),
-                    );
-                    let border_radius = (CORNER_RADIUS - 0.5).max(0.0);
-                    let border = NSColor::colorWithWhite_alpha(1.0, 0.14);
-                    border.setStroke();
-                    let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        stroke_rect,
-                        border_radius,
-                        border_radius,
-                    );
-                    outline.setLineWidth(1.0);
-                    outline.stroke();
-                }
+                overlay::fill_capsule(bounds, CAPSULE_ALPHA, CORNER_RADIUS);
+                overlay::stroke_capsule_border(bounds, CORNER_RADIUS);
                 self.ivars()
                     .borrow()
                     .drawAtPoint(NSPoint::new(PADDING_X, PADDING_Y));
@@ -192,12 +160,9 @@ mod imp {
         #[name = "PengwmHudWindow"]
         struct HudWindow;
 
-        // SAFETY: NSObjectProtocol imposes no runtime requirements.
         unsafe impl NSObjectProtocol for HudWindow {}
 
         impl HudWindow {
-            // SAFETY: matches `constrainFrameRect:toScreen:` — the hook
-            // AppKit calls to validate a window frame against a screen.
             #[unsafe(method(constrainFrameRect:toScreen:))]
             unsafe fn constrain_frame_rect(
                 &self,
@@ -211,40 +176,30 @@ mod imp {
 
     /// One panel per display id, created lazily on show, restyled in place
     /// across flashes, and closed + dropped on hide so no backing store lingers.
-    pub struct HudPanels {
+    pub(super) struct HudPanels {
         panels: HashMap<u32, HudPanel>,
     }
 
     impl HudPanels {
-        pub fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 panels: HashMap::new(),
             }
         }
 
-        pub fn is_empty(&self) -> bool {
+        fn is_empty(&self) -> bool {
             self.panels.is_empty()
         }
 
         /// Draw every card using already-captured screen geometry (main thread only).
-        pub fn show(
-            &mut self,
-            cards: &[PillCard],
-            screens: &[(u32, NSRect)],
-            mtm: MainThreadMarker,
-        ) {
-            let live: HashSet<u32> = cards.iter().map(|c| c.display_id).collect();
-            let stale: Vec<u32> = self
-                .panels
-                .keys()
-                .copied()
-                .filter(|id| !live.contains(id))
-                .collect();
-            for id in stale {
-                if let Some(panel) = self.panels.remove(&id) {
+        fn show(&mut self, cards: &[PillCard], screens: &[(u32, NSRect)], mtm: MainThreadMarker) {
+            self.panels.retain(|id, panel| {
+                let keep = cards.iter().any(|c| c.display_id == *id);
+                if !keep {
                     panel.close_and_order_out();
                 }
-            }
+                keep
+            });
             for card in cards {
                 self.show_card(card, screens, mtm);
             }
@@ -252,7 +207,7 @@ mod imp {
 
         /// Order out, close, and clear every pill window so WindowServer
         /// backing stores are released while idle. Idempotent.
-        pub fn hide(&mut self) {
+        fn hide(&mut self) {
             if self.panels.is_empty() {
                 return;
             }
@@ -263,7 +218,6 @@ mod imp {
             for (_, panel) in self.panels.drain() {
                 panel.close_and_order_out();
             }
-            self.panels.clear();
         }
 
         fn show_card(&mut self, card: &PillCard, screens: &[(u32, NSRect)], mtm: MainThreadMarker) {
@@ -289,12 +243,6 @@ mod imp {
                 self.panels
                     .insert(card.display_id, build_panel(mtm, label, center));
             }
-        }
-    }
-
-    impl Default for HudPanels {
-        fn default() -> Self {
-            Self::new()
         }
     }
 
@@ -361,18 +309,7 @@ mod imp {
             let allocated = HudWindow::alloc(mtm);
             msg_send![allocated, initWithContentRect: frame, styleMask: NSWindowStyleMask::Borderless, backing: NSBackingStoreType::Buffered, defer: false]
         };
-        // Retained<HudWindow> owns the sole +1 reference; prevent AppKit from
-        // sending an extra -release when close() tears down the backing store.
-        unsafe { window.setReleasedWhenClosed(false) };
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
-        window.setHasShadow(false);
-        window.setLevel(WINDOW_LEVEL);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary,
-        );
+        overlay::configure_overlay_window(&window, WINDOW_LEVEL);
         window.setIgnoresMouseEvents(true);
         window.setContentView(Some(&pill_view));
         window.orderFrontRegardless();
@@ -462,13 +399,13 @@ mod imp {
                 };
 
                 match latest {
-                    HudSlot::Show { cards, expires } if now < expires && !cards.is_empty() => {
+                    HudSlot::Show { cards, expires } => {
                         if state.applied.as_deref() != Some(cards.as_slice())
                             || state.geometry != geometry
                         {
                             state.geometry = geometry;
-                            state.applied = Some(cards.clone());
                             state.panels.show(&cards, &state.geometry, mtm);
+                            state.applied = Some(cards);
                         }
                         if let Some(old) = state.expire_timer.take() {
                             old.invalidate();
