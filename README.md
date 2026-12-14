@@ -9,7 +9,35 @@ Integrity Protection enabled.
 
 ## Demo
 
-[Watch the PengWM demo](docs/images/pengwm-demo.mp4)
+[Watch the full demo in the original resolution](docs/images/pengwm-demo.mp4) (1:01)
+
+<details open>
+<summary>Part 1 · Opening and tiling terminals (0:00–0:15)</summary>
+
+![PengWM arranges terminal windows side by side](docs/images/pengwm-demo-1.webp)
+
+</details>
+
+<details>
+<summary>Part 2 · Splitting tiles (0:15–0:30)</summary>
+
+![Terminal windows split into columns and rows](docs/images/pengwm-demo-2.webp)
+
+</details>
+
+<details>
+<summary>Part 3 · Resizing the system monitor (0:30–0:45)</summary>
+
+![The system monitor switches between a single tile and the full workspace](docs/images/pengwm-demo-3.webp)
+
+</details>
+
+<details>
+<summary>Part 4 · Working across multiple tiles (0:45–1:01)</summary>
+
+![A system monitor and terminal windows share a tiled workspace](docs/images/pengwm-demo-4.webp)
+
+</details>
 
 ## Quick Start
 
