@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.28 — Codebase cleanup and reliability fixes (2026-12-14)
+
+- Fix `window_writer` reporting `Ok` instead of `Pinned` when the final geometry write attempt leaves the window frame unchanged, and avoid nudging on the last attempt.
+- Fix `ax_element::get_window_rect` to reject failed `AXValueGetValue` unpacks instead of returning a zeroed rectangle.
+- Fix `install.sh` warning output when falling back from an unwritable prefix and guard `--version`/`--repo` against missing arguments.
+- Modularize the macOS menubar dropdown into focused submodules, share overlay capsule helpers with workspace pills, and deduplicate state management, CLI/config, and macOS adapter code.
+- Embed the PengWM demo in the README as four inline animated WebP clips.
+
 ## v0.6.27 — Lower daemon and dropdown memory on macOS (2026-12-12)
 
 - Enable macOS space-efficient allocation for the daemon by default. Explicit allocator settings still take precedence, and PengWM keeps its default out of child processes.
