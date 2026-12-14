@@ -3,9 +3,17 @@ use std::ptr::NonNull;
 use std::sync::{mpsc, Arc};
 
 use block2::RcBlock;
+use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSString};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+    NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber, NSRect, NSString};
 
 use crate::adapter::AppIdentity;
 use crate::event_loop::DaemonEvent;
@@ -45,61 +53,75 @@ pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuar
             vec![
                 (
                     center.clone(),
-                    add_observer(
+                    add_app_observer(
                         &center,
                         Arc::clone(&tx),
                         NSWorkspaceDidLaunchApplicationNotification,
-                        0,
+                        DaemonEvent::AppLaunched,
                     ),
                 ),
                 (
                     center.clone(),
-                    add_observer(
+                    add_app_observer(
                         &center,
                         Arc::clone(&tx),
                         NSWorkspaceDidActivateApplicationNotification,
-                        1,
+                        DaemonEvent::AppActivated,
                     ),
                 ),
                 (
                     center.clone(),
-                    add_observer(
+                    add_app_observer(
                         &center,
                         Arc::clone(&tx),
                         NSWorkspaceDidTerminateApplicationNotification,
-                        2,
+                        DaemonEvent::AppTerminated,
                     ),
                 ),
                 (
                     center.clone(),
-                    add_wake_observer(&center, Arc::clone(&tx), NSWorkspaceDidWakeNotification),
+                    add_event_observer(
+                        &center,
+                        Arc::clone(&tx),
+                        NSWorkspaceDidWakeNotification,
+                        || {
+                            log::info!("NSWorkspace wake notification — resyncing");
+                            DaemonEvent::SystemWoke
+                        },
+                    ),
                 ),
                 (
                     center.clone(),
-                    add_wake_observer(
+                    add_event_observer(
                         &center,
                         Arc::clone(&tx),
                         NSWorkspaceScreensDidWakeNotification,
+                        || {
+                            log::info!("NSWorkspace wake notification — resyncing");
+                            DaemonEvent::SystemWoke
+                        },
                     ),
                 ),
                 (
                     center.clone(),
-                    add_space_observer(
+                    add_event_observer(
                         &center,
                         Arc::clone(&tx),
                         NSWorkspaceActiveSpaceDidChangeNotification,
+                        || DaemonEvent::SpaceChanged,
                     ),
                 ),
                 // AppKit screen parameter changes (menu-bar auto-hide, Dock resize)
                 // are posted on the default notification center.
-                (
-                    default_center.clone(),
-                    add_display_reconfigured_observer(
+                {
+                    let token = add_event_observer(
                         &default_center,
                         tx,
                         NSApplicationDidChangeScreenParametersNotification,
-                    ),
-                ),
+                        || DaemonEvent::DisplayReconfigured,
+                    );
+                    (default_center, token)
+                },
             ]
         };
 
@@ -107,22 +129,12 @@ pub fn observe(event_tx: mpsc::SyncSender<DaemonEvent>) -> WorkspaceObserverGuar
     })
 }
 
-use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSRunningApplication, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidWakeNotification,
-};
-
 pub fn running_app_pids() -> Vec<i32> {
     objc2::rc::autoreleasepool(|_pool| {
         let ws = NSWorkspace::sharedWorkspace();
         ws.runningApplications()
             .into_iter()
-            .filter(|app| {
-                app.activationPolicy() == objc2_app_kit::NSApplicationActivationPolicy::Regular
-            })
+            .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
             .map(|app| app.processIdentifier())
             .collect()
     })
@@ -155,8 +167,7 @@ pub fn app_identities_for_pids(pids: &[i32]) -> Vec<(i32, AppIdentity)> {
     })
 }
 
-/// One scan of `runningApplications`, answering every pid's identity at
-/// once. Used when resolving larger miss batches and GC'ing the memo.
+/// One scan of `runningApplications`, answering every pid's identity at once.
 pub fn running_app_identities() -> HashMap<i32, AppIdentity> {
     objc2::rc::autoreleasepool(|_pool| {
         let ws = NSWorkspace::sharedWorkspace();
@@ -167,12 +178,17 @@ pub fn running_app_identities() -> HashMap<i32, AppIdentity> {
     })
 }
 
-fn add_observer(
+fn send_and_wake(tx: &mpsc::SyncSender<DaemonEvent>, event: DaemonEvent) {
+    if tx.try_send(event).is_ok() {
+        crate::ui::wake_main_loop();
+    }
+}
+
+fn add_notification_observer(
     center: &NSNotificationCenter,
-    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
     name: &NSString,
-    event_type: u8,
-) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    handler: impl Fn(&NSNotification) + 'static,
+) -> ObserverToken {
     let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         // One pool per notification: the block runs on the daemon's main
         // CFRunLoop thread, which has no NSApplication event loop to drain
@@ -180,76 +196,39 @@ fn add_observer(
         // from every notification accumulate as reachable memory forever.
         objc2::rc::autoreleasepool(|_pool| {
             let notif = unsafe { notification.as_ref() };
-            if let Some(pid) = extract_pid(notif) {
-                let event = match event_type {
-                    0 => DaemonEvent::AppLaunched(pid),
-                    1 => DaemonEvent::AppActivated(pid),
-                    _ => DaemonEvent::AppTerminated(pid),
-                };
-                log::debug!("NSWorkspace notification: {:?}", event);
-                if tx.try_send(event).is_ok() {
-                    crate::ui::wake_main_loop();
-                }
-            } else {
-                log::warn!(
-                    "NSWorkspace notification (type={}) missing app PID in userInfo",
-                    event_type
-                );
-            }
+            handler(notif);
         });
     });
 
     unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
 }
 
-/// Wake notifications carry no pid — they just mean "resync everything".
-fn add_wake_observer(
+fn add_app_observer(
     center: &NSNotificationCenter,
     tx: Arc<mpsc::SyncSender<DaemonEvent>>,
     name: &NSString,
-) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
-    let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        log::info!("NSWorkspace wake notification — resyncing");
-        if tx.try_send(DaemonEvent::SystemWoke).is_ok() {
-            crate::ui::wake_main_loop();
+    make_event: fn(i32) -> DaemonEvent,
+) -> ObserverToken {
+    add_notification_observer(center, name, move |notif| {
+        if let Some(pid) = extract_pid(notif) {
+            let event = make_event(pid);
+            log::debug!("NSWorkspace notification: {:?}", event);
+            send_and_wake(&tx, event);
+        } else {
+            log::warn!("NSWorkspace notification missing app PID in userInfo");
         }
-    });
-
-    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
+    })
 }
 
-/// A native-Space switch carries no pid — it forces the Space gate's
-/// detector refresh (ADR-0007) without waiting for the tick poll.
-fn add_space_observer(
+fn add_event_observer(
     center: &NSNotificationCenter,
     tx: Arc<mpsc::SyncSender<DaemonEvent>>,
     name: &NSString,
-) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
-    let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        if tx.try_send(DaemonEvent::SpaceChanged).is_ok() {
-            crate::ui::wake_main_loop();
-        }
-    });
-
-    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
-}
-
-/// Screen parameter changes (menu-bar auto-hide toggles, Dock changes) force
-/// an `NSScreen` top-inset refresh in UI mode without conflicting with `hud`.
-fn add_display_reconfigured_observer(
-    center: &NSNotificationCenter,
-    tx: Arc<mpsc::SyncSender<DaemonEvent>>,
-    name: &NSString,
-) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
-    let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-        objc2::rc::autoreleasepool(|_pool| {
-            if tx.try_send(DaemonEvent::DisplayReconfigured).is_ok() {
-                crate::ui::wake_main_loop();
-            }
-        });
-    });
-
-    unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }
+    make_event: impl Fn() -> DaemonEvent + 'static,
+) -> ObserverToken {
+    add_notification_observer(center, name, move |_| {
+        send_and_wake(&tx, make_event());
+    })
 }
 
 fn extract_pid(notification: &NSNotification) -> Option<i32> {
@@ -272,27 +251,22 @@ fn extract_pid(notification: &NSNotification) -> Option<i32> {
     }
 }
 
-use objc2::msg_send;
-use objc2::runtime::NSObject;
-
-#[cfg(target_os = "macos")]
 pub struct ScreenGeometry {
     pub display_id: u32,
-    pub frame: objc2_foundation::NSRect,
-    pub visible_frame: objc2_foundation::NSRect,
+    pub frame: NSRect,
+    pub visible_frame: NSRect,
 }
 
 /// Unified typed `NSScreen` + `NSScreenNumber` reader on the main thread.
 /// Caches the `"NSScreenNumber"` `NSString` key once per thread instead of
 /// allocating per screen per call.
-#[cfg(target_os = "macos")]
 pub fn screen_geometries_on_main(mtm: objc2::MainThreadMarker) -> Vec<ScreenGeometry> {
     thread_local! {
         static SCREEN_NUMBER_KEY: Retained<NSString> = NSString::from_str("NSScreenNumber");
     }
     let mut out = Vec::new();
     objc2::rc::autoreleasepool(|_pool| {
-        let screens = objc2_app_kit::NSScreen::screens(mtm);
+        let screens = NSScreen::screens(mtm);
         SCREEN_NUMBER_KEY.with(|key| {
             for screen in screens {
                 let desc = screen.deviceDescription();
@@ -312,9 +286,7 @@ pub fn screen_geometries_on_main(mtm: objc2::MainThreadMarker) -> Vec<ScreenGeom
     out
 }
 
-/// Per-display menu-bar top inset, in points, keyed by CG display id
-/// (`NSScreenNumber`, the id in each screen's device description).
-#[cfg(target_os = "macos")]
+/// Per-display menu-bar top inset, in points, keyed by CG display id (`NSScreenNumber`).
 pub fn screen_top_insets() -> Vec<(u32, f64)> {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return Vec::new();

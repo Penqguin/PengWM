@@ -15,7 +15,6 @@ use crate::adapter::WindowClass;
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
 use crate::macos::cf::{self, CFPtr, CFRef};
-use crate::macos::cg_window_level;
 
 use pengwm_core::tree::WindowId;
 
@@ -942,6 +941,7 @@ impl ObservationCore<MacOsObserverBackend> {
     }
 }
 
+#[allow(non_upper_case_globals)]
 unsafe extern "C" fn observer_callback(
     _observer: AXObserverRef,
     element: AXUIElementRef,
@@ -960,7 +960,6 @@ unsafe extern "C" fn observer_callback(
     // Handle kAXUIElementDestroyedNotification early — the element is dead
     // so ax_window_id_from_element may fail. Fall back to cache lookup by
     // element pointer.
-    #[allow(non_upper_case_globals)]
     if cf::cf_string_eq_interned(notification, kAXUIElementDestroyedNotification) {
         let window_id = match ax_element::ax_window_id_from_element(element) {
             Some(id) => id,
@@ -983,9 +982,7 @@ unsafe extern "C" fn observer_callback(
 
     // App-level hide/show (Cmd-H) fires on the application element, not a
     // window — there is no window id to extract.
-    #[allow(non_upper_case_globals)]
     let app_hidden = cf::cf_string_eq_interned(notification, kAXApplicationHiddenNotification);
-    #[allow(non_upper_case_globals)]
     if app_hidden || cf::cf_string_eq_interned(notification, kAXApplicationShownNotification) {
         log::debug!(
             "{} for pid {}",
@@ -1005,10 +1002,8 @@ unsafe extern "C" fn observer_callback(
     // Focused/main window change notifications can fire with a non-window
     // element (or an element whose `_AXUIElementGetWindow` fails). Fall back
     // to reading the app's focused/main window before giving up.
-    #[allow(non_upper_case_globals)]
     let is_focused_notif =
         cf::cf_string_eq_interned(notification, kAXFocusedWindowChangedNotification);
-    #[allow(non_upper_case_globals)]
     let is_main_notif = cf::cf_string_eq_interned(notification, kAXMainWindowChangedNotification);
     if is_focused_notif || is_main_notif {
         if is_main_notif && ax_element::frontmost_pid() != Some(pid) {
@@ -1046,14 +1041,8 @@ unsafe extern "C" fn observer_callback(
         }
     };
 
-    #[allow(non_upper_case_globals)]
     if cf::cf_string_eq_interned(notification, kAXWindowCreatedNotification) {
-        let classified = ax_element::classify(element);
-        let class = if classified.is_manageable() {
-            WindowClass::apply_level_gate(classified, cg_window_level::window_level(window_id))
-        } else {
-            classified
-        };
+        let class = ax_element::classify_with_level_gate(element, window_id);
         if !class.is_manageable() {
             log::debug!(
                 "WindowCreated SKIPPED (class {:?}): {} pid={}",
@@ -1071,7 +1060,7 @@ unsafe extern "C" fn observer_callback(
             core.emit(DaemonEvent::WindowCreated(window_id, pid));
         }
     } else if cf::cf_string_eq_interned(notification, kAXWindowMovedNotification) {
-        if let Some(rect) = unsafe { ax_element::get_window_rect(element) } {
+        if let Some(rect) = ax_element::get_window_rect(element) {
             core.emit(DaemonEvent::WindowMoved(window_id, rect));
         }
     } else if cf::cf_string_eq_interned(notification, kAXWindowMiniaturizedNotification) {

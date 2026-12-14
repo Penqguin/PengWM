@@ -76,42 +76,20 @@ pub fn window_levels() -> HashMap<WindowId, i32> {
     levels
 }
 
-/// Frame of the window with `number`, from a targeted single-window CG
-/// query (`kCGWindowListOptionIncludingWindow`). `None` when the window
-/// does not exist or has no readable bounds.
-pub fn window_cg_frame(window_id: WindowId) -> Option<pengwm_core::layout::Rect> {
-    let list = copy_window_info(kCGWindowListOptionIncludingWindow, window_id as u32)?;
-    unsafe {
-        let array_ref = list.ptr();
-        for i in 0..CFArrayGetCount(array_ref) {
-            let dict_ref = CFArrayGetValueAtIndex(array_ref, i) as CFDictionaryRef;
-            if dict_ref.is_null() {
-                continue;
-            }
-            if cf::dict_get_i64(dict_ref, "kCGWindowNumber") != Some(window_id as i64) {
-                continue;
-            }
-            let Some(bounds_ref) = cf::dict_get_dict(dict_ref, "kCGWindowBounds") else {
-                continue;
-            };
-            let (Some(x), Some(y), Some(w), Some(h)) = (
-                cf::dict_get_f64(bounds_ref, "X"),
-                cf::dict_get_f64(bounds_ref, "Y"),
-                cf::dict_get_f64(bounds_ref, "Width"),
-                cf::dict_get_f64(bounds_ref, "Height"),
-            ) else {
-                continue;
-            };
-            return Some(pengwm_core::layout::Rect::new(x, y, w, h));
-        }
-    }
-    None
+unsafe fn dict_bounds_rect(dict_ref: CFDictionaryRef) -> Option<Rect> {
+    let bounds_ref = cf::dict_get_dict(dict_ref, "kCGWindowBounds")?;
+    Some(Rect::new(
+        cf::dict_get_f64(bounds_ref, "X")?,
+        cf::dict_get_f64(bounds_ref, "Y")?,
+        cf::dict_get_f64(bounds_ref, "Width")?,
+        cf::dict_get_f64(bounds_ref, "Height")?,
+    ))
 }
 
-/// Level of one window from a targeted single-window CG query
-/// (`kCGWindowListOptionIncludingWindow`, 1-element `CFArray` instead of
-/// copying all system windows).
-pub fn window_level(window_id: WindowId) -> Option<i32> {
+fn query_single_window<T>(
+    window_id: WindowId,
+    extract: impl Fn(CFDictionaryRef) -> Option<T>,
+) -> Option<T> {
     let list = copy_window_info(kCGWindowListOptionIncludingWindow, window_id as u32)?;
     unsafe {
         let array_ref = list.ptr();
@@ -121,11 +99,25 @@ pub fn window_level(window_id: WindowId) -> Option<i32> {
                 continue;
             }
             if cf::dict_get_i64(dict_ref, "kCGWindowNumber") == Some(window_id as i64) {
-                return cf::dict_get_i64(dict_ref, "kCGWindowLayer").map(|layer| layer as i32);
+                if let Some(value) = extract(dict_ref) {
+                    return Some(value);
+                }
             }
         }
     }
     None
+}
+
+/// Frame of `window_id` from a targeted single-window CG query.
+pub fn window_cg_frame(window_id: WindowId) -> Option<Rect> {
+    query_single_window(window_id, |dict_ref| unsafe { dict_bounds_rect(dict_ref) })
+}
+
+/// Level of `window_id` from a targeted single-window CG query.
+pub fn window_level(window_id: WindowId) -> Option<i32> {
+    query_single_window(window_id, |dict_ref| unsafe {
+        cf::dict_get_i64(dict_ref, "kCGWindowLayer").map(|layer| layer as i32)
+    })
 }
 
 /// Snapshot entry for one on-screen CG window in front-to-back order.
@@ -231,19 +223,11 @@ pub fn classify_click_at(x: f64, y: f64, displays: &[DisplayInfo], self_pid: i32
             if dict_ref.is_null() {
                 continue;
             }
-            let (Some(number), Some(layer), Some(owner_pid), Some(bounds_ref)) = (
+            let (Some(number), Some(layer), Some(owner_pid), Some(bounds)) = (
                 cf::dict_get_i64(dict_ref, "kCGWindowNumber"),
                 cf::dict_get_i64(dict_ref, "kCGWindowLayer"),
                 cf::dict_get_i64(dict_ref, "kCGWindowOwnerPID"),
-                cf::dict_get_dict(dict_ref, "kCGWindowBounds"),
-            ) else {
-                continue;
-            };
-            let (Some(bx), Some(by), Some(bw), Some(bh)) = (
-                cf::dict_get_f64(bounds_ref, "X"),
-                cf::dict_get_f64(bounds_ref, "Y"),
-                cf::dict_get_f64(bounds_ref, "Width"),
-                cf::dict_get_f64(bounds_ref, "Height"),
+                dict_bounds_rect(dict_ref),
             ) else {
                 continue;
             };
@@ -252,7 +236,7 @@ pub fn classify_click_at(x: f64, y: f64, displays: &[DisplayInfo], self_pid: i32
                 layer: layer as i32,
                 owner_pid: owner_pid as i32,
                 alpha: cf::dict_get_f64(dict_ref, "kCGWindowAlpha"),
-                bounds: Rect::new(bx, by, bw, bh),
+                bounds,
             };
             if let Some(target) = classify_click_candidate(x, y, display, self_pid, candidate) {
                 return target;

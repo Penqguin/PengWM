@@ -44,11 +44,17 @@ fn lifecycle_notifications_deliver_without_an_application_event_loop() {
                 app.as_ref() as &objc2::runtime::AnyObject,
                 key,
             );
-            for (kind, name) in [
-                (0, NSWorkspaceDidLaunchApplicationNotification),
-                (2, NSWorkspaceDidTerminateApplicationNotification),
+            for (make_event, name) in [
+                (
+                    DaemonEvent::AppLaunched as fn(i32) -> DaemonEvent,
+                    NSWorkspaceDidLaunchApplicationNotification,
+                ),
+                (
+                    DaemonEvent::AppTerminated as fn(i32) -> DaemonEvent,
+                    NSWorkspaceDidTerminateApplicationNotification,
+                ),
             ] {
-                let token = add_observer(&center, Arc::clone(&tx), name, kind);
+                let token = add_app_observer(&center, Arc::clone(&tx), name, make_event);
                 center.postNotificationName_object_userInfo(name, None, Some(&info));
                 center.removeObserver(token.as_ref());
             }

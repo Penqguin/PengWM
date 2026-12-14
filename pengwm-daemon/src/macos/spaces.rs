@@ -80,23 +80,23 @@ unsafe fn resolve_display_id(
     display_id_from_uuid: unsafe extern "C" fn(CFUUIDRef) -> u32,
 ) -> Option<u32> {
     let mut buf = [0u8; 64];
-    if let Some(s) = cf::cf_string_as_utf8(uuid_str, &mut buf) {
+    let key = cf::cf_string_as_utf8(uuid_str, &mut buf);
+    if let Some(s) = key {
         if let Some(id) = UUID_DISPLAY_CACHE.with(|cache| cache.borrow().get(s).copied()) {
-            return (id != 0).then_some(id);
-        }
-        let uuid = cf::uuid_from_cf_string(uuid_str)?;
-        let id = display_id_from_uuid(uuid.ptr());
-        if id != 0 {
-            UUID_DISPLAY_CACHE.with(|cache| {
-                cache.borrow_mut().insert(s.to_owned(), id);
-            });
             return Some(id);
         }
-        return None;
     }
     let uuid = cf::uuid_from_cf_string(uuid_str)?;
     let id = display_id_from_uuid(uuid.ptr());
-    (id != 0).then_some(id)
+    if id == 0 {
+        return None;
+    }
+    if let Some(s) = key {
+        UUID_DISPLAY_CACHE.with(|cache| {
+            cache.borrow_mut().insert(s.to_owned(), id);
+        });
+    }
+    Some(id)
 }
 
 /// Visit each display's native-space state without heap-allocating a `Vec`.
@@ -165,10 +165,23 @@ fn load() -> Option<Symbols> {
             );
             return None;
         }
-        let main_connection = resolve(handle, "CGSMainConnectionID")?;
-        let copy_managed_display_spaces = resolve(handle, "SLSCopyManagedDisplaySpaces")?;
-        let space_get_type = resolve(handle, "SLSSpaceGetType")?;
-        let display_id_from_uuid = resolve(handle, "CGDisplayGetDisplayIDFromUUID")?;
+        let Some(main_connection) = resolve(handle, "CGSMainConnectionID") else {
+            libc::dlclose(handle);
+            return None;
+        };
+        let Some(copy_managed_display_spaces) = resolve(handle, "SLSCopyManagedDisplaySpaces")
+        else {
+            libc::dlclose(handle);
+            return None;
+        };
+        let Some(space_get_type) = resolve(handle, "SLSSpaceGetType") else {
+            libc::dlclose(handle);
+            return None;
+        };
+        let Some(display_id_from_uuid) = resolve(handle, "CGDisplayGetDisplayIDFromUUID") else {
+            libc::dlclose(handle);
+            return None;
+        };
         let main_connection: unsafe extern "C" fn() -> u32 = std::mem::transmute(main_connection);
         let copy_managed_display_spaces: unsafe extern "C" fn(u32) -> CFArrayRef =
             std::mem::transmute(copy_managed_display_spaces);

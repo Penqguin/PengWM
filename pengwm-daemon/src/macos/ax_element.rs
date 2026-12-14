@@ -20,7 +20,7 @@ pub fn is_process_trusted() -> bool {
 }
 
 /// Show the system Accessibility permission prompt dialog.
-pub fn is_process_trusted_with_prompt() -> bool {
+pub fn request_trusted_access() {
     unsafe {
         let keys = [intern("AXTrustedCheckOptionPrompt") as *const c_void];
         let values = [cf::cf_bool(true)];
@@ -32,39 +32,15 @@ pub fn is_process_trusted_with_prompt() -> bool {
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         )) else {
-            return false;
+            return;
         };
-        AXIsProcessTrustedWithOptions(dict.ptr() as CFDictionaryRef)
+        let _ = AXIsProcessTrustedWithOptions(dict.ptr() as CFDictionaryRef);
     }
 }
 
-/// Show the system Accessibility permission prompt dialog.
-/// macOS will open System Settings so the user can grant access.
-pub fn request_trusted_access() {
-    let _ = is_process_trusted_with_prompt();
-}
-
-/// Upper bound on how long one AX request may block the daemon.
-///
-/// Every AX call is a synchronous mach RPC into the target app's main
-/// thread, issued from the one thread that also pumps the CGEventTap
-/// (keybinds) and the AX observers. At the system default, an app that
-/// stops servicing its run loop — Firefox right after wake, mid
-/// session-restore — stalls the whole window manager for seconds per
-/// call, and a tap callback that can't run in time gets the tap disabled
-/// by the OS (`kCGEventTapDisabledByTimeout`), dropping keystrokes.
-///
-/// A healthy round trip is well under a millisecond, so this leaves
-/// orders of magnitude of headroom while bounding the stall. Being wrong
-/// is cheap and self-healing: a timed-out request surfaces as
-/// `kAXErrorCannotComplete`, which the write path already classifies as
-/// `Transient` and retries on the next layout or 2s sweep.
-///
-/// This is the one dial. Deliberately tighter than yabai's 1.0s, because
-/// the CGEventTap callback must also run within roughly a second or the
-/// OS disables the tap. Raise it if `focus_window`'s `kAXRaiseAction`
-/// starts missing on heavy apps — that is the first thing a too-tight
-/// value would break.
+/// Upper bound on a single synchronous AX mach RPC. Kept tight (0.25 s) so a
+/// stalled app (e.g. Firefox right after wake) cannot hold the main run loop
+/// long enough for macOS to disable the `CGEventTap` by timeout.
 pub const MESSAGING_TIMEOUT_SECS: f32 = 0.25;
 
 /// Set the process-wide default AX messaging timeout. Elements without
@@ -142,6 +118,43 @@ pub unsafe fn ax_window_id_from_element(element: AXUIElementRef) -> Option<Windo
     }
 }
 
+unsafe fn copy_attribute(
+    element: AXUIElementRef,
+    attribute: &'static str,
+) -> Result<CFRef<CFTypeRef>, AXError> {
+    let name = intern(attribute);
+    let mut raw: CFTypeRef = ptr::null();
+    let err = AXUIElementCopyAttributeValue(element, name, &mut raw);
+    if err != kAXErrorSuccess {
+        return Err(err);
+    }
+    CFRef::from_create(raw).ok_or(kAXErrorFailure)
+}
+
+unsafe fn set_ax_value_raw<T>(
+    element: AXUIElementRef,
+    attribute: &'static str,
+    value_type: AXValueType,
+    mut value: T,
+    label: &str,
+) -> Result<(), String> {
+    let name = intern(attribute);
+    let Some(ax_value) = CFRef::from_create(AXValueCreate(
+        value_type,
+        (&mut value as *mut T).cast::<c_void>(),
+    )) else {
+        return Err(format!("AXValueCreate failed for {label}"));
+    };
+    let err = AXUIElementSetAttributeValue(element, name, ax_value.ptr() as CFTypeRef);
+    if err != kAXErrorSuccess {
+        return Err(format!(
+            "AXUIElementSetAttributeValue {label} error: {}",
+            error_string(err)
+        ));
+    }
+    Ok(())
+}
+
 /// # Safety
 /// `element` must be a valid, retained `AXUIElementRef`.
 pub unsafe fn set_window_position_raw(
@@ -149,22 +162,13 @@ pub unsafe fn set_window_position_raw(
     x: f64,
     y: f64,
 ) -> Result<(), String> {
-    let pos_name = intern(kAXPositionAttribute);
-    let mut point = CGPoint { x, y };
-    let Some(pos_value) = CFRef::from_create(AXValueCreate(
+    set_ax_value_raw(
+        element,
+        kAXPositionAttribute,
         kAXValueTypeCGPoint,
-        &mut point as *mut _ as *mut c_void,
-    )) else {
-        return Err("AXValueCreate failed for position".to_string());
-    };
-    let err = AXUIElementSetAttributeValue(element, pos_name, pos_value.ptr() as CFTypeRef);
-    if err != kAXErrorSuccess {
-        return Err(format!(
-            "AXUIElementSetAttributeValue position error: {}",
-            error_string(err)
-        ));
-    }
-    Ok(())
+        CGPoint { x, y },
+        "position",
+    )
 }
 
 /// # Safety
@@ -174,62 +178,39 @@ pub unsafe fn set_window_size_raw(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    let size_name = intern(kAXSizeAttribute);
-    let mut size = CGSize { width, height };
-    let Some(size_value) = CFRef::from_create(AXValueCreate(
+    set_ax_value_raw(
+        element,
+        kAXSizeAttribute,
         kAXValueTypeCGSize,
-        &mut size as *mut _ as *mut c_void,
-    )) else {
-        return Err("AXValueCreate failed for size".to_string());
-    };
-    let err = AXUIElementSetAttributeValue(element, size_name, size_value.ptr() as CFTypeRef);
-    if err != kAXErrorSuccess {
-        return Err(format!(
-            "AXUIElementSetAttributeValue size error: {}",
-            error_string(err)
-        ));
-    }
-    Ok(())
+        CGSize { width, height },
+        "size",
+    )
 }
 
 /// # Safety
-///
-/// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
-/// element remains valid for the duration of the call.
+/// `element` must be a valid, retained `AXUIElementRef`.
 pub unsafe fn get_window_rect(element: AXUIElementRef) -> Option<Rect> {
-    let pos_name = intern(kAXPositionAttribute);
-    let size_name = intern(kAXSizeAttribute);
-
-    let mut pos_raw: CFTypeRef = ptr::null();
-    let err_pos = AXUIElementCopyAttributeValue(element, pos_name, &mut pos_raw);
-    if err_pos != kAXErrorSuccess {
-        return None;
-    }
-    let pos_val = CFRef::from_create(pos_raw)?;
-
-    let mut size_raw: CFTypeRef = ptr::null();
-    let err_size = AXUIElementCopyAttributeValue(element, size_name, &mut size_raw);
-    if err_size != kAXErrorSuccess {
-        // pos_val drops here — the failure path releases what it owns.
-        return None;
-    }
-    let size_val = CFRef::from_create(size_raw)?;
+    let pos_val = copy_attribute(element, kAXPositionAttribute).ok()?;
+    let size_val = copy_attribute(element, kAXSizeAttribute).ok()?;
 
     let mut point = CGPoint { x: 0.0, y: 0.0 };
     let mut size = CGSize {
         width: 0.0,
         height: 0.0,
     };
-    AXValueGetValue(
+    let pos_ok = AXValueGetValue(
         pos_val.ptr() as AXValueRef,
         kAXValueTypeCGPoint,
-        &mut point as *mut _ as *mut c_void,
+        (&mut point as *mut CGPoint).cast::<c_void>(),
     );
-    AXValueGetValue(
+    let size_ok = AXValueGetValue(
         size_val.ptr() as AXValueRef,
         kAXValueTypeCGSize,
-        &mut size as *mut _ as *mut c_void,
+        (&mut size as *mut CGSize).cast::<c_void>(),
     );
+    if !pos_ok || !size_ok {
+        return None;
+    }
 
     Some(Rect {
         x: point.x,
@@ -296,8 +277,15 @@ pub unsafe fn focus_window(element: AXUIElementRef, pid: i32) {
     focus_window_with_app(element, None, pid);
 }
 
-/// Classify borrowed `CFStringRef` role/subrole attributes via a small stack
-/// buffer (zero heap allocations for standard AX role/subrole strings).
+unsafe fn decode_cf_string<'a>(
+    s: Option<CFStringRef>,
+    buf: &'a mut [u8; 128],
+    owned: &'a mut Option<String>,
+) -> Option<&'a str> {
+    s.and_then(|ptr| cf::cf_string_as_utf8_or_owned(ptr, buf, owned))
+}
+
+/// Classify borrowed `CFStringRef` role/subrole attributes via a stack buffer.
 ///
 /// # Safety
 /// Any `Some(ptr)` must be a valid `CFStringRef`.
@@ -308,69 +296,80 @@ pub unsafe fn classify_cf_strings(
 ) -> crate::adapter::WindowClass {
     let mut role_buf = [0u8; 128];
     let mut role_owned = None;
-    let role_str =
-        role.and_then(|s| cf::cf_string_as_utf8_or_owned(s, &mut role_buf, &mut role_owned));
-    if role_str != Some("AXWindow") {
+    let role_str = decode_cf_string(role, &mut role_buf, &mut role_owned);
+    if role_str != Some(crate::adapter::AX_WINDOW_ROLE) {
         return crate::adapter::WindowClass::classify_window(role_str, None);
     }
     let mut subrole_buf = [0u8; 128];
     let mut subrole_owned = None;
-    let subrole_str = subrole
-        .and_then(|s| cf::cf_string_as_utf8_or_owned(s, &mut subrole_buf, &mut subrole_owned));
+    let subrole_str = decode_cf_string(subrole, &mut subrole_buf, &mut subrole_owned);
     crate::adapter::WindowClass::classify_window(role_str, subrole_str)
 }
 
 /// # Safety
-///
-/// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
-/// element is valid and that the Accessibility API can be called safely.
+/// `element` must be a valid, retained `AXUIElementRef`.
 pub unsafe fn classify(element: AXUIElementRef) -> crate::adapter::WindowClass {
     let role_ref = string_attribute_ref(element, kAXRoleAttribute);
     let mut role_buf = [0u8; 128];
     let mut role_owned = None;
-    let role_str = role_ref.as_ref().and_then(|r| {
-        cf::cf_string_as_utf8_or_owned(r.ptr() as CFStringRef, &mut role_buf, &mut role_owned)
-    });
-    if role_str != Some("AXWindow") {
+    let role_str = decode_cf_string(
+        role_ref.as_ref().map(|r| r.ptr() as CFStringRef),
+        &mut role_buf,
+        &mut role_owned,
+    );
+    if role_str != Some(crate::adapter::AX_WINDOW_ROLE) {
         return crate::adapter::WindowClass::classify_window(role_str, None);
     }
     let subrole_ref = string_attribute_ref(element, kAXSubroleAttribute);
     let mut subrole_buf = [0u8; 128];
     let mut subrole_owned = None;
-    let subrole_str = subrole_ref.as_ref().and_then(|s| {
-        cf::cf_string_as_utf8_or_owned(s.ptr() as CFStringRef, &mut subrole_buf, &mut subrole_owned)
-    });
+    let subrole_str = decode_cf_string(
+        subrole_ref.as_ref().map(|s| s.ptr() as CFStringRef),
+        &mut subrole_buf,
+        &mut subrole_owned,
+    );
     crate::adapter::WindowClass::classify_window(role_str, subrole_str)
 }
 
+/// Classify an element and apply the CG window-level overlay gate (ADR-0002).
+///
+/// # Safety
+/// `element` must be a valid, retained `AXUIElementRef`.
+pub(crate) unsafe fn classify_with_level_gate(
+    element: AXUIElementRef,
+    window_id: WindowId,
+) -> crate::adapter::WindowClass {
+    let classified = classify(element);
+    if !classified.is_manageable() {
+        return classified;
+    }
+    crate::adapter::WindowClass::apply_level_gate(
+        classified,
+        super::cg_window_level::window_level(window_id),
+    )
+}
+
 /// Read the focused (or, as fallback, main) window ID from an existing
-/// app-level `AXUIElementRef`. Reuses the caller's memoized app element when
-/// available; falls back from `kAXFocusedWindowAttribute` to
+/// app-level `AXUIElementRef`. Falls back from `kAXFocusedWindowAttribute` to
 /// `kAXMainWindowAttribute` because Gecko/Chromium/AppKit apps can omit
 /// `AXFocusedWindow` transiently during activation while `AXMainWindow` is valid.
 ///
 /// # Safety
-///
-/// `app` must be a valid, retained application `AXUIElementRef` with
-/// Accessibility permissions.
+/// `app` must be a valid, retained application `AXUIElementRef`.
 pub unsafe fn focused_window_for_app_element(app: AXUIElementRef) -> Option<WindowId> {
     for attr_name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-        let attr = intern(attr_name);
-        let mut value: CFTypeRef = ptr::null();
-        let err = AXUIElementCopyAttributeValue(app, attr, &mut value);
-        if err != kAXErrorSuccess || value.is_null() {
-            log::debug!(
-                "focused_window_for_app_element: {} failed: {}",
-                attr_name,
-                error_string(err)
-            );
-            continue;
-        }
-        // The value is an AXUIElementRef for the window — resolve its
-        // window id rather than casting the pointer itself. The Copy handed us
-        // a +1: `CFRef::from_create` owns it and releases on scope exit.
-        let wid = CFRef::from_create(value as AXUIElementRef)
-            .and_then(|e| ax_window_id_from_element(e.ptr()));
+        let value = match copy_attribute(app, attr_name) {
+            Ok(v) => v,
+            Err(err) => {
+                log::debug!(
+                    "focused_window_for_app_element: {} failed: {}",
+                    attr_name,
+                    error_string(err)
+                );
+                continue;
+            }
+        };
+        let wid = ax_window_id_from_element(value.ptr() as AXUIElementRef);
         // If `kAXFocusedWindowAttribute` succeeded with a non-null element
         // whose window id is None (e.g., Finder's desktop scroll/group
         // element), do not fall back to `kAXMainWindowAttribute`.
@@ -382,48 +381,31 @@ pub unsafe fn focused_window_for_app_element(app: AXUIElementRef) -> Option<Wind
 }
 
 /// # Safety
-///
-/// `pid` must reference a valid running process with Accessibility permissions.
+/// `pid` must reference a valid running process.
 pub unsafe fn focused_window_for_pid(pid: i32) -> Option<WindowId> {
     let app = create_app_element(pid)?;
     focused_window_for_app_element(app.ptr())
 }
 
 pub fn frontmost_pid() -> Option<i32> {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::NSWorkspace;
-        objc2::rc::autoreleasepool(|_pool| {
-            let ws = NSWorkspace::sharedWorkspace();
-            ws.frontmostApplication().map(|app| app.processIdentifier())
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    use objc2_app_kit::NSWorkspace;
+    objc2::rc::autoreleasepool(|_pool| {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.frontmostApplication().map(|app| app.processIdentifier())
+    })
 }
 
 unsafe fn collect_windows_for_app_element(
     app: AXUIElementRef,
     apply_timeout: bool,
 ) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
-    let windows_attr = intern(kAXWindowsAttribute);
-    let mut windows_array: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(
-        app,
-        windows_attr,
-        &mut windows_array as *mut _ as *mut CFTypeRef,
-    );
-    if err != kAXErrorSuccess {
-        return None;
-    }
-    let windows_array = CFRef::from_create(windows_array as CFArrayRef)?;
+    let windows_array = copy_attribute(app, kAXWindowsAttribute).ok()?;
+    let array_ref = windows_array.ptr() as CFArrayRef;
 
-    let count = CFArrayGetCount(windows_array.ptr());
+    let count = CFArrayGetCount(array_ref);
     let mut result = Vec::new();
     for i in 0..count {
-        let elem = CFArrayGetValueAtIndex(windows_array.ptr(), i) as AXUIElementRef;
+        let elem = CFArrayGetValueAtIndex(array_ref, i) as AXUIElementRef;
         if elem.is_null() {
             continue;
         }
@@ -433,8 +415,6 @@ unsafe fn collect_windows_for_app_element(
                 continue;
             };
             if apply_timeout {
-                // Window elements are separate AXUIElementRefs from the app
-                // element, so they need the timeout applied in their own right.
                 apply_messaging_timeout(elem.ptr());
             }
             result.push((elem, window_id));
@@ -472,49 +452,28 @@ pub unsafe fn windows_for_app_element_raw(
     collect_windows_for_app_element(app, false)
 }
 
-/// Returns owned element refs (`CFRef`, +1 each) with their window id.
-/// Classification is the *caller's* job — the element cache's owner
-/// classifies (and level-gates) exactly once per window id, at
-/// first sight, and reuses the cached class for ids it already knows;
-/// sheets and unknowns are the caller's filter, same fate as the old
-/// binary gate. Borrowed candidates whose window id check fails are
-/// simply never retained — dropping the vector releases the survivors,
-/// and nothing owned is ever left behind.
-///
-/// Poll an app's windows through AX. The buy side of the `WindowListing`
-/// seam: `None` is the no-answer case (the app element could not be
-/// created, or the `AXWindows` read errored — the blackout signature);
-/// `Some` is an actual answer, empty included (a closed-only-window app's
-/// legitimate "I have no windows").
-///
-/// Each listed window carries the element the poll copied, so the caller
-/// can cache it; the window id comes from the private `_AXUIElementGetWindow`
+/// Poll an app's windows through AX (`None` when the app element cannot be
+/// created or `AXWindows` errors; `Some` for an answered listing, empty included).
 ///
 /// # Safety
-///
-/// The caller must ensure that `pid` references a valid running process and that
-/// the Accessibility API is called from a trusted process with the necessary permissions.
+/// `pid` must reference a valid running process.
 pub unsafe fn windows_for_pid(pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
     let app = create_app_element(pid)?;
     windows_for_app_element(app.ptr())
 }
 
 /// # Safety
-///
 /// `element` must be a valid, retained `AXUIElementRef` representing a window.
 pub unsafe fn close_window(element: AXUIElementRef) {
-    let attr = intern("AXCloseButton");
-    let mut close_button: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, attr, &mut close_button);
-    if err != kAXErrorSuccess {
-        log::warn!("close_window: no close button found (err={})", err);
-        return;
-    }
-    let Some(close_button) = CFRef::from_create(close_button as AXUIElementRef) else {
-        return;
+    let close_button = match copy_attribute(element, "AXCloseButton") {
+        Ok(btn) => btn,
+        Err(err) => {
+            log::warn!("close_window: no close button found (err={})", err);
+            return;
+        }
     };
     let press = intern("AXPress");
-    AXUIElementPerformAction(close_button.ptr(), press);
+    AXUIElementPerformAction(close_button.ptr() as AXUIElementRef, press);
 }
 
 /// Bring a window to the front of the stacking order (`AXRaise` action).
@@ -562,10 +521,6 @@ pub struct EnhancedUiGuard {
 }
 
 impl EnhancedUiGuard {
-    /// A guard that does nothing: the app element could not be resolved
-    /// (the app is unreachable), so there is no flag to read and nothing
-    /// to restore. Same answer the per-pid create gave: suspend silently
-    /// skips, the write proceeds.
     pub fn inactive() -> Self {
         Self {
             element: None,
@@ -610,18 +565,7 @@ unsafe fn set_bool_attribute(element: AXUIElementRef, attribute: &'static str, v
     }
 }
 
-/// Whether the app will accept a write to `attribute` on this element.
-///
-/// A window reports its position/size as non-settable when it is in
-/// native fullscreen, zoomed, genuinely fixed-size, or otherwise not
-/// under the app's control right now. Writing anyway costs a full
-/// 3-attempt storm — twelve AX round trips and a reflow per write — to
-/// achieve nothing, so the writer consults this once the first attempt
-/// misses and reports the write futile instead of retrying.
-///
-/// Unreadable (the app didn't answer) is treated as settable: the write
-/// path's existing drift/pin classification is the better judge than a
-/// guess made from a failed query.
+/// Whether `attribute` is settable on `element` (defaults to `true` when unreadable).
 ///
 /// # Safety
 /// `element` must be a valid, retained `AXUIElementRef`.
@@ -635,32 +579,14 @@ pub unsafe fn is_attribute_settable(element: AXUIElementRef, attribute: &'static
     settable != 0
 }
 
-/// Read a string-valued attribute as an owned `CFTypeRef` verified to be a
-/// `CFStringRef`, avoiding a Rust `String` allocation when borrowed reads
-/// suffice.
-///
-/// # Safety
-/// `element` must be a valid, retained `AXUIElementRef`.
 unsafe fn string_attribute_ref(
     element: AXUIElementRef,
     attribute: &'static str,
 ) -> Option<CFRef<CFTypeRef>> {
-    let name = intern(attribute);
-    let mut value: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, name, &mut value);
-    if err != kAXErrorSuccess {
-        return None;
-    }
-    let value = CFRef::from_create(value)?;
-    if CFGetTypeID(value.ptr()) != CFStringGetTypeID() {
-        return None;
-    }
-    Some(value)
+    let value = copy_attribute(element, attribute).ok()?;
+    (CFGetTypeID(value.ptr()) == CFStringGetTypeID()).then_some(value)
 }
 
-/// Read a string-valued attribute (role, subrole, title). `None` when the
-/// attribute is absent, unreadable, or not a string.
-///
 /// # Safety
 /// `element` must be a valid, retained `AXUIElementRef`.
 pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str) -> Option<String> {
@@ -669,20 +595,11 @@ pub unsafe fn string_attribute(element: AXUIElementRef, attribute: &'static str)
 }
 
 /// # Safety
-///
-/// `element` must be a valid, retained `AXUIElementRef`. The caller must ensure the
-/// element remains valid for the duration of the call.
+/// `element` must be a valid, retained `AXUIElementRef`.
 pub unsafe fn bool_attribute(element: AXUIElementRef, attribute: &'static str) -> bool {
-    let name = intern(attribute);
-    let mut value: CFTypeRef = ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, name, &mut value);
-    if err != kAXErrorSuccess {
-        return false;
-    }
-    let Some(value) = CFRef::from_create(value) else {
-        return false;
-    };
-    cf::is_cf_true(value.ptr())
+    copy_attribute(element, attribute)
+        .ok()
+        .is_some_and(|value| cf::is_cf_true(value.ptr()))
 }
 
 #[cfg(test)]

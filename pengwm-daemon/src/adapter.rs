@@ -15,39 +15,31 @@ pub struct LiveWindowIdentity {
     pub accessibility_id: String,
 }
 
-/// Typed per-window classification returned across the seam by
-/// `OsAdapter::window_kind`. Replaces the old binary manageable/dropped
-/// gate: discovery classifies instead of dropping, so tree routing, popup
-/// handling, and the background sweep share one answer. `Standard` tiles;
-/// `Dialog` / `SystemDialog` / `Floating` become workspace-bound popups;
-/// `Sheet` and `Unknown` are dropped at the gate exactly as the old
-/// `AXStandardWindow`-only check did.
+/// Typed per-window classification returned across `OsAdapter::window_kind`.
+/// `Standard` tiles; `Dialog` / `SystemDialog` / `Floating` become workspace-bound
+/// popups; `Untracked` floats across workspaces; `Sheet` and `Unknown` are ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowClass {
-    /// `AXStandardWindow` — tiled like everything else.
+    /// `AXStandardWindow` — tiled.
     Standard,
     /// App dialogs and modal panels (`AXDialog`).
     Dialog,
     /// System dialogs (`AXSystemDialog`).
     SystemDialog,
-    /// Floating windows: PiP, launcher panels, Chromium popups
-    /// (`AXFloatingWindow`).
+    /// Floating windows: PiP, launcher panels, Chromium popups (`AXFloatingWindow`).
     Floating,
-    /// Cross-workspace untracked overlay (see *UntrackedWindow* in
-    /// CONTEXT.md): never tiled, never parked, never hidden with its
-    /// workspace. Set at discovery by the CG window-level gate, or at
-    /// routing by the `float_apps` bundle list.
+    /// Cross-workspace untracked overlay (ADR-0002): never tiled, parked, or hidden
+    /// with its workspace. Set by the CG window-level gate or `float_apps`.
     Untracked,
-    /// Sheets attached to a parent window — left alone, as before.
+    /// Sheets attached to a parent window — ignored.
     Sheet,
     /// Anything else, including unreadable or missing attributes.
     Unknown,
 }
 
 impl WindowClass {
-    /// True when the window becomes a workspace-bound popup. Restricted
-    /// apps additionally force their `Standard` windows into this fate —
-    /// that check lives with routing, which knows the config.
+    /// True for workspace-bound popup classes (restricted apps also route
+    /// `Standard` windows as popups during routing).
     pub fn is_popup(self) -> bool {
         matches!(
             self,
@@ -55,16 +47,12 @@ impl WindowClass {
         )
     }
 
-    /// True when discovery should cache + observe + event the window.
-    /// Sheets and unknowns are dropped, exactly as the old gate did;
-    /// everything else is now seen.
+    /// True when discovery should cache, observe, and emit events for the window.
     pub fn is_manageable(self) -> bool {
         !matches!(self, WindowClass::Sheet | WindowClass::Unknown)
     }
 
-    /// Pure role/subrole → `WindowClass` mapping. No FFI: the FFI caller
-    /// (`ax_element::classify`) reads the attributes and hands the strings
-    /// over; unit tests drive this directly.
+    /// Pure role/subrole → `WindowClass` mapping.
     pub fn classify_window(role: Option<&str>, subrole: Option<&str>) -> WindowClass {
         if role != Some(AX_WINDOW_ROLE) {
             return WindowClass::Unknown;
@@ -79,13 +67,8 @@ impl WindowClass {
         }
     }
 
-    /// The CG window-level gate: a window whose level is not the normal
-    /// level (0) declared itself an overlay — it floats above every
-    /// level-0 window and (for system overlays) across Spaces, so it is
-    /// untracked no matter what its subrole says (level beats popup
-    /// classes; a PiP window at level 3 stops being workspace-bound).
-    /// `None` (unqueried — unreadable CG snapshot) keeps the subrole
-    /// answer; first-classification wins, same as popups.
+    /// CG window-level gate (ADR-0002): any manageable window above normal level (0)
+    /// is treated as `Untracked`; `None` (unreadable CG snapshot) keeps `class`.
     pub fn apply_level_gate(class: WindowClass, level: Option<i32>) -> WindowClass {
         if class.is_manageable() && level.is_some_and(|l| l != 0) {
             return WindowClass::Untracked;
@@ -94,10 +77,9 @@ impl WindowClass {
     }
 }
 
-/// AX role/subrole strings. Mirrors the `accessibility_sys` constants,
-/// which are `CFStringRef` statics and therefore not plain `&'static str` —
-/// keeping the values here is what makes the mapping pure and unit-testable.
-const AX_WINDOW_ROLE: &str = "AXWindow";
+/// AX role/subrole strings mirroring `accessibility_sys`'s `CFStringRef` statics
+/// so classification stays pure and unit-testable.
+pub(crate) const AX_WINDOW_ROLE: &str = "AXWindow";
 const AX_STANDARD_WINDOW_SUBROLE: &str = "AXStandardWindow";
 const AX_DIALOG_SUBROLE: &str = "AXDialog";
 const AX_SYSTEM_DIALOG_SUBROLE: &str = "AXSystemDialog";
@@ -146,7 +128,7 @@ impl SpaceDesktopStates {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0 && self.overflow.is_empty()
+        self.len == 0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
@@ -208,25 +190,17 @@ pub trait ObserverRegistry {
     fn refresh_aged_observers(&mut self, older_than: Duration);
 }
 
-/// An app's answer to the window poll. The distinction the poll seam once
-/// threw away: the app **answered** (possibly with zero windows — the
-/// closed-only-window signature) versus AX **could not answer** (the
-/// post-wake blackout signature). Both used to collapse into an empty
-/// `Vec`, forcing every judgment sweep to treat an empty answer as
-/// inadmissible — which stranded a closed-only-window app in the tree.
+/// Result of polling an app's `AXWindows` attribute.
+/// Distinguishes a valid empty window list (`Answered(vec![])`, admissible death
+/// evidence) from an AX failure (`NoAnswer`, e.g. post-wake blackout).
 pub enum WindowListing {
-    /// The app's AX element answered the `AXWindows` query successfully;
-    /// the contents (possibly empty) are the app's own verdict and
-    /// admissible death evidence for its tracked windows.
+    /// `AXWindows` succeeded; contents (possibly empty) are admissible death evidence.
     Answered(Vec<WindowId>),
-    /// AX errored / the app element would not answer. The blackout
-    /// signature: no structural judgment may run on this listing.
+    /// AX query failed; callers must not treat missing windows as closed.
     NoAnswer,
 }
 
 impl WindowListing {
-    /// Admissible window ids when AX answered (`Answered`), or `None` on
-    /// `NoAnswer` (the blackout signature).
     pub fn as_answered(&self) -> Option<&[WindowId]> {
         match self {
             WindowListing::Answered(listed) => Some(listed),
@@ -238,15 +212,8 @@ impl WindowListing {
 pub trait OsAdapter: ObserverRegistry {
     fn running_app_pids(&self) -> Vec<i32>;
     fn frontmost_pid(&self) -> Option<i32>;
-    /// Poll each pid's windows through AX — the buy side of the
-    /// `WindowListing` seam, batched. One call per sweep: the adapter
-    /// scopes sweep-wide costs (the CG level snapshot) across the whole
-    /// poll instead of paying them per app. Returns one listing per pid,
-    /// in order. Single-pid callers use `poll_windows_for_pid`.
+    /// Batched `AXWindows` poll; returns one listing per pid in order.
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)>;
-    /// Poll one pid's windows — the single-pid shape of
-    /// `poll_windows_for_pids` (the activate fast path, the
-    /// unknown-destroyed probe, app launch).
     fn poll_windows_for_pid(&self, pid: i32) -> WindowListing {
         self.poll_windows_for_pids(std::slice::from_ref(&pid))
             .into_iter()
@@ -256,120 +223,62 @@ pub trait OsAdapter: ObserverRegistry {
     }
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
     fn active_displays(&self) -> Vec<DisplayInfo>;
-    /// Periodic topology-sync display query: adapters may skip expensive
-    /// AppKit `NSScreen` inset reads when cheap C-level display IDs/bounds
-    /// match and the fallback refresh interval has not elapsed.
+    /// Periodic topology-sync display query; adapters may reuse cached `NSScreen`
+    /// insets when C-level display IDs/bounds match within the refresh interval.
     fn sync_displays(&self) -> Vec<DisplayInfo> {
         self.refresh_displays()
     }
-    /// Force-refresh display geometry from the OS (invalidating any cached
-    /// snapshot). Used by hotplug, `DisplayReconfigured`, and wake recovery.
+    /// Force-refresh display geometry from the OS, bypassing caches.
     fn refresh_displays(&self) -> Vec<DisplayInfo> {
         self.active_displays()
     }
     fn primary_display_id(&self) -> u32;
-    /// Per-display native-Space gate: `display id → on its first user
-    /// desktop`. `None` when the private detector is unavailable — the
-    /// state layer then leaves every display fully managed (fail open).
-    /// Read-only SkyLight query; see `macos::spaces` and ADR-0007.
+    /// Per-display native-Space gate (`display id -> on first user desktop`), or
+    /// `None` when unavailable (fail open; ADR-0007).
     fn displays_on_first_desktop(&self) -> Option<SpaceDesktopStates>;
-    /// Write a layout rect. `top_edge_tile` marks a normal tiled window
-    /// placed on the workspace's top row; adapters may use it for display
-    /// boundary diagnostics, never for popups or overlays.
+    /// Write a layout rect. `top_edge_tile` marks a tiled window on the workspace's
+    /// top row for display top-band clamp detection (never set for popups/overlays).
     fn set_window_rect(&self, window_id: WindowId, rect: Rect, top_edge_tile: bool)
         -> WriteOutcome;
-    /// Read back the current OS rect. Lets verify-and-retry policy and tests
-    /// observe whether a write landed without reaching through FFI.
     fn window_rect(&self, window_id: WindowId) -> Option<Rect>;
-    /// Typed classification of a tracked window. `None` when the window is
-    /// not in the element cache (never seen or evicted). Routing asks this
-    /// once at creation: `Standard` tiles, popup classes overlay, and the
-    /// rest never reached the daemon anyway.
+    /// Cached classification for a tracked window, or `None` if uncached/evicted.
     fn window_kind(&self, window_id: WindowId) -> Option<WindowClass>;
-    /// The window's title (`AXTitle`), or `None` when unreadable / not
-    /// cached. Part of the identity evidence placement memory matches on
-    /// (pid + bundle + title — see `state::persistence`).
     fn window_title(&self, window_id: WindowId) -> Option<String>;
-    /// Return evidence only when a nonempty, unique AXIdentifier is readable.
-    /// Unsupported/ambiguous windows use fresh routing after daemon restart.
+    /// Return evidence only when a nonempty, unique `AXIdentifier` is readable.
     fn window_identity(&self, _window_id: WindowId) -> Option<LiveWindowIdentity> {
         None
     }
-    /// Bring the window to the front of the stacking order (`AXRaise`).
-    /// Popups re-assert it on switch-back reveal so overlays return on top.
     fn raise_window(&self, window_id: WindowId);
     fn focus_window(&self, window_id: WindowId);
     fn close_window(&self, window_id: WindowId);
-    /// Hide windows at precomputed placements. `placements` maps each
-    /// `WindowId` to a `HidePlacement` variant so the adapter can match on
-    /// intent instead of guessing from raw coordinates (no magic threshold).
-    /// `StateManager` computes placements so the adapter stays display-agnostic
-    /// and `pengwm-core` stays pure.
+    /// Hide windows at precomputed placements.
     fn hide_windows(&self, placements: &HashMap<WindowId, HidePlacement>);
-    /// Hidden verdicts for a batch of tracked windows: minimized, hidden
-    /// in place, or whose app is hidden (Cmd-H). Used by the periodic
-    /// reconcile so hidden windows stop being tiled even when AX
-    /// notifications are missed. The batch is the unit: the adapter
-    /// resolves the app element once per pid, so the app-hidden read is
-    /// paid per app, not per window. Windows with no cached element read
-    /// as not hidden.
+    /// Batched hidden check (minimized, hidden in place, or Cmd-H app hidden).
+    /// Uncached windows read as not hidden.
     fn windows_are_hidden(&self, window_ids: &[WindowId]) -> HashMap<WindowId, bool>;
-    /// True when the window is in native fullscreen (the `AXFullScreen`
-    /// attribute). Drives full-screen parking: a fullscreened tree window
-    /// leaves the tree and reveals back through the normal funnel on exit.
-    /// No dedicated AX notification exists, so this is probed on focused /
-    /// pinned-write events and per tick for the parked set.
+    /// True when the window is in native fullscreen (`AXFullScreen`).
     fn window_is_fullscreen(&self, window_id: WindowId) -> bool;
-    /// Release every OS-side resource cached for `window_id` (element
-    /// caches, per-window notification records). `StateManager` calls this
-    /// from the one untrack funnel (`on_window_destroyed`) so both the
-    /// notification-driven and the missed-notification paths evict the
-    /// same way. Idempotent — evicting an already-gone window is a no-op.
+    /// Idempotently release all OS-side resources cached for `window_id`.
     fn forget_window(&self, window_id: WindowId);
-    /// Release every OS-side resource cached for `pid`, including cached
-    /// elements for windows the store never tracked — an excluded app's
-    /// windows created after bootstrap (their routing returned before
-    /// `register`), or any other cached-but-untracked member of the pid.
-    /// `StateManager` calls this from `on_app_terminated` after the
-    /// per-window untrack loop, so nothing the observer cached outlives
-    /// the app. Idempotent; returns the number of elements evicted.
+    /// Idempotently release all OS-side resources cached for `pid`; returns evicted element count.
     fn forget_pid(&self, pid: i32) -> usize;
-    /// Evict every cached element for which `is_tracked` returns false. The tick
-    /// sweep's cache-vs-store diff: entries the store doesn't track have
-    /// no eviction path of their own (excluded apps, missed terminations,
-    /// windows that closed during sleep between the resync and the
-    /// untrack), so the tick prunes them here. Returns the eviction count.
-    /// The predicate is read-only and must not re-enter the adapter.
+    /// Evict cached elements where `is_tracked` is false (read-only predicate); returns count.
     fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize;
-    /// All pids for which the adapter holds any per-pid OS-side resource
-    /// (attached observer, cached app element, or cached identity). The
-    /// 1 Hz dead-pid sweep queries this superset so identity-only and
-    /// app-element-only dead pids are evicted alongside observed pids,
-    /// without polling them on the 2 s window sweep.
+    /// All pids with any cached adapter resource (observer, app element, or identity).
     fn cached_pids(&self) -> Vec<i32> {
         self.observed_pids()
     }
-    /// Targeted non-AX liveness check for one pid (`proc_pidinfo` on macOS).
-    /// Replaces full running-application scans on the 1 Hz dead-pid sweep.
+    /// Non-AX liveness check for one pid (`proc_pidinfo` on macOS).
     fn is_pid_alive(&self, pid: i32) -> bool;
-    /// Identity reads for a batch of pids, memoized per pid. Callers sweeping
-    /// several pids (the discovery loop, bar publish) use this; small miss sets
-    /// query `NSRunningApplication` by pid directly while larger batches scan
-    /// once and GC the memo against live pids.
+    /// Memoized identity lookup for a batch of pids.
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity>;
-    /// The single-pid shape of `app_identities` — the per-event paths
-    /// (window routing, placement capture) that never batch.
     fn app_identity(&self, pid: i32) -> AppIdentity {
         self.app_identities(std::slice::from_ref(&pid))
             .remove(&pid)
             .unwrap_or_default()
     }
-    /// Fresh classification, ignoring the element cache: the routing
-    /// moment decides popup-vs-tile on the app's *current* subrole, so
-    /// a burst-read Dialog lie (e.g. a display hotplug relabels Firefox's
-    /// ordinary windows) cannot stick from eligibility-wins caching.
-    /// `None` = the element could not be resolved (fall back to the
-    /// cached class); the caller treats unknown as cached/current.
+    /// Uncached classification reading the window's current subrole and level.
+    /// Returns `None` if the element cannot be resolved.
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass>;
     /// Classify a passive left mouse-down coordinate `(x, y)` into a window,
     /// desktop, or ignored system UI target.

@@ -50,15 +50,16 @@ struct CGPoint {
     y: f64,
 }
 
-trait TapContext {
-    fn set_tap(&mut self, tap: CFMachPortRef);
+struct TapBox<C> {
+    tap: CFMachPortRef,
+    inner: C,
 }
 
 struct TapHandle<C> {
     tap: CFRef<CFMachPortRef>,
     source: CFRef<CFRunLoopSourceRef>,
     run_loop: CFRef<CFRunLoopRef>,
-    ctx: *mut C,
+    ctx: *mut TapBox<C>,
 }
 
 impl<C> Drop for TapHandle<C> {
@@ -77,13 +78,16 @@ impl<C> Drop for TapHandle<C> {
     }
 }
 
-unsafe fn create_tap_handle<C: TapContext>(
+unsafe fn create_tap_handle<C>(
     options: u32,
     event_mask: CGEventMask,
     callback: unsafe extern "C" fn(CGEventTapProxy, u32, CGEventRef, *mut c_void) -> CGEventRef,
-    ctx_value: C,
+    inner: C,
 ) -> Option<TapHandle<C>> {
-    let ctx = Box::into_raw(Box::new(ctx_value));
+    let ctx = Box::into_raw(Box::new(TapBox {
+        tap: std::ptr::null_mut(),
+        inner,
+    }));
     let Some(tap) = CFRef::from_create(CGEventTapCreate(
         kCGSessionEventTap,
         kCGHeadInsertEventTap,
@@ -114,7 +118,7 @@ unsafe fn create_tap_handle<C: TapContext>(
         return None;
     };
 
-    (*ctx).set_tap(tap.ptr());
+    (*ctx).tap = tap.ptr();
     CFRunLoopAddSource(run_loop.ptr(), source.ptr(), kCFRunLoopCommonModes);
 
     Some(TapHandle {
@@ -138,8 +142,7 @@ pub fn start(
 ) -> Option<EventTap> {
     let ctx = Context {
         event_tx,
-        dispatcher: Arc::clone(&dispatcher),
-        tap: std::ptr::null_mut(),
+        dispatcher,
         escape_state: DropdownEscapeState::default(),
     };
     let event_mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
@@ -173,10 +176,7 @@ pub fn start(
 /// Start a passive `ListenOnly` tap for left mouse-down events on the current
 /// `CFRunLoop`. Zero new threads; callback performs no allocations or syscalls.
 pub fn start_click_observer(event_tx: mpsc::SyncSender<DaemonEvent>) -> Option<ClickTap> {
-    let ctx = ClickContext {
-        event_tx,
-        tap: std::ptr::null_mut(),
-    };
+    let ctx = ClickContext { event_tx };
     let event_mask = CGEventMaskBit(kCGEventLeftMouseDown);
     let handle = unsafe {
         create_tap_handle(
@@ -239,25 +239,11 @@ impl DropdownEscapeState {
 struct Context {
     event_tx: mpsc::SyncSender<DaemonEvent>,
     dispatcher: Arc<Mutex<KeyDispatcher>>,
-    tap: CFMachPortRef,
     escape_state: DropdownEscapeState,
-}
-
-impl TapContext for Context {
-    fn set_tap(&mut self, tap: CFMachPortRef) {
-        self.tap = tap;
-    }
 }
 
 struct ClickContext {
     event_tx: mpsc::SyncSender<DaemonEvent>,
-    tap: CFMachPortRef,
-}
-
-impl TapContext for ClickContext {
-    fn set_tap(&mut self, tap: CFMachPortRef) {
-        self.tap = tap;
-    }
 }
 
 unsafe extern "C" fn click_tap_callback(
@@ -266,14 +252,15 @@ unsafe extern "C" fn click_tap_callback(
     event: CGEventRef,
     refcon: *mut c_void,
 ) -> CGEventRef {
-    let ctx = &*refcon.cast::<ClickContext>();
+    let boxed = &*refcon.cast::<TapBox<ClickContext>>();
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
-        CGEventTapEnable(ctx.tap, true);
+        CGEventTapEnable(boxed.tap, true);
         return event;
     }
     if etype == kCGEventLeftMouseDown {
         let point = CGEventGetLocation(event);
-        if ctx
+        if boxed
+            .inner
             .event_tx
             .try_send(DaemonEvent::MouseClicked(point.x, point.y))
             .is_ok()
@@ -290,13 +277,14 @@ unsafe extern "C" fn event_tap_callback(
     event: CGEventRef,
     refcon: *mut c_void,
 ) -> CGEventRef {
-    let ctx = &mut *refcon.cast::<Context>();
+    let boxed = &mut *refcon.cast::<TapBox<Context>>();
     // Active taps are auto-disabled by the OS on timeout or user input changes.
     // Re-enable fail-open so keybinds keep working.
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
-        CGEventTapEnable(ctx.tap, true);
+        CGEventTapEnable(boxed.tap, true);
         return event;
     }
+    let ctx = &mut boxed.inner;
 
     let keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
     let flags = CGEventGetFlags(event);

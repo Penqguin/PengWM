@@ -1,11 +1,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    AppIdentity, ClickTarget, DisplayInfo, ObserverRegistry as AdapterObserverRegistry, OsAdapter,
-    SpaceDesktopStates, WindowClass, WindowListing,
+    AppIdentity, ClickTarget, DisplayInfo, LiveWindowIdentity,
+    ObserverRegistry as AdapterObserverRegistry, OsAdapter, SpaceDesktopStates, WindowClass,
+    WindowListing,
 };
 use crate::event_loop::DaemonEvent;
 use crate::macos::ax_element;
@@ -169,11 +170,22 @@ impl MacOsAdapter {
         }
     }
 
+    fn prune_expired_identities(resources: &mut HashMap<i32, PidResources>, now: Instant) {
+        resources.retain(|_, entry| {
+            if entry
+                .identity
+                .as_ref()
+                .is_some_and(|cached| !cached.is_fresh(now))
+            {
+                entry.identity = None;
+            }
+            !entry.is_empty()
+        });
+    }
+
     /// Resolve missing pids into `resources`. Small miss sets (`<= 4`) query
-    /// `NSRunningApplication::runningApplicationWithProcessIdentifier`
-    /// directly and prune expired negative identities; larger batches run one
-    /// `runningApplications` scan, GC vanished positive pids against the live
-    /// snapshot, and prune expired identities.
+    /// `NSRunningApplication::runningApplicationWithProcessIdentifier` directly;
+    /// larger batches run one `runningApplications` scan and GC vanished positives.
     fn resolve_missing_identities_with(
         resources: &mut HashMap<i32, PidResources>,
         missing: &[i32],
@@ -211,14 +223,7 @@ impl MacOsAdapter {
                 });
             }
         }
-        resources.retain(|_, entry| {
-            if let Some(ref cached) = entry.identity {
-                if !cached.is_fresh(now) {
-                    entry.identity = None;
-                }
-            }
-            !entry.is_empty()
-        });
+        Self::prune_expired_identities(resources, now);
     }
 
     fn resolved_identities_with(
@@ -256,48 +261,6 @@ impl MacOsAdapter {
             .collect()
     }
 
-    fn app_identity_with(
-        &self,
-        pid: i32,
-        now: Instant,
-        fetch_small: impl FnOnce(&[i32]) -> Vec<(i32, AppIdentity)>,
-        fetch_all: impl FnOnce() -> HashMap<i32, AppIdentity>,
-    ) -> AppIdentity {
-        let mut resources = self.pid_resources.borrow_mut();
-        if let Some(cached) = resources
-            .get(&pid)
-            .and_then(|entry| entry.identity.as_ref())
-            .filter(|cached| cached.is_fresh(now))
-        {
-            return cached.identity.clone();
-        }
-        Self::resolve_missing_identities_with(
-            &mut resources,
-            std::slice::from_ref(&pid),
-            now,
-            fetch_small,
-            fetch_all,
-        );
-        resources
-            .get(&pid)
-            .and_then(|entry| entry.identity.as_ref())
-            .map(|cached| cached.identity.clone())
-            .unwrap_or_default()
-    }
-
-    fn resolved_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
-        self.resolved_identities_with(
-            pids,
-            Instant::now(),
-            ns_workspace::app_identities_for_pids,
-            ns_workspace::running_app_identities,
-        )
-    }
-
-    fn cache_get_element(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
-        self.observation.cached_element(window_id)
-    }
-
     fn windows_for_pid_memoized(&self, pid: i32) -> Option<Vec<(CFRef<AXUIElementRef>, WindowId)>> {
         let app = self.app_element_for(pid)?;
         unsafe { ax_element::windows_for_app_element(app.ptr()) }
@@ -311,89 +274,48 @@ impl MacOsAdapter {
         unsafe { ax_element::windows_for_app_element_raw(app.ptr()) }
     }
 
-    /// Search for a fresh AXUIElementRef for `window_id` by re-querying the app.
-    /// Returns the owned fresh element (`CFRef`, +1); every non-matching and
-    /// duplicate-matching candidate it drops itself — the duplicate-window-id
-    /// overwrite that used to leak one ref is fixed by construction.
+    /// Re-query `pid` for a fresh `AXUIElementRef` matching `window_id`.
     fn refresh_element(&self, window_id: WindowId, pid: i32) -> Option<CFRef<AXUIElementRef>> {
-        let windows = self.windows_for_pid_memoized_raw(pid);
-        // No answer is the same as no match: the caller's stale-ref
-        // handling owns what happens next.
-        let mut result = None;
-        for (elem, wid) in windows.unwrap_or_default() {
-            if wid == window_id {
-                // Reassignment drops any earlier duplicate match — and the
-                // reassignment itself is released by the next one.
-                result = Some(elem);
-            }
-            // Non-matches fall out of scope here: dropped, released.
-        }
+        let result = self
+            .windows_for_pid_memoized_raw(pid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(elem, wid)| (wid == window_id).then_some(elem))
+            .last();
         if let Some(ref elem) = result {
             unsafe { ax_element::apply_messaging_timeout(elem.ptr()) };
         }
         result
     }
 
-    /// Resolve `window_id` to a live owned `(element, pid)`: cache hit, else
-    /// a full discover scan. One definition for every path that touches an
-    /// element (tile, hide, focus) — no caller re-implements cache-then-discover.
     fn resolve_element(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
-        match self.cache_get_element(window_id) {
-            Some(v) => Some(v),
-            None => self.discover_window(window_id),
-        }
+        self.observation
+            .cached_element(window_id)
+            .or_else(|| self.discover_window(window_id))
     }
 
-    /// Re-resolve after a stale-element failure: re-poll the owning app,
-    /// replace the cached element + re-enroll all 4 notifications on hit,
-    /// retire the window on miss. Returns the fresh element for one retry.
+    /// Re-poll `pid` after a stale-element error, replacing the cached element
+    /// and re-enrolling notifications on hit or retiring the window on miss.
     fn refresh_after_stale(&self, window_id: WindowId, pid: i32) -> Option<CFRef<AXUIElementRef>> {
         if let Some(new_elem) = self.refresh_element(window_id, pid) {
-            // First-classification-wins (ADR-0003): `replace_window_element`
-            // keeps the cached class when present and calls the closure only
-            // if absent, then clears old dedupe records and enrolls all 4
-            // notifications on the fresh element.
+            // First-classification-wins (ADR-0003): keeps the cached class if
+            // present and only classifies when absent.
             self.observation
-                .replace_window_element(window_id, pid, new_elem.clone(), || {
-                    let classified = unsafe { ax_element::classify(new_elem.ptr()) };
-                    if !classified.is_manageable() {
-                        return classified;
-                    }
-                    WindowClass::apply_level_gate(
-                        classified,
-                        cg_window_level::window_level(window_id),
-                    )
+                .replace_window_element(window_id, pid, new_elem.clone(), || unsafe {
+                    ax_element::classify_with_level_gate(new_elem.ptr(), window_id)
                 });
             return Some(new_elem);
         }
-        self.evict_element(window_id);
+        self.observation.retire_window(window_id);
         None
     }
 
-    /// Retire a dead window from cache and registration dedupe without
-    /// issuing `AXObserverRemoveNotification` (ADR-0010). One eviction rule
-    /// for every path — tile, hide, close, and `forget_window`.
-    fn evict_element(&self, window_id: WindowId) {
-        self.observation.retire_window(window_id);
-    }
-
     /// Position-only write with stale-element refresh. Hide never resizes:
-    /// moving offscreen is sufficient and avoids the Firefox reflow storm
-    /// (plus the 3x verify loop in `set_window_rect`). Resolution, refresh,
-    /// and eviction all run through the shared funnel — only the attempt op
-    /// is position-only.
+    /// moving offscreen avoids Firefox reflow storms and the 3x verify loop.
     fn set_position_refreshed(&self, window_id: WindowId, x: f64, y: f64) -> Result<(), String> {
-        let (element, pid) = match self.resolve_element(window_id) {
-            Some(v) => v,
-            None => {
-                return Err(format!(
-                    "element not found in cache for window {}",
-                    window_id
-                ));
-            }
-        };
-        // Hiding animates under enhanced UI just like tiling does; see
-        // `set_window_rect`.
+        let (element, pid) = self
+            .resolve_element(window_id)
+            .ok_or_else(|| format!("element not found in cache for window {}", window_id))?;
         let _enhanced_ui = self.enhanced_ui_guard(pid);
         match unsafe { ax_element::set_window_position_raw(element.ptr(), x, y) } {
             Ok(()) => Ok(()),
@@ -410,45 +332,22 @@ impl MacOsAdapter {
         }
     }
 
-    /// Fallback scan: try to discover `window_id` by polling every running app.
-    /// Used when the cache has no entry (e.g., window created before daemon start
-    /// but poll missed, or cache was evicted on stale element). Returns the owned
-    /// element and its pid, and caches it.
+    /// Fallback scan across running apps when `window_id` is absent from cache.
     fn discover_window(&self, window_id: WindowId) -> Option<(CFRef<AXUIElementRef>, i32)> {
         for pid in ns_workspace::running_app_pids() {
-            let windows = self.windows_for_pid_memoized_raw(pid);
-            let mut found: Option<CFRef<AXUIElementRef>> = None;
-            for (elem, wid) in windows.unwrap_or_default() {
-                if wid == window_id {
-                    found = Some(elem);
-                }
-                // Non-matches drop in scope — released, no manual loop.
-            }
-            if let Some(elem) = found {
-                log::debug!("discover_window hit {} pid {}", window_id, pid);
-                unsafe { ax_element::apply_messaging_timeout(elem.ptr()) };
-                // Discovery saw the window but not its class; preserve any
-                // cached class (first-classification-wins) or classify through
-                // the ADR-0002 level gate, then cache + enroll all 4
-                // notifications immediately via `observe_window`.
-                let class = self
-                    .observation
-                    .cached_class_for_pid(window_id, pid)
-                    .unwrap_or_else(|| {
-                        let classified = unsafe { ax_element::classify(elem.ptr()) };
-                        if classified.is_manageable() {
-                            WindowClass::apply_level_gate(
-                                classified,
-                                cg_window_level::window_level(window_id),
-                            )
-                        } else {
-                            classified
-                        }
-                    });
-                self.observation
-                    .observe_window(window_id, elem.clone(), pid, class);
-                return Some((elem, pid));
-            }
+            let Some(elem) = self.refresh_element(window_id, pid) else {
+                continue;
+            };
+            log::debug!("discover_window hit {} pid {}", window_id, pid);
+            let class = self
+                .observation
+                .cached_class_for_pid(window_id, pid)
+                .unwrap_or_else(|| unsafe {
+                    ax_element::classify_with_level_gate(elem.ptr(), window_id)
+                });
+            self.observation
+                .observe_window(window_id, elem.clone(), pid, class);
+            return Some((elem, pid));
         }
         None
     }
@@ -464,12 +363,10 @@ struct MacOsWriteBackend<'a> {
 impl WindowWriteBackend for MacOsWriteBackend<'_> {
     fn set_position(&mut self, x: f64, y: f64) -> Result<(), String> {
         unsafe { ax_element::set_window_position_raw(self.element.ptr(), x, y) }
-            .map_err(|e| e.to_string())
     }
 
     fn set_size(&mut self, width: f64, height: f64) -> Result<(), String> {
         unsafe { ax_element::set_window_size_raw(self.element.ptr(), width, height) }
-            .map_err(|e| e.to_string())
     }
 
     fn ax_rect(&self) -> Option<Rect> {
@@ -509,40 +406,29 @@ impl WindowWriteBackend for MacOsWriteBackend<'_> {
     }
 
     fn log_refresh_miss(&self, target: Rect) {
-        if log::log_enabled!(log::Level::Debug) {
-            let listed = self.adapter.windows_for_pid_memoized_raw(self.pid);
-            let ids: Vec<WindowId> = listed
-                .unwrap_or_default()
-                .iter()
-                .map(|(_, wid)| *wid)
-                .collect();
-            let app_name = self.adapter.app_identity(self.pid).name;
-            log::debug!(
-                "write_diag win={} outcome=Gone target={:?}\n  refresh_element found no match\n  app: {:?} pid {}\n  app still lists {} window(s): {:?}",
-                self.window_id,
-                target,
-                app_name,
-                self.pid,
-                ids.len(),
-                ids,
-            );
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
         }
-        self.adapter.evict_element(self.window_id);
+        let listed = self.adapter.windows_for_pid_memoized_raw(self.pid);
+        let ids: Vec<WindowId> = listed
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, wid)| *wid)
+            .collect();
+        let app_name = self.adapter.app_identity(self.pid).name;
+        log::debug!(
+            "write_diag win={} outcome=Gone target={:?}\n  refresh_element found no match\n  app: {:?} pid {}\n  app still lists {} window(s): {:?}",
+            self.window_id,
+            target,
+            app_name,
+            self.pid,
+            ids.len(),
+            ids,
+        );
     }
 }
 
-/// One line describing the element a failed write actually landed on.
-///
-/// A write that never converges has three plausible causes and the rect
-/// numbers alone cannot tell them apart: the cached element belongs to a
-/// different window than its key (aliasing), the window refuses geometry
-/// writes (fullscreen / zoomed / fixed-size / off on an inactive Space),
-/// or the app is simply too busy to service the write. This answers all
-/// three at once — `elem_wid` vs `window_id` is the aliasing check,
-/// `settable` is the refusal check, and the app name says who to blame.
-///
-/// Only called on a non-`Ok` outcome, which the pin backoff already rate
-/// limits to roughly one per window per `PIN_BACKOFF`.
+/// Log element-aliasing, settability, and window state on a failed write.
 fn log_write_diagnostics(
     adapter: &MacOsAdapter,
     window_id: WindowId,
@@ -718,6 +604,51 @@ fn resolve_uncached_class(
     WindowClass::apply_level_gate(lowered, levels_map.get(&window_id).copied())
 }
 
+fn proc_bsdinfo(pid: i32) -> Result<libc::proc_bsdinfo, Option<i32>> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read == size {
+        Ok(info)
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error())
+    }
+}
+
+fn boot_session_uuid() -> Option<&'static str> {
+    static BOOT_UUID: OnceLock<Option<String>> = OnceLock::new();
+    BOOT_UUID
+        .get_or_init(|| {
+            let mut boot = [0u8; 128];
+            let mut len = boot.len();
+            let result = unsafe {
+                libc::sysctlbyname(
+                    c"kern.bootsessionuuid".as_ptr(),
+                    boot.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if result != 0 || len == 0 || len > boot.len() {
+                return None;
+            }
+            let uuid = std::str::from_utf8(&boot[..len])
+                .ok()?
+                .trim_end_matches('\0');
+            (!uuid.is_empty()).then(|| uuid.to_owned())
+        })
+        .as_deref()
+}
+
 impl OsAdapter for MacOsAdapter {
     fn running_app_pids(&self) -> Vec<i32> {
         ns_workspace::running_app_pids()
@@ -727,22 +658,12 @@ impl OsAdapter for MacOsAdapter {
         if pid <= 0 {
             return false;
         }
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        if read == size {
-            return info.pbi_status != libc::SZOMB;
+        match proc_bsdinfo(pid) {
+            Ok(info) => info.pbi_status != libc::SZOMB,
+            // `EPERM` means the process exists under another UID (e.g. SecurityAgent).
+            Err(Some(libc::EPERM)) => true,
+            Err(_) => false,
         }
-        // `EPERM` means the process exists under another UID (e.g. SecurityAgent).
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     fn frontmost_pid(&self) -> Option<i32> {
@@ -824,14 +745,7 @@ impl OsAdapter for MacOsAdapter {
                 return WriteOutcome::Gone;
             }
         };
-        // Suspend `AXEnhancedUserInterface` for the duration of the write.
-        // With it on, Chromium- and Gecko-based apps animate every AX frame
-        // change, so a workspace switch visibly crawls the window into place
-        // — and the writer's readback lands mid-animation, reads as drift,
-        // and re-writes, restarting the animation. yabai, Rectangle and
-        // Amethyst all toggle it off around frame writes for this reason.
-        // Restored on drop, since assistive tech (VoiceOver) relies on it.
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let enhanced_ui = self.enhanced_ui_guard(pid);
         let mut backend = MacOsWriteBackend {
             adapter: self,
@@ -887,7 +801,7 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn window_rect(&self, window_id: WindowId) -> Option<Rect> {
-        let (element, _) = self.cache_get_element(window_id)?;
+        let (element, _) = self.observation.cached_element(window_id)?;
         unsafe { ax_element::get_window_rect(element.ptr()) }
     }
 
@@ -896,65 +810,39 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn window_title(&self, window_id: WindowId) -> Option<String> {
-        let (element, _) = self.cache_get_element(window_id)?;
+        let (element, _) = self.observation.cached_element(window_id)?;
         unsafe { ax_element::string_attribute(element.ptr(), kAXTitleAttribute) }
     }
 
-    fn window_identity(&self, window_id: WindowId) -> Option<crate::adapter::LiveWindowIdentity> {
-        let (element, pid) = self.cache_get_element(window_id)?;
-        // AXIdentifier is optional. Refuse generic/repeated identifiers rather
-        // than letting two windows in one app inherit each other's homes.
+    fn window_identity(&self, window_id: WindowId) -> Option<LiveWindowIdentity> {
+        let (element, pid) = self.observation.cached_element(window_id)?;
+        // Refuse empty or duplicate AXIdentifiers so two windows in one app
+        // never inherit each other's homes.
         let identifier = unsafe { ax_element::string_attribute(element.ptr(), "AXIdentifier") }?;
         if identifier.trim().is_empty() {
             return None;
         }
         let windows = self.windows_for_pid_memoized(pid)?;
-        let matching: Vec<_> = windows
-            .iter()
-            .filter(|(window, _)| unsafe {
-                ax_element::string_attribute(window.ptr(), "AXIdentifier").as_ref()
-                    == Some(&identifier)
-            })
-            .collect();
-        if matching.len() != 1 || matching[0].1 != window_id {
+        let mut matched_id = None;
+        for (window, wid) in &windows {
+            if unsafe { ax_element::string_attribute(window.ptr(), "AXIdentifier") }.as_deref()
+                == Some(identifier.as_str())
+            {
+                if matched_id.is_some() {
+                    return None;
+                }
+                matched_id = Some(*wid);
+            }
+        }
+        if matched_id != Some(window_id) {
             return None;
         }
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of_val(&info) as i32;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut _ as *mut c_void,
-                size,
-            )
-        };
-        if read != size || info.pbi_pid != pid as u32 {
+        let info = proc_bsdinfo(pid).ok()?;
+        if info.pbi_pid != pid as u32 {
             return None;
         }
-        let mut boot = [0u8; 128];
-        let mut len = boot.len();
-        let result = unsafe {
-            libc::sysctlbyname(
-                c"kern.bootsessionuuid".as_ptr(),
-                boot.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if result != 0 || len == 0 || len > boot.len() {
-            return None;
-        }
-        let boot = std::str::from_utf8(&boot[..len])
-            .ok()?
-            .trim_end_matches('\0')
-            .to_owned();
-        if boot.is_empty() {
-            return None;
-        }
-        Some(crate::adapter::LiveWindowIdentity {
+        let boot = boot_session_uuid()?.to_owned();
+        Some(LiveWindowIdentity {
             boot,
             process_start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
             pid,
@@ -964,7 +852,7 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn raise_window(&self, window_id: WindowId) {
-        if let Some((element, _pid)) = self.cache_get_element(window_id) {
+        if let Some((element, _pid)) = self.observation.cached_element(window_id) {
             unsafe { ax_element::raise_window(element.ptr()) };
         }
     }
@@ -987,17 +875,13 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn close_window(&self, window_id: WindowId) {
-        if let Some((element, _pid)) = self.cache_get_element(window_id) {
+        if let Some((element, _pid)) = self.observation.cached_element(window_id) {
             unsafe { ax_element::close_window(element.ptr()) };
-            // Remove from cache regardless — the element is no longer valid
-            self.evict_element(window_id);
+            self.observation.retire_window(window_id);
         }
     }
 
-    fn hide_windows(&self, placements: &std::collections::HashMap<WindowId, HidePlacement>) {
-        // Position-only, always: hiding moves the window offscreen, size is
-        // irrelevant. Any size write triggers Firefox reflow (and the 3x
-        // verify loop in `set_window_rect`), so hide never resizes.
+    fn hide_windows(&self, placements: &HashMap<WindowId, HidePlacement>) {
         for (&wid, placement) in placements {
             let rect = placement.rect();
             if let Err(e) = self.set_position_refreshed(wid, rect.x, rect.y) {
@@ -1013,18 +897,13 @@ impl OsAdapter for MacOsAdapter {
 
     fn windows_are_hidden(&self, window_ids: &[WindowId]) -> HashMap<WindowId, bool> {
         let mut result: HashMap<WindowId, bool> = HashMap::with_capacity(window_ids.len());
-        // Windows whose own attributes say visible, keyed by pid, awaiting
-        // the app-hidden verdict.
         let mut app_check: HashMap<i32, Vec<WindowId>> = HashMap::new();
         for &window_id in window_ids {
-            let Some((element, pid)) = self.cache_get_element(window_id) else {
-                // Same answer the per-window probe gave: no element, no
-                // hidden verdict.
+            let Some((element, pid)) = self.observation.cached_element(window_id) else {
                 result.insert(window_id, false);
                 continue;
             };
             unsafe {
-                // Per-window state: minimized to the Dock or hidden in place.
                 if ax_element::bool_attribute(element.ptr(), kAXMinimizedAttribute)
                     || ax_element::bool_attribute(element.ptr(), kAXHiddenAttribute)
                 {
@@ -1034,9 +913,7 @@ impl OsAdapter for MacOsAdapter {
             }
             app_check.entry(pid).or_default().push(window_id);
         }
-        // The whole app hidden (Cmd-H) hides every window too — one app
-        // element and one `kAXHidden` read per pid covers all of them.
-        // An app element that would not build reads as not hidden.
+        // App-level Cmd-H hides every window; read kAXHidden once per pid.
         for (pid, ids) in app_check {
             let app_hidden = self.app_element_for(pid).is_some_and(|app| unsafe {
                 ax_element::bool_attribute(app.ptr(), kAXHiddenAttribute)
@@ -1049,26 +926,19 @@ impl OsAdapter for MacOsAdapter {
     }
 
     fn window_is_fullscreen(&self, window_id: WindowId) -> bool {
-        let Some((element, _pid)) = self.cache_get_element(window_id) else {
+        let Some((element, _pid)) = self.observation.cached_element(window_id) else {
             return false;
         };
         unsafe { ax_element::bool_attribute(element.ptr(), AX_FULLSCREEN_ATTRIBUTE) }
     }
 
-    /// Release every OS-side resource cached for `window_id`. The trait
-    /// doc describes the prod contract; the fake records the call so state
-    /// tests can assert every untrack path evicts exactly once.
     fn forget_window(&self, window_id: WindowId) {
-        self.evict_element(window_id);
+        self.observation.retire_window(window_id);
     }
 
-    /// Termination funnel for cached-but-untracked members of `pid`. The
-    /// per-window untrack loop in `on_app_terminated` covers store-tracked
-    /// windows; this releases what the observer cached beyond that set.
     fn forget_pid(&self, pid: i32) -> usize {
         let evicted = self.observation.retire_pid(pid);
-        // Both the app-element and identity entries die with the pid so
-        // a relaunch never observes stale entries before TTL expiry.
+        // Drop app-element and identity entries together so a relaunch never sees stale data.
         self.pid_resources.borrow_mut().remove(&pid);
         if evicted > 0 {
             log::debug!(
@@ -1080,10 +950,6 @@ impl OsAdapter for MacOsAdapter {
         evicted
     }
 
-    /// Tick-sweep cache-vs-store diff: cached elements the store no longer
-    /// tracks (excluded apps' post-bootstrap windows, missed terminations,
-    /// windows that closed between resync and untrack) are evicted here —
-    /// the funnel that gives every cached ref a release path.
     fn prune_untracked_elements(&self, is_tracked: &dyn Fn(WindowId) -> bool) -> usize {
         let evicted = self.observation.prune_untracked(is_tracked);
         if evicted > 0 {
@@ -1103,32 +969,42 @@ impl OsAdapter for MacOsAdapter {
         pids
     }
 
-    /// The memoized identity ask — one entry per pid, targeted lookup for
-    /// small miss sets and one scan + GC for larger batches.
     fn app_identities(&self, pids: &[i32]) -> HashMap<i32, AppIdentity> {
-        self.resolved_identities(pids)
-    }
-
-    fn app_identity(&self, pid: i32) -> AppIdentity {
-        self.app_identity_with(
-            pid,
+        self.resolved_identities_with(
+            pids,
             Instant::now(),
             ns_workspace::app_identities_for_pids,
             ns_workspace::running_app_identities,
         )
     }
 
+    fn app_identity(&self, pid: i32) -> AppIdentity {
+        let now = Instant::now();
+        let mut resources = self.pid_resources.borrow_mut();
+        if let Some(cached) = resources
+            .get(&pid)
+            .and_then(|entry| entry.identity.as_ref())
+            .filter(|cached| cached.is_fresh(now))
+        {
+            return cached.identity.clone();
+        }
+        for (fetched_pid, identity) in ns_workspace::app_identities_for_pids(&[pid]) {
+            resources.entry(fetched_pid).or_default().identity = Some(CachedIdentity {
+                identity,
+                cached_at: now,
+            });
+        }
+        Self::prune_expired_identities(&mut resources, now);
+        resources
+            .get(&pid)
+            .and_then(|entry| entry.identity.as_ref())
+            .map(|cached| cached.identity.clone())
+            .unwrap_or_default()
+    }
+
     fn window_class_fresh(&self, window_id: WindowId) -> Option<WindowClass> {
         let (element, _pid) = self.resolve_element(window_id)?;
-        let classified = unsafe { ax_element::classify(element.ptr()) };
-        if !classified.is_manageable() {
-            return Some(classified);
-        }
-        let gated = WindowClass::apply_level_gate(
-            classified,
-            crate::macos::cg_window_level::window_level(window_id),
-        );
-        Some(gated)
+        Some(unsafe { ax_element::classify_with_level_gate(element.ptr(), window_id) })
     }
 
     fn classify_click(&self, x: f64, y: f64) -> ClickTarget {
@@ -1159,7 +1035,7 @@ impl AdapterObserverRegistry for MacOsAdapter {
         self.observation.observed_pids()
     }
 
-    fn refresh_aged_observers(&mut self, older_than: std::time::Duration) {
+    fn refresh_aged_observers(&mut self, older_than: Duration) {
         self.refresh_aged_observers_with(|| self.observation.refresh_aged(older_than));
     }
 }

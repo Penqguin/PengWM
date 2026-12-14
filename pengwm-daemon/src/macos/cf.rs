@@ -51,45 +51,35 @@ pub trait CFPtr: Copy {
 }
 
 macro_rules! impl_cf_ptr {
-    ($ty:ty) => {
-        impl CFPtr for $ty {
-            fn as_cf_type(self) -> CFTypeRef {
-                self as CFTypeRef
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl CFPtr for $ty {
+                fn as_cf_type(self) -> CFTypeRef {
+                    self as CFTypeRef
+                }
+                fn is_null(self) -> bool {
+                    self.is_null()
+                }
             }
-            fn is_null(self) -> bool {
-                self.is_null()
-            }
-        }
+        )+
     };
 }
 
-macro_rules! impl_cf_const_ptr {
-    ($ty:ty) => {
-        impl CFPtr for $ty {
-            fn as_cf_type(self) -> CFTypeRef {
-                self as CFTypeRef
-            }
-            fn is_null(self) -> bool {
-                self.is_null()
-            }
-        }
-    };
-}
-
-impl_cf_ptr!(AXUIElementRef);
-impl_cf_ptr!(AXObserverRef);
-impl_cf_ptr!(AXValueRef);
-impl_cf_ptr!(CFRunLoopSourceRef);
-impl_cf_ptr!(CFRunLoopRef);
-impl_cf_ptr!(CFMachPortRef);
-impl_cf_ptr!(CFSocketRef);
-
-impl_cf_const_ptr!(CFArrayRef);
-impl_cf_const_ptr!(CFDictionaryRef);
-impl_cf_const_ptr!(CFNumberRef);
-impl_cf_const_ptr!(CFStringRef);
-impl_cf_const_ptr!(CFUUIDRef);
-impl_cf_const_ptr!(CFTypeRef);
+impl_cf_ptr!(
+    AXUIElementRef,
+    AXObserverRef,
+    AXValueRef,
+    CFRunLoopSourceRef,
+    CFRunLoopRef,
+    CFMachPortRef,
+    CFSocketRef,
+    CFArrayRef,
+    CFDictionaryRef,
+    CFNumberRef,
+    CFStringRef,
+    CFUUIDRef,
+    CFTypeRef,
+);
 
 /// Owns one +1 reference to a CoreFoundation object. `Drop` releases it;
 /// `Clone` takes a second reference (retain). Hand `&*`-style `cf.ptr()`
@@ -224,22 +214,8 @@ pub unsafe fn cf_string_as_utf8_or_owned<'a>(
     buf: &'a mut [u8],
     owned: &'a mut Option<String>,
 ) -> Option<&'a str> {
-    if s.is_null() {
-        return None;
-    }
-    let c_ptr = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
-    if !c_ptr.is_null() {
-        return std::ffi::CStr::from_ptr(c_ptr).to_str().ok();
-    }
-    if !buf.is_empty()
-        && CFStringGetCString(
-            s,
-            buf.as_mut_ptr().cast(),
-            buf.len() as core_foundation_sys::base::CFIndex,
-            kCFStringEncodingUTF8,
-        ) != 0
-    {
-        return std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_str().ok();
+    if let Some(borrowed) = cf_string_as_utf8(s, buf) {
+        return Some(borrowed);
     }
     *owned = cf_string_to_string(s);
     owned.as_deref()
