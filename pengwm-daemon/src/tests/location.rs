@@ -5,10 +5,7 @@ fn exe_inside_install_root_is_installed() {
     let _guard = PENGWM_HOME_LOCK.lock().unwrap();
     // Build the candidate from the same source as the check so the test
     // stays correct whether or not the root exists on this machine.
-    let bin = installed_bin_dirs()
-        .into_iter()
-        .next()
-        .expect("PENGWM_HOME/HOME always resolvable in tests");
+    let bin = installed_bin_dir().expect("PENGWM_HOME/HOME always resolvable in tests");
     let exe = bin.join("pengwm");
     assert!(path_is_installed_entry(&exe));
 }
@@ -18,7 +15,7 @@ fn lookalike_directory_is_not_installed() {
     let _guard = PENGWM_HOME_LOCK.lock().unwrap();
     // starts_with compares components, so a sibling directory whose
     // name merely shares the bin dir's name as a prefix must not pass.
-    let bin = installed_bin_dirs().into_iter().next().unwrap();
+    let bin = installed_bin_dir().unwrap();
     let exe = bin
         .with_file_name({
             let mut name = bin.file_name().unwrap().to_os_string();

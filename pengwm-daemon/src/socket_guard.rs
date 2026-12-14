@@ -20,12 +20,8 @@ use std::time::{Duration, Instant};
 /// path would flood the log.
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Bind `path` under the bind-first contract (see
-/// `ipc_server::start_ipc_server_with_path` for the full story): bind
-/// first, and only on `Address already in use` probe — a live daemon
-/// answers (we refuse to start, never stealing), a stale file left by a
-/// crashed daemon is unlinked and rebound. `server` names the caller in
-/// log lines ("IPC server", "UI push server").
+/// Bind `path` first; on `AddrInUse`, probe with a connect so a live daemon
+/// is never displaced while a stale socket file is unlinked and rebound.
 pub fn bind_first(path: &str, server: &str) -> io::Result<UnixListener> {
     match UnixListener::bind(path) {
         Ok(l) => Ok(l),
@@ -49,7 +45,7 @@ pub fn bind_first(path: &str, server: &str) -> io::Result<UnixListener> {
 
 /// What the bound path looks like compared to the identity we captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SocketHealth {
+enum SocketHealth {
     /// The path still resolves to our own socket file.
     Intact,
     /// The path is gone (rogue `rm`); our listener is on an unlinked vnode.

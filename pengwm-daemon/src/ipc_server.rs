@@ -308,11 +308,6 @@ impl Drop for IpcServerInner {
         if self.cf_mode {
             cf_driver::unregister_server(self.server_id);
         }
-        self.clients.clear();
-        #[cfg(target_os = "macos")]
-        {
-            self.listener_watch = None;
-        }
     }
 }
 
@@ -425,12 +420,7 @@ impl IpcServerInner {
 
         if oversize {
             log::warn!("IPC client {client_id} exceeded {MAX_REQUEST_BYTES} byte limit, closing");
-            let resp = serde_json::to_vec(&DaemonResponse::Error {
-                message: OVERSIZE_ERROR_MSG.into(),
-            })
-            .unwrap_or_default();
-            self.transition_to_writing(idx, resp, now);
-            self.drive_client_write(client_id, now);
+            self.send_error(idx, client_id, OVERSIZE_ERROR_MSG, now);
             return;
         }
 
@@ -445,12 +435,7 @@ impl IpcServerInner {
         let cmd: Command = match serde_json::from_slice(&buf) {
             Ok(c) => c,
             Err(e) => {
-                let resp = serde_json::to_vec(&DaemonResponse::Error {
-                    message: format!("Invalid JSON: {e}"),
-                })
-                .unwrap_or_default();
-                self.transition_to_writing(idx, resp, now);
-                self.drive_client_write(client_id, now);
+                self.send_error(idx, client_id, format!("Invalid JSON: {e}"), now);
                 return;
             }
         };
@@ -469,17 +454,32 @@ impl IpcServerInner {
                 crate::ui::wake_main_loop();
             }
             Err(mpsc::TrySendError::Full(_)) => {
-                let resp = serde_json::to_vec(&DaemonResponse::Error {
-                    message: "Daemon event queue full".into(),
-                })
-                .unwrap_or_default();
-                self.transition_to_writing(idx, resp, now);
-                self.drive_client_write(client_id, now);
+                self.send_error(idx, client_id, "Daemon event queue full", now);
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.clients.remove(idx);
             }
         }
+    }
+
+    fn send_error(&mut self, idx: usize, client_id: u64, message: impl Into<String>, now: Instant) {
+        let resp = serde_json::to_vec(&DaemonResponse::Error {
+            message: message.into(),
+        })
+        .unwrap_or_default();
+        self.transition_to_writing(idx, resp, now);
+        self.drive_client_write(client_id, now);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach_listener_watch(&mut self) {
+        self.listener_watch = cf_driver::CfSocketWatch::attach(
+            self.listener.as_raw_fd(),
+            self.server_id,
+            None,
+            core_foundation_sys::socket::kCFSocketReadCallBack
+                as core_foundation_sys::socket::CFSocketCallBackType,
+        );
     }
 
     fn transition_to_writing(&mut self, idx: usize, buf: Vec<u8>, now: Instant) {
@@ -598,13 +598,7 @@ impl IpcServerInner {
                 self.listener = fresh;
                 #[cfg(target_os = "macos")]
                 if self.cf_mode {
-                    self.listener_watch = cf_driver::CfSocketWatch::attach(
-                        self.listener.as_raw_fd(),
-                        self.server_id,
-                        None,
-                        core_foundation_sys::socket::kCFSocketReadCallBack
-                            as core_foundation_sys::socket::CFSocketCallBackType,
-                    );
+                    self.attach_listener_watch();
                 }
                 log::info!("UDS listener rebound");
             }
@@ -655,15 +649,7 @@ impl IpcServer {
         #[cfg(target_os = "macos")]
         if cf_mode {
             cf_driver::register_server(server_id, &inner);
-            let listener_fd = inner.borrow().listener.as_raw_fd();
-            let watch = cf_driver::CfSocketWatch::attach(
-                listener_fd,
-                server_id,
-                None,
-                core_foundation_sys::socket::kCFSocketReadCallBack
-                    as core_foundation_sys::socket::CFSocketCallBackType,
-            );
-            inner.borrow_mut().listener_watch = watch;
+            inner.borrow_mut().attach_listener_watch();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = cf_mode;

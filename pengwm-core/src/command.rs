@@ -65,22 +65,58 @@ pub enum Command {
 }
 
 impl Command {
-    /// Parse one action string from the shared command vocabulary (the
-    /// keybind-config surface). Every string is the kebab-case of a [`Command`]
-    /// variant plus its arguments, so the keybind surface can never drift from
-    /// the wire type it feeds: `move-window-left`, `cycle-layout`,
-    /// `workspace-3`, …
+    /// Parse one kebab-case action string from keybind config (e.g.
+    /// `move-window-left`, `cycle-layout`, `workspace-3`).
     pub fn parse_action(s: &str) -> Option<Command> {
-        for (name, action) in ACTION_TABLE {
-            if s == *name {
-                return Some(action.clone());
-            }
+        let fixed = match s {
+            "cycle-window" => Command::CycleWindow { backward: false },
+            "cycle-window-backward" => Command::CycleWindow { backward: true },
+            "split-horizontal" => Command::Split {
+                direction: SplitDirection::Horizontal,
+            },
+            "split-vertical" => Command::Split {
+                direction: SplitDirection::Vertical,
+            },
+            "close" => Command::Close,
+            "cycle-layout" => Command::CycleLayout,
+            "toggle-magnify" => Command::ToggleMagnify,
+            "toggle-popout" => Command::TogglePopout,
+            "reload-config" => Command::ReloadConfig,
+            "query-state" => Command::QueryState,
+            "quit" => Command::Quit,
+            "reveal-all" => Command::RevealAll,
+            _ => return Self::parse_parameterized_action(s),
+        };
+        Some(fixed)
+    }
+
+    fn parse_parameterized_action(s: &str) -> Option<Command> {
+        if let Some(d) = s.strip_prefix("focus-display-") {
+            return parse_direction(d).map(|direction| Command::FocusDisplay { direction });
         }
-        if let Some(n) = s.strip_prefix("workspace-") {
-            return Command::parse_id(n).map(|id| Command::Workspace { id });
+        if let Some(d) = s.strip_prefix("focus-") {
+            return parse_direction(d).map(|direction| Command::Focus { direction });
+        }
+        if let Some(d) = s.strip_prefix("move-window-to-display-") {
+            return parse_direction(d).map(|direction| Command::MoveWindowToDisplay { direction });
         }
         if let Some(n) = s.strip_prefix("move-window-to-workspace-") {
             return Command::parse_id(n).map(|id| Command::MoveWindowToWorkspace { id });
+        }
+        if let Some(d) = s.strip_prefix("move-window-") {
+            return parse_direction(d).map(|direction| Command::MoveWindow { direction });
+        }
+        if let Some(d) = s.strip_prefix("resize-pane-") {
+            return parse_direction(d).map(|direction| Command::ResizePane { direction });
+        }
+        if let Some(name) = s.strip_prefix("select-layout-") {
+            return LayoutPreset::all()
+                .into_iter()
+                .find(|p| p.name() == name)
+                .map(|preset| Command::SelectLayout { preset });
+        }
+        if let Some(n) = s.strip_prefix("workspace-") {
+            return Command::parse_id(n).map(|id| Command::Workspace { id });
         }
         if let Some(n) = s.strip_prefix("set-gap-outer-") {
             return n
@@ -120,185 +156,15 @@ impl Command {
     }
 }
 
-/// The single table of action names → [`Command`]. Keybind configs parse
-/// through this so their vocabulary is exactly the wire type's.
-const ACTION_TABLE: &[(&str, Command)] = &[
-    ("cycle-window", Command::CycleWindow { backward: false }),
-    (
-        "cycle-window-backward",
-        Command::CycleWindow { backward: true },
-    ),
-    (
-        "focus-left",
-        Command::Focus {
-            direction: Direction::Left,
-        },
-    ),
-    (
-        "focus-right",
-        Command::Focus {
-            direction: Direction::Right,
-        },
-    ),
-    (
-        "focus-up",
-        Command::Focus {
-            direction: Direction::Up,
-        },
-    ),
-    (
-        "focus-down",
-        Command::Focus {
-            direction: Direction::Down,
-        },
-    ),
-    (
-        "move-window-left",
-        Command::MoveWindow {
-            direction: Direction::Left,
-        },
-    ),
-    (
-        "move-window-right",
-        Command::MoveWindow {
-            direction: Direction::Right,
-        },
-    ),
-    (
-        "move-window-up",
-        Command::MoveWindow {
-            direction: Direction::Up,
-        },
-    ),
-    (
-        "move-window-down",
-        Command::MoveWindow {
-            direction: Direction::Down,
-        },
-    ),
-    (
-        "split-horizontal",
-        Command::Split {
-            direction: SplitDirection::Horizontal,
-        },
-    ),
-    (
-        "split-vertical",
-        Command::Split {
-            direction: SplitDirection::Vertical,
-        },
-    ),
-    ("close", Command::Close),
-    ("cycle-layout", Command::CycleLayout),
-    ("toggle-magnify", Command::ToggleMagnify),
-    ("toggle-popout", Command::TogglePopout),
-    (
-        "select-layout-even-horizontal",
-        Command::SelectLayout {
-            preset: LayoutPreset::EvenHorizontal,
-        },
-    ),
-    (
-        "select-layout-even-vertical",
-        Command::SelectLayout {
-            preset: LayoutPreset::EvenVertical,
-        },
-    ),
-    (
-        "select-layout-main-horizontal",
-        Command::SelectLayout {
-            preset: LayoutPreset::MainHorizontal,
-        },
-    ),
-    (
-        "select-layout-main-vertical",
-        Command::SelectLayout {
-            preset: LayoutPreset::MainVertical,
-        },
-    ),
-    (
-        "select-layout-tiled",
-        Command::SelectLayout {
-            preset: LayoutPreset::Tiled,
-        },
-    ),
-    (
-        "resize-pane-left",
-        Command::ResizePane {
-            direction: Direction::Left,
-        },
-    ),
-    (
-        "resize-pane-right",
-        Command::ResizePane {
-            direction: Direction::Right,
-        },
-    ),
-    (
-        "resize-pane-up",
-        Command::ResizePane {
-            direction: Direction::Up,
-        },
-    ),
-    (
-        "resize-pane-down",
-        Command::ResizePane {
-            direction: Direction::Down,
-        },
-    ),
-    ("reload-config", Command::ReloadConfig),
-    ("query-state", Command::QueryState),
-    ("quit", Command::Quit),
-    ("reveal-all", Command::RevealAll),
-    (
-        "focus-display-left",
-        Command::FocusDisplay {
-            direction: Direction::Left,
-        },
-    ),
-    (
-        "focus-display-right",
-        Command::FocusDisplay {
-            direction: Direction::Right,
-        },
-    ),
-    (
-        "focus-display-up",
-        Command::FocusDisplay {
-            direction: Direction::Up,
-        },
-    ),
-    (
-        "focus-display-down",
-        Command::FocusDisplay {
-            direction: Direction::Down,
-        },
-    ),
-    (
-        "move-window-to-display-left",
-        Command::MoveWindowToDisplay {
-            direction: Direction::Left,
-        },
-    ),
-    (
-        "move-window-to-display-right",
-        Command::MoveWindowToDisplay {
-            direction: Direction::Right,
-        },
-    ),
-    (
-        "move-window-to-display-up",
-        Command::MoveWindowToDisplay {
-            direction: Direction::Up,
-        },
-    ),
-    (
-        "move-window-to-display-down",
-        Command::MoveWindowToDisplay {
-            direction: Direction::Down,
-        },
-    ),
-];
+fn parse_direction(s: &str) -> Option<Direction> {
+    match s {
+        "left" => Some(Direction::Left),
+        "right" => Some(Direction::Right),
+        "up" => Some(Direction::Up),
+        "down" => Some(Direction::Down),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonResponse {

@@ -152,8 +152,6 @@ pub fn write_skipped_tag(tag: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// The skip rule, pure so it tests without a filesystem: a declined tag
-/// silences itself and nothing else.
 fn is_skipped(seen: &str, skipped: &Option<String>) -> bool {
     skipped.as_deref() == Some(seen)
 }

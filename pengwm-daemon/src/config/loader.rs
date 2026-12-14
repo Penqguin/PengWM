@@ -58,11 +58,7 @@ pub fn load_from(path: &Path) -> Result<(Settings, KeybindConfig), ConfigError> 
     Ok((raw.settings, keybinds_from_extra(path, &raw.extra)?))
 }
 
-/// The one keybind decode, shared by startup and reload. The strict loader
-/// used to extract ONLY a `[keybinds]` section while the startup scrape saw
-/// the whole file, so a `reload-config` silently replaced every documented
-/// top-level bind with defaults. Now both shapes are one behavior wherever
-/// the file is read.
+/// Decode top-level `key = "action"` rows and the optional `[keybinds]` table.
 fn keybinds_from_extra(
     path: &Path,
     extra: &BTreeMap<String, toml::Value>,
@@ -111,13 +107,7 @@ fn keybinds_from_extra(
         config.bindings.extend(extra_binds.bindings);
     }
 
-    // Zero decoded rows = the file never speaks a keybind — fall back to
-    // the built-in set, announced. The decode used to return an empty
-    // binding list for a present-but-keybindless file, and every chord
-    // (alt-1.., alt-h/j/k/l…) went from "matched" to pass-through with
-    // nothing explainable in the log but the missing `Keybind matched`
-    // line. A present file is not an opt-out; it just isn't opt-in
-    // either.
+    // A config file without any keybind entries falls back to the built-in set.
     if config.bindings.is_empty() {
         log::info!(
             "No keybinds defined in '{}' — using the built-in default set.",
@@ -128,18 +118,9 @@ fn keybinds_from_extra(
     Ok(config)
 }
 
-/// The startup-shape decode — the one place "I can't use the config file"
-/// becomes "built-in defaults, out loud". Historically the four startup
-/// call sites each had their own recovery policy and their own log line
-/// (one of them nearly silent), and nothing marked the decoded file as
-/// absent — the user running with `gap_outer = 5` in a file the daemon
-/// never found learned nothing. Recovery is recoverable, but never
-/// default-quiet: every fallback names the path and the docs.
-///
-/// The reload path keeps its strict sibling (`load`): there a failure
-/// keeps the previous config instead — the file the daemon is already
-/// running on is the better fall-through, and "everyone's binds vanished"
-/// beats "retry loop during an editor save".
+/// Startup config decode: logs a warning and falls back to built-in defaults
+/// on error. Reload uses strict [`load`] instead so a malformed edit keeps the
+/// currently active config.
 pub fn resolve() -> (Settings, KeybindConfig) {
     resolve_from(&config_file_path())
 }

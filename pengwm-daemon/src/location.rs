@@ -1,33 +1,15 @@
-//! One-copy policy: the daemon must run from the installed binary location.
-//!
-//! History: a dev checkout and the installed copy both ended up running —
-//! launchd kept the installed one alive while a manual run from
-//! `target/debug` lived too — and the two daemons fought over the IPC
-//! socket, each stealing it from the other so windows tiled twice. One
-//! blessed install root is now the only non-dev location; development
-//! builds must opt back in with `PENGWM_DEV=1`.
-//!
-//! The blessed root is a plain binary directory (ADR-0001, which retired
-//! the `.app` bundle): `$PENGWM_HOME/bin` with `PENGWM_HOME` defaulting to
-//! `~/.pengwm`. Homebrew Cellar pengwm paths are also blessed so a
-//! `brew install pengwm` copy satisfies the same policy without config.
-//!
-//! Refusals exit 0 so launchd's `KeepAlive` (`SuccessfulExit=false`)
-//! does not resurrect a loser that is intentionally not running.
+//! One-copy policy: the daemon must run from `$PENGWM_HOME/bin` (default
+//! `~/.pengwm/bin`) or Homebrew Cellar unless `PENGWM_DEV=1` is set.
+//! Refusals exit 0 so launchd's `KeepAlive` (`SuccessfulExit=false`) does not
+//! respawn a refused copy.
 
 use std::path::{Path, PathBuf};
 
-/// The install root now lives in core (`pengwm_core::home`) so the menubar
-/// resolves it the same way the daemon does; re-exported here for the
-/// daemon's existing callers.
 pub use pengwm_core::home::pengwm_home;
 
 /// The installed-binary directory the one-copy policy accepts.
-pub fn installed_bin_dirs() -> Vec<PathBuf> {
-    match pengwm_home() {
-        Some(home) => vec![home.join("bin")],
-        None => Vec::new(),
-    }
+pub fn installed_bin_dir() -> Option<PathBuf> {
+    pengwm_home().map(|home| home.join("bin"))
 }
 
 /// True when `path` lives in the installed bin directory or in a Homebrew
@@ -37,11 +19,11 @@ pub fn path_is_installed_entry(path: &Path) -> bool {
     // the bin dir, or brew's Cellar symlinks) still match; fall back to the
     // literal path when the root is not on disk yet.
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if installed_bin_dirs().iter().any(|bin| {
-        let bin = bin.canonicalize().unwrap_or_else(|_| bin.clone());
-        resolved.starts_with(&bin)
-    }) {
-        return true;
+    if let Some(bin) = installed_bin_dir() {
+        let bin = bin.canonicalize().unwrap_or(bin);
+        if resolved.starts_with(&bin) {
+            return true;
+        }
     }
     // Homebrew installs live in `.../Cellar/pengwm/<version>/bin/...` and
     // move with every upgrade; bless the Cellar path shape so brew users

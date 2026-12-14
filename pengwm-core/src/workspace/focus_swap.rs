@@ -1,4 +1,4 @@
-use crate::tree::{Direction, NodeData, NodeId, WindowId};
+use crate::tree::{Direction, NodeData, NodeId, SplitDirection, WindowId};
 
 use super::Workspace;
 
@@ -28,22 +28,16 @@ impl Workspace {
     }
 
     pub fn swap_windows_by_id(&mut self, dragged_id: WindowId, target_id: WindowId) -> bool {
-        let dragged_node = match self.find_window(dragged_id) {
-            Some(id) => id,
-            None => return false,
+        let Some(dragged_node) = self.find_window(dragged_id) else {
+            return false;
         };
-        let target_node = match self.find_window(target_id) {
-            Some(id) => id,
-            None => return false,
+        let Some(target_node) = self.find_window(target_id) else {
+            return false;
         };
         if dragged_node == target_node {
             return false;
         }
-        let dragged_data = self.arena.get(dragged_node).unwrap().data.clone();
-        let target_data = self.arena.get(target_node).unwrap().data.clone();
-        self.arena.get_mut(dragged_node).unwrap().data = target_data;
-        self.arena.get_mut(target_node).unwrap().data = dragged_data;
-        self.focused_node = Some(target_node);
+        self.swap_node_data(dragged_node, target_node);
         true
     }
 
@@ -51,18 +45,20 @@ impl Workspace {
         if self.focused_overlay.is_some() {
             return;
         }
-        let focused = match self.focused_node {
-            Some(id) => id,
-            None => return,
+        let Some(focused) = self.focused_node else {
+            return;
         };
-        let target = match self.find_neighbor(focused, direction) {
-            Some(id) => id,
-            None => return,
+        let Some(target) = self.find_neighbor(focused, direction) else {
+            return;
         };
-        let old_focused_data = self.arena.get(focused).unwrap().data.clone();
-        let old_target_data = self.arena.get(target).unwrap().data.clone();
-        self.arena.get_mut(focused).unwrap().data = old_target_data;
-        self.arena.get_mut(target).unwrap().data = old_focused_data;
+        self.swap_node_data(focused, target);
+    }
+
+    fn swap_node_data(&mut self, from: NodeId, target: NodeId) {
+        let from_data = self.arena.get(from).unwrap().data.clone();
+        let target_data = self.arena.get(target).unwrap().data.clone();
+        self.arena.get_mut(from).unwrap().data = target_data;
+        self.arena.get_mut(target).unwrap().data = from_data;
         self.focused_node = Some(target);
     }
 
@@ -152,22 +148,26 @@ impl Workspace {
         }
     }
 
-    fn find_neighbor(&self, from_node: NodeId, direction: Direction) -> Option<NodeId> {
-        let target_axis = direction.axis();
-        let is_forward = direction.is_forward();
-
+    pub(super) fn find_ancestor_split(
+        &self,
+        from_node: NodeId,
+        target_axis: SplitDirection,
+    ) -> Option<(NodeId, NodeId)> {
         let mut current = from_node;
-        let (split_id, branch_id) = loop {
-            let node = self.arena.get(current)?;
-            let pid = node.parent?;
+        loop {
+            let pid = self.arena.get(current)?.parent?;
             let parent = self.arena.get(pid)?;
-            if let NodeData::Split { direction: d, .. } = &parent.data {
-                if *d == target_axis {
-                    break (pid, current);
-                }
+            if matches!(&parent.data, NodeData::Split { direction, .. } if *direction == target_axis)
+            {
+                return Some((pid, current));
             }
             current = pid;
-        };
+        }
+    }
+
+    fn find_neighbor(&self, from_node: NodeId, direction: Direction) -> Option<NodeId> {
+        let is_forward = direction.is_forward();
+        let (split_id, branch_id) = self.find_ancestor_split(from_node, direction.axis())?;
 
         let split = self.arena.get(split_id)?;
         let pos = split.children.iter().position(|&c| c == branch_id)?;
@@ -181,37 +181,26 @@ impl Workspace {
             pos - 1
         };
 
-        let target_branch = split.children[target_pos];
-        Some(if is_forward {
-            self.leftmost_leaf(target_branch)
-        } else {
-            self.rightmost_leaf(target_branch)
-        })
+        Some(self.edge_leaf(split.children[target_pos], is_forward))
     }
 
     fn leftmost_leaf(&self, node_id: NodeId) -> NodeId {
-        let node = self.arena.get(node_id).unwrap();
-        match &node.data {
-            NodeData::Window { .. } => node_id,
-            NodeData::Split { .. } => {
-                if node.children.is_empty() {
-                    node_id
-                } else {
-                    self.leftmost_leaf(node.children[0])
-                }
-            }
-        }
+        self.edge_leaf(node_id, true)
     }
 
-    fn rightmost_leaf(&self, node_id: NodeId) -> NodeId {
+    fn edge_leaf(&self, node_id: NodeId, leftmost: bool) -> NodeId {
         let node = self.arena.get(node_id).unwrap();
         match &node.data {
             NodeData::Window { .. } => node_id,
             NodeData::Split { .. } => {
-                if node.children.is_empty() {
-                    node_id
+                let child = if leftmost {
+                    node.children.first()
                 } else {
-                    self.rightmost_leaf(node.children[node.children.len() - 1])
+                    node.children.last()
+                };
+                match child {
+                    Some(&c) => self.edge_leaf(c, leftmost),
+                    None => node_id,
                 }
             }
         }

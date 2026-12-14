@@ -53,8 +53,7 @@ pub struct WindowsConfig {
     #[serde(default)]
     pub fullscreen: FullscreenStrategy,
     /// Share of the usable area a popup overlay takes (0.1–1.0, clamped at
-    /// use). Workspace-bound popups — dialogs, floating panels, restricted
-    /// apps — render centered at this ratio; magnify keeps its own 0.75.
+    /// use). Applies to dialogs, floating panels, and restricted apps.
     #[serde(default = "default_popup_ratio")]
     pub popup_ratio: f64,
     /// Share of the usable area the magnified window takes (0.1–1.0,
@@ -236,112 +235,91 @@ pub enum MonitorRef {
 }
 
 pub fn default_workspaces() -> Vec<WorkspaceEntry> {
+    fn ws(name: &str, apps: &[&str]) -> WorkspaceEntry {
+        WorkspaceEntry {
+            name: name.into(),
+            apps: apps.iter().map(|&a| a.into()).collect(),
+            monitor: None,
+            autostart: Vec::new(),
+        }
+    }
+
     vec![
-        WorkspaceEntry {
-            name: "ws-1".into(),
-            apps: vec![
-                "com.apple.dt.Xcode".into(),
-                "com.googlecode.iterm2".into(),
-                "com.microsoft.VSCode".into(),
-                "com.apple.Terminal".into(),
-                "ghostty".into(),
-                "com.warp.Warp".into(),
-                "Xcode".into(),
-                "iTerm2".into(),
-                "Code".into(),
-                "Terminal".into(),
-                "Ghostty".into(),
-                "Warp".into(),
-                "kitty".into(),
-                "Alacritty".into(),
-                "zed".into(),
+        ws(
+            "ws-1",
+            &[
+                "com.apple.dt.Xcode",
+                "com.googlecode.iterm2",
+                "com.microsoft.VSCode",
+                "com.apple.Terminal",
+                "ghostty",
+                "com.warp.Warp",
+                "Xcode",
+                "iTerm2",
+                "Code",
+                "Terminal",
+                "Ghostty",
+                "Warp",
+                "kitty",
+                "Alacritty",
+                "zed",
             ],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-2".into(),
-            apps: vec![
-                "com.apple.Safari".into(),
-                "com.google.Chrome".into(),
-                "org.mozilla.firefox".into(),
-                "org.mozilla.firefoxdeveloperedition".into(),
-                "company.thebrowser.Browser".into(),
-                "com.microsoft.edgemac".into(),
-                "com.brave.Browser".into(),
-                "Safari".into(),
-                "Chrome".into(),
-                "Firefox".into(),
-                "Firefox Developer Edition".into(),
-                "Arc".into(),
-                "Edge".into(),
-                "Brave".into(),
-                "Opera".into(),
+        ),
+        ws(
+            "ws-2",
+            &[
+                "com.apple.Safari",
+                "com.google.Chrome",
+                "org.mozilla.firefox",
+                "org.mozilla.firefoxdeveloperedition",
+                "company.thebrowser.Browser",
+                "com.microsoft.edgemac",
+                "com.brave.Browser",
+                "Safari",
+                "Chrome",
+                "Firefox",
+                "Firefox Developer Edition",
+                "Arc",
+                "Edge",
+                "Brave",
+                "Opera",
             ],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-3".into(),
-            apps: vec![
-                "com.apple.Notes".into(),
-                "md.obsidian".into(),
-                "com.github.notion".into(),
-                "Notes".into(),
-                "Obsidian".into(),
-                "Notion".into(),
+        ),
+        ws(
+            "ws-3",
+            &[
+                "com.apple.Notes",
+                "md.obsidian",
+                "com.github.notion",
+                "Notes",
+                "Obsidian",
+                "Notion",
             ],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-4".into(),
-            apps: vec![
-                "com.apple.Music".into(),
-                "com.spotify.client".into(),
-                "Music".into(),
-                "Spotify".into(),
+        ),
+        ws(
+            "ws-4",
+            &["com.apple.Music", "com.spotify.client", "Music", "Spotify"],
+        ),
+        ws(
+            "ws-5",
+            &[
+                "com.apple.MobileSMS",
+                "com.apple.iChat",
+                "com.tinyspeck.slackmacgap",
+                "com.hnc.Discord",
+                "com.whatsapp.WhatsApp",
+                "com.tencent.xinWeChat",
+                "Messages",
+                "Slack",
+                "Discord",
+                "WhatsApp",
+                "WeChat",
+                "Telegram",
             ],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-5".into(),
-            apps: vec![
-                "com.apple.MobileSMS".into(),
-                "com.apple.iChat".into(),
-                "com.tinyspeck.slackmacgap".into(),
-                "com.hnc.Discord".into(),
-                "com.whatsapp.WhatsApp".into(),
-                "com.tencent.xinWeChat".into(),
-                "Messages".into(),
-                "Slack".into(),
-                "Discord".into(),
-                "WhatsApp".into(),
-                "WeChat".into(),
-                "Telegram".into(),
-            ],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-6".into(),
-            apps: vec![],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-7".into(),
-            apps: vec![],
-            monitor: None,
-            autostart: vec![],
-        },
-        WorkspaceEntry {
-            name: "ws-8".into(),
-            apps: vec![],
-            monitor: None,
-            autostart: vec![],
-        },
+        ),
+        ws("ws-6", &[]),
+        ws("ws-7", &[]),
+        ws("ws-8", &[]),
     ]
 }
 

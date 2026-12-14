@@ -3,174 +3,77 @@ use pengwm_core::tree::Direction;
 use pengwm_core::workspace::LayoutPreset;
 
 use super::store::{
-    Keybind, KeybindConfig, MODIFIER_ALT, MODIFIER_CMD, MODIFIER_CTRL, MODIFIER_SHIFT,
+    Keybind, KeybindConfig, ModifierFlags, MODIFIER_ALT, MODIFIER_CMD, MODIFIER_CTRL,
+    MODIFIER_SHIFT,
 };
 
-/// The default binding table, isolated so adding a `Command` variant or
-/// preset touches only this module — never the codec or the store.
+const HJKL_KEYS: [(u16, Direction); 4] = [
+    (0x04, Direction::Left),  // H
+    (0x26, Direction::Down),  // J
+    (0x28, Direction::Up),    // K
+    (0x25, Direction::Right), // L
+];
+
+const DIGIT_KEYS: [(u16, u32); 9] = [
+    (0x12, 1),
+    (0x13, 2),
+    (0x14, 3),
+    (0x15, 4),
+    (0x17, 5),
+    (0x16, 6),
+    (0x1A, 7),
+    (0x1C, 8),
+    (0x19, 9),
+];
+
+fn push_hjkl(
+    out: &mut Vec<Keybind>,
+    modifiers: ModifierFlags,
+    make: impl Fn(Direction) -> Command,
+) {
+    for (keycode, direction) in HJKL_KEYS {
+        out.push(Keybind {
+            keycode,
+            modifiers,
+            action: make(direction),
+        });
+    }
+}
+
+fn push_digits(out: &mut Vec<Keybind>, modifiers: ModifierFlags, make: impl Fn(u32) -> Command) {
+    for (keycode, id) in DIGIT_KEYS {
+        out.push(Keybind {
+            keycode,
+            modifiers,
+            action: make(id),
+        });
+    }
+}
+
 impl Default for KeybindConfig {
     fn default() -> Self {
-        let bindings = vec![
-            // Focus movement: alt-h/j/k/l (vim-style). Arrow keys are never
-            // bound: option-arrow is macOS text-editing (word jump / line
-            // jump) and the WM must not steal it.
+        let mut bindings = Vec::with_capacity(47);
+
+        // Arrow keys are never bound: Option+Arrow is macOS text-editing navigation.
+        push_hjkl(&mut bindings, MODIFIER_ALT, |direction| Command::Focus {
+            direction,
+        });
+        push_hjkl(&mut bindings, MODIFIER_ALT | MODIFIER_SHIFT, |direction| {
+            Command::MoveWindow { direction }
+        });
+        push_digits(&mut bindings, MODIFIER_ALT, |id| Command::Workspace { id });
+        push_digits(&mut bindings, MODIFIER_ALT | MODIFIER_SHIFT, |id| {
+            Command::MoveWindowToWorkspace { id }
+        });
+
+        bindings.extend([
             Keybind {
-                keycode: 0x04,
-                modifiers: MODIFIER_ALT,
-                action: Command::Focus {
-                    direction: Direction::Left,
-                },
-            },
-            Keybind {
-                keycode: 0x26,
-                modifiers: MODIFIER_ALT,
-                action: Command::Focus {
-                    direction: Direction::Down,
-                },
-            },
-            Keybind {
-                keycode: 0x28,
-                modifiers: MODIFIER_ALT,
-                action: Command::Focus {
-                    direction: Direction::Up,
-                },
-            },
-            Keybind {
-                keycode: 0x25,
-                modifiers: MODIFIER_ALT,
-                action: Command::Focus {
-                    direction: Direction::Right,
-                },
-            },
-            // Move window: alt-shift-h/j/k/l (swap places and resize)
-            Keybind {
-                keycode: 0x04,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindow {
-                    direction: Direction::Left,
-                },
-            },
-            Keybind {
-                keycode: 0x26,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindow {
-                    direction: Direction::Down,
-                },
-            },
-            Keybind {
-                keycode: 0x28,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindow {
-                    direction: Direction::Up,
-                },
-            },
-            Keybind {
-                keycode: 0x25,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindow {
-                    direction: Direction::Right,
-                },
-            },
-            // Workspace switching: alt-1..9
-            Keybind {
-                keycode: 0x12,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 1 },
-            },
-            Keybind {
-                keycode: 0x13,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 2 },
-            },
-            Keybind {
-                keycode: 0x14,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 3 },
-            },
-            Keybind {
-                keycode: 0x15,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 4 },
-            },
-            Keybind {
-                keycode: 0x17,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 5 },
-            },
-            Keybind {
-                keycode: 0x16,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 6 },
-            },
-            Keybind {
-                keycode: 0x1A,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 7 },
-            },
-            Keybind {
-                keycode: 0x1C,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 8 },
-            },
-            Keybind {
-                keycode: 0x19,
-                modifiers: MODIFIER_ALT,
-                action: Command::Workspace { id: 9 },
-            },
-            // Move window to workspace: alt-shift-1..9
-            Keybind {
-                keycode: 0x12,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 1 },
-            },
-            Keybind {
-                keycode: 0x13,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 2 },
-            },
-            Keybind {
-                keycode: 0x14,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 3 },
-            },
-            Keybind {
-                keycode: 0x15,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 4 },
-            },
-            Keybind {
-                keycode: 0x17,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 5 },
-            },
-            Keybind {
-                keycode: 0x16,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 6 },
-            },
-            Keybind {
-                keycode: 0x1A,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 7 },
-            },
-            Keybind {
-                keycode: 0x1C,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 8 },
-            },
-            Keybind {
-                keycode: 0x19,
-                modifiers: MODIFIER_ALT | MODIFIER_SHIFT,
-                action: Command::MoveWindowToWorkspace { id: 9 },
-            },
-            // Layout: alt-t cycles presets, alt-m toggles magnify popup
-            Keybind {
-                keycode: 0x11,
+                keycode: 0x11, // T
                 modifiers: MODIFIER_ALT,
                 action: Command::CycleLayout,
             },
             Keybind {
-                keycode: 0x2E,
+                keycode: 0x2E, // M
                 modifiers: MODIFIER_ALT,
                 action: Command::ToggleMagnify,
             },
@@ -179,142 +82,34 @@ impl Default for KeybindConfig {
                 modifiers: MODIFIER_ALT,
                 action: Command::TogglePopout,
             },
-            // Not prefix+h: prefix follow-ups inherit the prefix modifiers,
-            // so `prefix, h` is focus-left.
-            // Reload config: cmd-shift-r
             Keybind {
-                keycode: 0x0F,
+                keycode: 0x0F, // R
                 modifiers: MODIFIER_CMD | MODIFIER_SHIFT,
                 action: Command::ReloadConfig,
             },
-            // Display focus: alt-ctrl-h/j/k/l (move focus between monitors;
-            // hjkl, not arrows — arrow keys are never bound)
-            Keybind {
-                keycode: 0x04,
+        ]);
+
+        push_hjkl(&mut bindings, MODIFIER_ALT | MODIFIER_CTRL, |direction| {
+            Command::FocusDisplay { direction }
+        });
+        push_hjkl(&mut bindings, MODIFIER_ALT | MODIFIER_CMD, |direction| {
+            Command::MoveWindowToDisplay { direction }
+        });
+        push_hjkl(
+            &mut bindings,
+            MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT,
+            |direction| Command::ResizePane { direction },
+        );
+
+        // Preset layouts: alt-ctrl-1..5
+        for ((keycode, _), preset) in DIGIT_KEYS.iter().zip(LayoutPreset::all()) {
+            bindings.push(Keybind {
+                keycode: *keycode,
                 modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::FocusDisplay {
-                    direction: Direction::Left,
-                },
-            },
-            Keybind {
-                keycode: 0x25,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::FocusDisplay {
-                    direction: Direction::Right,
-                },
-            },
-            Keybind {
-                keycode: 0x28,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::FocusDisplay {
-                    direction: Direction::Up,
-                },
-            },
-            Keybind {
-                keycode: 0x26,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::FocusDisplay {
-                    direction: Direction::Down,
-                },
-            },
-            // Move window to display: alt-cmd-h/j/k/l. The alt-ctrl-shift
-            // chord belongs to resize.
-            Keybind {
-                keycode: 0x04,
-                modifiers: MODIFIER_ALT | MODIFIER_CMD,
-                action: Command::MoveWindowToDisplay {
-                    direction: Direction::Left,
-                },
-            },
-            Keybind {
-                keycode: 0x25,
-                modifiers: MODIFIER_ALT | MODIFIER_CMD,
-                action: Command::MoveWindowToDisplay {
-                    direction: Direction::Right,
-                },
-            },
-            Keybind {
-                keycode: 0x28,
-                modifiers: MODIFIER_ALT | MODIFIER_CMD,
-                action: Command::MoveWindowToDisplay {
-                    direction: Direction::Up,
-                },
-            },
-            Keybind {
-                keycode: 0x26,
-                modifiers: MODIFIER_ALT | MODIFIER_CMD,
-                action: Command::MoveWindowToDisplay {
-                    direction: Direction::Down,
-                },
-            },
-            // Resize pane: alt-ctrl-shift-h/j/k/l (push divider, 5% steps).
-            // vim-style, never arrow — option-arrow must stay free for
-            // text editing.
-            Keybind {
-                keycode: 0x04,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT,
-                action: Command::ResizePane {
-                    direction: Direction::Left,
-                },
-            },
-            Keybind {
-                keycode: 0x25,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT,
-                action: Command::ResizePane {
-                    direction: Direction::Right,
-                },
-            },
-            Keybind {
-                keycode: 0x28,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT,
-                action: Command::ResizePane {
-                    direction: Direction::Up,
-                },
-            },
-            Keybind {
-                keycode: 0x26,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL | MODIFIER_SHIFT,
-                action: Command::ResizePane {
-                    direction: Direction::Down,
-                },
-            },
-            // Preset layouts: alt-ctrl-1..5 (also reachable as prefix follow-ups)
-            Keybind {
-                keycode: 0x12,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::SelectLayout {
-                    preset: LayoutPreset::EvenHorizontal,
-                },
-            },
-            Keybind {
-                keycode: 0x13,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::SelectLayout {
-                    preset: LayoutPreset::EvenVertical,
-                },
-            },
-            Keybind {
-                keycode: 0x14,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::SelectLayout {
-                    preset: LayoutPreset::MainHorizontal,
-                },
-            },
-            Keybind {
-                keycode: 0x15,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::SelectLayout {
-                    preset: LayoutPreset::MainVertical,
-                },
-            },
-            Keybind {
-                keycode: 0x17,
-                modifiers: MODIFIER_ALT | MODIFIER_CTRL,
-                action: Command::SelectLayout {
-                    preset: LayoutPreset::Tiled,
-                },
-            },
-        ];
+                action: Command::SelectLayout { preset },
+            });
+        }
+
         KeybindConfig { bindings }
     }
 }

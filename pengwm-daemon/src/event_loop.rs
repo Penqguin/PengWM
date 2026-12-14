@@ -65,7 +65,7 @@ pub enum DaemonEvent {
 pub struct EventLoop {
     rx: mpsc::Receiver<DaemonEvent>,
     state: StateManager,
-    config_watcher: Option<ConfigWatcher>,
+    config_watcher: ConfigWatcher,
     ipc: Option<IpcServer>,
     quit_flag: Option<&'static AtomicBool>,
 }
@@ -107,20 +107,7 @@ impl EventLoop {
                     crate::ui::wake_main_loop();
                 }
             })));
-        let watcher = Some(ConfigWatcher::new(crate::config::config_file_path()));
-        Self::assemble(settings, dispatcher, os, rx, tx, ui, watcher)
-    }
-
-    /// The construction both entry points share.
-    fn assemble(
-        settings: Settings,
-        dispatcher: Arc<Mutex<KeyDispatcher>>,
-        os: Box<dyn OsAdapter>,
-        rx: mpsc::Receiver<DaemonEvent>,
-        tx: mpsc::SyncSender<DaemonEvent>,
-        ui: UiHandle,
-        config_watcher: Option<ConfigWatcher>,
-    ) -> (Self, mpsc::SyncSender<DaemonEvent>) {
+        let config_watcher = ConfigWatcher::new(crate::config::config_file_path());
         // Exclude our own pid so StateManager never tries to manage, observe,
         // or tile the daemon's own transient pill `HudWindow`s.
         let excluded_pids = vec![std::process::id() as i32];
@@ -149,6 +136,16 @@ impl EventLoop {
         self.quit_flag = Some(flag);
     }
 
+    fn flush_if_shutting_down(&mut self) -> bool {
+        if !self.state.shutdown_requested() {
+            return false;
+        }
+        if let Some(ipc) = self.ipc.as_mut() {
+            ipc.tick(Instant::now());
+        }
+        true
+    }
+
     /// Drain all queued mpsc messages, run `on_tick()`, poll `ConfigWatcher`,
     /// and tick any attached `IpcServer`.
     /// Returns `false` if the channel is disconnected or a shutdown was requested.
@@ -157,29 +154,21 @@ impl EventLoop {
             match self.rx.try_recv() {
                 Ok(event) => {
                     self.dispatch(event);
-                    if self.state.shutdown_requested() {
-                        if let Some(ipc) = self.ipc.as_mut() {
-                            ipc.tick(Instant::now());
-                        }
+                    if self.flush_if_shutting_down() {
                         return false;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.state.on_tick();
-                    if self.state.shutdown_requested() {
-                        if let Some(ipc) = self.ipc.as_mut() {
-                            ipc.tick(Instant::now());
-                        }
+                    if self.flush_if_shutting_down() {
                         return false;
                     }
                     let now = Instant::now();
-                    if let Some(watcher) = self.config_watcher.as_mut() {
-                        if watcher.poll(now) {
-                            self.dispatch(DaemonEvent::Command(
-                                pengwm_core::command::Command::ReloadConfig,
-                                None,
-                            ));
-                        }
+                    if self.config_watcher.poll(now) {
+                        self.dispatch(DaemonEvent::Command(
+                            pengwm_core::command::Command::ReloadConfig,
+                            None,
+                        ));
                     }
                     if let Some(ipc) = self.ipc.as_mut() {
                         ipc.tick(now);

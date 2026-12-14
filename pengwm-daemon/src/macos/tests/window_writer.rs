@@ -325,3 +325,33 @@ fn phantom_ax_readback_refreshes_and_enforces_full_cg_tolerance_on_retry() {
         }
     );
 }
+
+#[test]
+fn final_attempt_unchanged_readback_reports_pinned_not_ok() {
+    let mut fake = FakeWriteBackend::new();
+    let t = target();
+    let first = Rect::new(150.0, 50.0, 800.0, 900.0);
+    let stuck = Rect::new(125.0, 50.0, 800.0, 900.0);
+    // Attempt 0 moves, attempt 1 moves to `stuck`, attempt 2 stays at `stuck`.
+    // Must not issue a final-attempt nudge that exits the loop as WriteOutcome::Ok.
+    fake.ax_rects.push_back(Some(first));
+    fake.ax_rects.push_back(Some(stuck));
+    fake.ax_rects.push_back(Some(stuck));
+    fake.cg_frames.push_back(None);
+    let mut backend = CellBackend::new(fake);
+
+    assert_eq!(
+        write_window_rect(&mut backend, t),
+        WriteOutcome::Pinned {
+            target: t,
+            actual: stuck,
+        }
+    );
+    assert!(
+        !backend
+            .borrow()
+            .pos_calls
+            .contains(&(stuck.x + 2.0, stuck.y + 2.0)),
+        "no pointless wedge nudge when no retry attempt remains"
+    );
+}

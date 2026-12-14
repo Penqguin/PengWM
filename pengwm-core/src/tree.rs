@@ -91,8 +91,6 @@ impl Default for Arena {
 }
 
 impl Arena {
-    /// Equal shares for `n` children — the ratio length invariant lives
-    /// beside the node type it guards.
     pub(crate) fn equal_shares(n: usize) -> Vec<f64> {
         vec![1.0 / n as f64; n]
     }
@@ -159,16 +157,7 @@ impl Arena {
         root_node
     }
 
-    // -- child-list mutation ---------------------------------------------------
-    // The interface for building trees. Children lists and split ratios are
-    // wired together here, by construction — call sites splicing `children`
-    // by hand and remembering `insert_balanced`/`rebalance_ratios` afterwards
-    // were the reason the ratio invariant drifted, whatever the drift rescue
-    // branch pretended.
-
-    /// Allocate a split with equal shares for `children`, wiring every
-    /// child's parent and the split's own parent. The one constructor for
-    /// split nodes — `ratios.len() == children.len()` holds by construction.
+    /// Allocate a split with equal shares for `children` (`ratios.len() == children.len()`).
     pub fn alloc_split(
         &mut self,
         direction: SplitDirection,
@@ -179,9 +168,6 @@ impl Arena {
             direction,
             ratios: Self::equal_shares(children.len()),
         });
-        for &child in children {
-            self.nodes.get_mut(&child).unwrap().parent = Some(id);
-        }
         self.set_children(id, children);
         if let Some(pid) = parent {
             self.nodes.get_mut(&id).unwrap().parent = Some(pid);
@@ -189,10 +175,7 @@ impl Arena {
         id
     }
 
-    /// Point `parent`'s children at `children` (each child's parent field
-    /// follows). Pure wiring — split shares are *not* touched; callers
-    /// pick their policy (`equalize` for re-equalize, slot splices for
-    /// preserve).
+    /// Point `parent`'s children at `children` and re-parent each child without touching ratios.
     pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) {
         for &child in children {
             self.nodes.get_mut(&child).unwrap().parent = Some(parent);
@@ -203,56 +186,34 @@ impl Arena {
             .children = children.to_vec();
     }
 
-    /// Re-equalize a split's shares across its children. The policy half
-    /// of `set_children` — the share-preserving operations (removals, slot
-    /// splices) never call it. Drift is repaired here too: the vector is
-    /// rebuilt, not patched, so a drifted length costs the design, and no
-    /// caller needs a rescue branch.
+    /// Re-equalize a split's shares across its children.
     pub fn equalize(&mut self, split_id: NodeId) {
-        let n = self
-            .nodes
-            .get(&split_id)
-            .map(|n| n.children.len())
-            .unwrap_or(0);
-        if n == 0 {
-            return;
-        }
         if let Some(node) = self.nodes.get_mut(&split_id) {
+            let n = node.children.len();
+            if n == 0 {
+                return;
+            }
             if let NodeData::Split { ref mut ratios, .. } = &mut node.data {
                 *ratios = Self::equal_shares(n);
             }
         }
     }
 
-    /// Append `child` under `parent` and, for a split parent, make room:
-    /// the survivors' shares scale down by one slot and the newcomer takes
-    /// an equal slice (preserves relative sizes — no re-equalize). A drifted
-    /// ratio vector is resorted to equal shares here, at the container.
+    /// Append `child` under `parent`, scaling existing split shares down to make room.
     pub fn attach(&mut self, parent: NodeId, child: NodeId) {
         self.nodes.get_mut(&child).unwrap().parent = Some(parent);
-        let (is_split, n) = match self.nodes.get(&parent) {
-            Some(node) => (
-                matches!(node.data, NodeData::Split { .. }),
-                node.children.len() + 1,
-            ),
-            None => (false, 0),
-        };
-        self.nodes.get_mut(&parent).unwrap().children.push(child);
-        if is_split {
-            if let Some(node) = self.nodes.get_mut(&parent) {
-                if let NodeData::Split { ref mut ratios, .. } = &mut node.data {
-                    if ratios.len() + 1 == n {
-                        let scale = (n - 1) as f64 / n as f64;
-                        for r in ratios.iter_mut() {
-                            *r *= scale;
-                        }
-                        ratios.push(1.0 / n as f64);
-                    } else {
-                        // Lengths drifted out of sync — restore at the
-                        // container, once, where the invariant belongs.
-                        *ratios = Self::equal_shares(n);
-                    }
+        let node = self.nodes.get_mut(&parent).unwrap();
+        node.children.push(child);
+        let n = node.children.len();
+        if let NodeData::Split { ref mut ratios, .. } = &mut node.data {
+            if ratios.len() + 1 == n {
+                let scale = (n - 1) as f64 / n as f64;
+                for r in ratios.iter_mut() {
+                    *r *= scale;
                 }
+                ratios.push(1.0 / n as f64);
+            } else {
+                *ratios = Self::equal_shares(n);
             }
         }
     }
@@ -272,32 +233,14 @@ impl Arena {
         true
     }
 
-    /// Find the node that holds `window_id`, if any. Encapsulates the scan so
-    /// `Workspace` doesn't reach into `nodes` directly.
     pub fn find_window(&self, window_id: WindowId) -> Option<NodeId> {
-        for (id, node) in &self.nodes {
-            if let NodeData::Window { window_id: wid, .. } = &node.data {
-                if *wid == window_id {
-                    return Some(*id);
-                }
-            }
-        }
-        None
+        self.windows_iter()
+            .find_map(|(wid, id)| (wid == window_id).then_some(id))
     }
 
-    /// All window ids currently in the arena.
     #[cfg(test)]
     pub fn all_windows(&self) -> Vec<WindowId> {
-        self.nodes
-            .values()
-            .filter_map(|n| {
-                if let NodeData::Window { window_id, .. } = &n.data {
-                    Some(*window_id)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.windows_iter().map(|(wid, _)| wid).collect()
     }
 
     /// Iterate over window nodes (window_id, node_id) pairs.

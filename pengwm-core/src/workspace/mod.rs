@@ -82,11 +82,7 @@ impl Workspace {
 }
 
 fn default_preset_index() -> usize {
-    // `LayoutPreset::all()` order ends with Tiled — the default arrangement.
-    LayoutPreset::all()
-        .iter()
-        .position(|p| *p == LayoutPreset::Tiled)
-        .unwrap_or(0)
+    Workspace::preset_position(LayoutPreset::Tiled)
 }
 
 /// Default share of the usable area a popup overlay takes. One definition:
@@ -105,10 +101,7 @@ fn default_magnify_ratio() -> f64 {
     MAGNIFY_RATIO_DEFAULT
 }
 
-/// Flat index of the workspace holding `window_id` as a tree member.
-/// Popups are excluded: parking and the drag hit-test both want tiles only.
-/// The one spelling of "which workspace holds this window" — the store and
-/// the drag tracker share it instead of each carrying a copy.
+/// Flat index of the workspace holding `window_id` as a tree member (excludes popups).
 pub fn position_of_window(workspaces: &[Workspace], window_id: WindowId) -> Option<usize> {
     workspaces
         .iter()

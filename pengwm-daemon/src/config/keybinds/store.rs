@@ -47,7 +47,6 @@ where
         let modifiers = parse_modifiers(modifier_str);
         let keycode = key_name_to_keycode(key_name)
             .ok_or_else(|| format!("unknown key '{key_name}' for keybind '{key_str}'"))?;
-        // Reject bindings with no modifiers and no recognized key? 0x00 already handled.
         bindings.push(Keybind {
             keycode,
             modifiers,

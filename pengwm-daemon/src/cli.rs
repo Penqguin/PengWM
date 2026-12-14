@@ -208,15 +208,6 @@ pub fn update_main(yes: bool) {
 }
 
 fn update_to_latest(yes: bool) -> Result<(), String> {
-    // The temp dir is removed on every exit path (success and failure) —
-    // update_to_latest_in owns the steps; this wrapper owns the cleanup.
-    let dir = request_temp_dir()?;
-    let result = update_to_latest_in(&dir, yes);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
-}
-
-fn update_to_latest_in(dir: &std::path::Path, yes: bool) -> Result<(), String> {
     println!("Checking for the latest PengWM release…");
     let current = env!("CARGO_PKG_VERSION");
 
@@ -236,7 +227,7 @@ fn update_to_latest_in(dir: &std::path::Path, yes: bool) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            install_release(dir, &latest)
+            install_release(&latest)
         }
     }
 }
@@ -264,7 +255,14 @@ fn accepts(line: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn install_release(dir: &std::path::Path, tag: &str) -> Result<(), String> {
+fn install_release(tag: &str) -> Result<(), String> {
+    let dir = request_temp_dir()?;
+    let result = install_release_in(&dir, tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn install_release_in(dir: &std::path::Path, tag: &str) -> Result<(), String> {
     let script_path = dir.join("install.sh");
 
     println!("Downloading the installer…");
@@ -298,7 +296,7 @@ fn install_release(dir: &std::path::Path, tag: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch `url` with the system curl (keeps the daemon dependency-free).
+/// Fetch `url` with system curl (avoids adding an HTTP client dependency).
 fn curl(url: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("/usr/bin/curl")
         .arg("-fsSL")

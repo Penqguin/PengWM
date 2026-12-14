@@ -119,7 +119,7 @@ fn attempt_ax_write(backend: &mut dyn WindowWriteBackend, rect: Rect) -> WriteOu
                 }
                 if let Some(prev) = last_actual {
                     if rects_close(prev, actual, STABLE_EPS) {
-                        if !nudged {
+                        if !nudged && attempt + 1 < ATTEMPTS {
                             // Observed on AirPlay Sidecar displays: one same-display
                             // 2px nudge unlocks cross-display geometry writes.
                             nudged = true;
@@ -138,7 +138,7 @@ fn attempt_ax_write(backend: &mut dyn WindowWriteBackend, rect: Rect) -> WriteOu
                             continue;
                         }
                         log::debug!(
-                            "set_window_rect pinned attempt {}/{} target {:?} actual {:?} (unchanged even after nudge, bailing)",
+                            "set_window_rect pinned attempt {}/{} target {:?} actual {:?} (unchanged readback)",
                             attempt + 1,
                             ATTEMPTS,
                             rect,
@@ -177,20 +177,10 @@ fn cg_ground_outcome(
     target: Rect,
     outcome: WriteOutcome,
 ) -> WriteOutcome {
-    if !matches!(
-        outcome,
-        WriteOutcome::Ok | WriteOutcome::Pinned { .. } | WriteOutcome::Drift { .. }
-    ) {
-        return outcome;
-    }
-    let Some(cg) = backend.cg_frame() else {
-        return outcome;
-    };
-    match &outcome {
-        WriteOutcome::Ok => {
-            if cg_matches_target(cg, target) {
-                outcome
-            } else {
+    match outcome {
+        WriteOutcome::Ok => match backend.cg_frame() {
+            Some(cg) if cg_matches_target(cg, target) => WriteOutcome::Ok,
+            Some(cg) => {
                 log::warn!(
                     "cg_ground: AX-claimed {:?} but CG really sits {:?} — phantom readback",
                     target,
@@ -198,15 +188,16 @@ fn cg_ground_outcome(
                 );
                 retry_after_phantom(backend, target, cg)
             }
-        }
+            None => WriteOutcome::Ok,
+        },
         WriteOutcome::Pinned { actual, .. } | WriteOutcome::Drift { actual, .. } => {
-            if cg_matches_target(cg, target) {
-                WriteOutcome::Ok
-            } else {
-                retry_after_phantom(backend, target, *actual)
+            match backend.cg_frame() {
+                Some(cg) if cg_matches_target(cg, target) => WriteOutcome::Ok,
+                Some(_) => retry_after_phantom(backend, target, actual),
+                None => outcome,
             }
         }
-        _ => outcome,
+        other => other,
     }
 }
 

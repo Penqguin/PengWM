@@ -74,7 +74,10 @@ impl Workspace {
         self.magnified = None;
         self.preset_index = Self::preset_position(preset);
 
-        let nodes: Vec<NodeId> = order.iter().map(|&wid| self.alloc_window(wid)).collect();
+        let nodes: Vec<NodeId> = order
+            .iter()
+            .map(|&window_id| self.arena.alloc(NodeData::Window { window_id }))
+            .collect();
         let first = nodes[0];
         let root = match preset {
             LayoutPreset::EvenHorizontal => {
@@ -108,7 +111,7 @@ impl Workspace {
         self.assert_arena_reachable();
     }
 
-    fn preset_position(preset: LayoutPreset) -> usize {
+    pub(super) fn preset_position(preset: LayoutPreset) -> usize {
         LayoutPreset::all()
             .iter()
             .position(|p| *p == preset)
@@ -134,33 +137,11 @@ impl Workspace {
         if self.focused_overlay.is_some() {
             return false;
         }
-        self.adjust_ratio(direction, RESIZE_STEP)
-    }
-
-    fn adjust_ratio(&mut self, direction: Direction, delta: f64) -> bool {
-        let from = match self.focused_node {
-            Some(id) => id,
-            None => return false,
+        let Some(from) = self.focused_node else {
+            return false;
         };
-        let axis = direction.axis();
-        let forward = direction.is_forward();
-        // Nearest ancestor split on this axis + which branch we're under —
-        // the same walk `find_neighbor` uses, but we shift shares instead of
-        // moving focus.
-        let mut current = from;
-        let (split_id, branch_id) = loop {
-            let pid = match self.arena.get(current).and_then(|n| n.parent) {
-                Some(p) => p,
-                None => return false,
-            };
-            let is_target = matches!(
-                &self.arena.get(pid).map(|p| &p.data),
-                Some(NodeData::Split { direction: d, .. }) if *d == axis
-            );
-            if is_target {
-                break (pid, current);
-            }
-            current = pid;
+        let Some((split_id, branch_id)) = self.find_ancestor_split(from, direction.axis()) else {
+            return false;
         };
         let (pos, n) = match self.arena.get(split_id) {
             Some(s) => match s.children.iter().position(|&c| c == branch_id) {
@@ -175,7 +156,7 @@ impl Workspace {
         // Divider-push: move the divider on the arrow side in the arrow
         // direction. Inward presses grow the focused pane; outward presses at
         // the screen edge shrink it into the adjacent neighbor (no wrap).
-        let (grow, shrink) = if forward {
+        let (grow, shrink) = if direction.is_forward() {
             if pos + 1 < n {
                 (pos, pos + 1)
             } else {
@@ -195,7 +176,7 @@ impl Workspace {
             if avail <= 1e-9 {
                 return false;
             }
-            let step = delta.min(avail);
+            let step = RESIZE_STEP.min(avail);
             ratios[grow] += step;
             ratios[shrink] -= step;
             true
@@ -216,16 +197,14 @@ impl Workspace {
     ) -> NodeId {
         debug_assert!(!nodes.is_empty());
         if nodes.len() == 1 {
-            return nodes.into_iter().next().unwrap();
+            return nodes[0];
         }
         let stack = if nodes.len() == 2 {
             nodes[1]
         } else {
-            let rest = nodes[1..].to_vec();
-            let shares = Arena::equal_shares(rest.len());
-            self.alloc_weighted_split(stack_axis, rest, shares)
+            self.arena.alloc_split(stack_axis, None, &nodes[1..])
         };
-        self.alloc_weighted_split(main_axis, vec![nodes[0], stack], vec![main, 1.0 - main])
+        self.alloc_weighted_split(main_axis, &[nodes[0], stack], vec![main, 1.0 - main])
     }
 
     /// Grid: rows of vertical splits under a horizontal outer split.
@@ -233,45 +212,36 @@ impl Workspace {
     fn alloc_tiled(&mut self, nodes: Vec<NodeId>) -> NodeId {
         debug_assert!(!nodes.is_empty());
         if nodes.len() == 1 {
-            return nodes.into_iter().next().unwrap();
+            return nodes[0];
         }
         let cols = (nodes.len() as f64).sqrt().ceil() as usize;
         let mut rows = Vec::new();
         for chunk in nodes.chunks(cols) {
-            let chunk = chunk.to_vec();
             if chunk.len() == 1 {
                 rows.push(chunk[0]);
             } else {
                 rows.push(
                     self.arena
-                        .alloc_split(SplitDirection::Vertical, None, &chunk),
+                        .alloc_split(SplitDirection::Vertical, None, chunk),
                 );
             }
         }
         if rows.len() == 1 {
-            return rows.into_iter().next().unwrap();
+            return rows[0];
         }
         self.arena
             .alloc_split(SplitDirection::Horizontal, None, &rows)
     }
 
-    fn alloc_window(&mut self, window_id: WindowId) -> NodeId {
-        self.arena.alloc(NodeData::Window { window_id })
-    }
-
-    /// Allocate a split with caller-chosen shares (the presets carry
-    /// weighted ratios — `main-*`): wiring via the Arena, the ratio vector
-    /// verbatim. `children.len()` must equal `ratios.len()`; the container
-    /// keeps shares synced from there on.
     fn alloc_weighted_split(
         &mut self,
         direction: SplitDirection,
-        children: Vec<NodeId>,
+        children: &[NodeId],
         ratios: Vec<f64>,
     ) -> NodeId {
         debug_assert_eq!(children.len(), ratios.len());
         let id = self.arena.alloc(NodeData::Split { direction, ratios });
-        self.arena.set_children(id, &children);
+        self.arena.set_children(id, children);
         id
     }
 
@@ -282,7 +252,7 @@ impl Workspace {
         match &node.data {
             NodeData::Window { window_id, .. } => out.push(*window_id),
             NodeData::Split { .. } => {
-                for &child in &node.children.clone() {
+                for &child in &node.children {
                     self.collect_window_ids(child, out);
                 }
             }

@@ -79,21 +79,17 @@ mod macos_main {
     }
 
     /// Field order is drop order: unregister all event producers before
-    /// tearing down `event_loop` (matching `DaemonRuntime::shutdown`).
+    /// tearing down `event_loop`.
     struct ActivatedDaemon {
-        display_hotplug: macos::cg_display::DisplayHotplugGuard,
-        workspace_observer: macos::ns_workspace::WorkspaceObserverGuard,
-        click_tap: Option<macos::event_tap::ClickTap>,
-        event_tap: Option<macos::event_tap::EventTap>,
+        _display_hotplug: macos::cg_display::DisplayHotplugGuard,
+        _workspace_observer: macos::ns_workspace::WorkspaceObserverGuard,
+        _click_tap: Option<macos::event_tap::ClickTap>,
+        _event_tap: Option<macos::event_tap::EventTap>,
         event_loop: EventLoop,
     }
 
     struct DaemonRuntime {
-        event_loop: Option<EventLoop>,
-        event_tap: Option<macos::event_tap::EventTap>,
-        click_tap: Option<macos::event_tap::ClickTap>,
-        workspace_observer: Option<macos::ns_workspace::WorkspaceObserverGuard>,
-        display_hotplug: Option<macos::cg_display::DisplayHotplugGuard>,
+        activated: Option<ActivatedDaemon>,
         drain_timer: Option<Retained<NSTimer>>,
         trust_timer: Option<Retained<NSTimer>>,
         pending: Option<PendingActivation>,
@@ -111,14 +107,25 @@ mod macos_main {
                 t.invalidate();
             }
             self.pending = None;
-            self.display_hotplug = None;
-            self.workspace_observer = None;
-            self.click_tap = None;
-            self.event_tap = None;
-            self.event_loop = None;
+            self.activated = None;
             hud::stop_main_thread_drain();
             stop_ns_application(mtm);
         }
+    }
+
+    fn schedule_repeating_timer(interval_secs: f64, f: fn()) -> Retained<NSTimer> {
+        let block = RcBlock::new(move |_timer: core::ptr::NonNull<NSTimer>| f());
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(interval_secs, true, &block);
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        }
+    }
+
+    fn prompt_for_accessibility() {
+        eprintln!("PengWM needs Accessibility permissions to control windows.");
+        eprintln!("Opening System Settings…\n");
+        macos::ax_element::request_trusted_access();
     }
 
     thread_local! {
@@ -209,10 +216,10 @@ mod macos_main {
 
         Some(ActivatedDaemon {
             event_loop,
-            event_tap,
-            click_tap,
-            workspace_observer,
-            display_hotplug,
+            _event_tap: event_tap,
+            _click_tap: click_tap,
+            _workspace_observer: workspace_observer,
+            _display_hotplug: display_hotplug,
         })
     }
 
@@ -231,28 +238,17 @@ mod macos_main {
             return;
         };
 
-        rt.event_loop = Some(activated.event_loop);
-        rt.event_tap = activated.event_tap;
-        rt.click_tap = activated.click_tap;
-        rt.workspace_observer = Some(activated.workspace_observer);
-        rt.display_hotplug = Some(activated.display_hotplug);
-
-        let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
-            step_daemon_loop();
-        });
-        let timer = unsafe {
-            let timer =
-                NSTimer::timerWithTimeInterval_repeats_block(DRAIN_INTERVAL_SECS, true, &block);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-            timer
-        };
-        rt.drain_timer = Some(timer);
+        rt.activated = Some(activated);
+        rt.drain_timer = Some(schedule_repeating_timer(
+            DRAIN_INTERVAL_SECS,
+            step_daemon_loop,
+        ));
 
         eprintln!("PengWM daemon ready (pid {})", std::process::id());
         wake_main_loop();
     }
 
-    fn step_daemon_loop() {
+    fn with_active_runtime(f: impl FnOnce(&mut DaemonRuntime, MainThreadMarker)) {
         objc2::rc::autoreleasepool(|_| {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -272,44 +268,31 @@ mod macos_main {
                     rt.shutdown(mtm);
                     return;
                 }
-                if let Some(ref mut el) = rt.event_loop {
-                    if !el.drain_and_tick() {
-                        rt.shutdown(mtm);
-                    }
-                }
+                f(rt, mtm);
             });
         });
     }
 
-    fn poll_accessibility_trust() {
-        objc2::rc::autoreleasepool(|_| {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            macos::menubar::tick_update_check();
-            pengwm_daemon::child_reaper::reap_exited();
-            DAEMON_LOOP.with(|cell| {
-                let Ok(mut borrow) = cell.try_borrow_mut() else {
-                    return;
-                };
-                let Some(rt) = borrow.as_mut() else {
-                    return;
-                };
-                if rt.stopping {
-                    return;
-                }
-                if rt.quit_requested.load(Ordering::SeqCst) {
+    fn step_daemon_loop() {
+        with_active_runtime(|rt, mtm| {
+            if let Some(activated) = rt.activated.as_mut() {
+                if !activated.event_loop.drain_and_tick() {
                     rt.shutdown(mtm);
-                    return;
                 }
-                if macos::ax_element::is_process_trusted() {
-                    if let Some(t) = rt.trust_timer.take() {
-                        t.invalidate();
-                    }
-                    eprintln!("\n✓ Permission granted. Starting PengWM…");
-                    activate_into_runtime(rt);
+            }
+        });
+    }
+
+    fn poll_accessibility_trust() {
+        pengwm_daemon::child_reaper::reap_exited();
+        with_active_runtime(|rt, _mtm| {
+            if macos::ax_element::is_process_trusted() {
+                if let Some(t) = rt.trust_timer.take() {
+                    t.invalidate();
                 }
-            });
+                eprintln!("\n✓ Permission granted. Starting PengWM…");
+                activate_into_runtime(rt);
+            }
         });
     }
 
@@ -375,11 +358,7 @@ mod macos_main {
         });
 
         if !macos::ax_element::is_process_trusted() {
-            eprintln!("PengWM needs Accessibility permissions to control windows.");
-            eprintln!("Opening System Settings…\n");
-            objc2::rc::autoreleasepool(|_| {
-                macos::ax_element::request_trusted_access();
-            });
+            objc2::rc::autoreleasepool(|_| prompt_for_accessibility());
             eprintln!("Grant permission in: System Settings → Privacy & Security → Accessibility");
             eprintln!("Waiting for Accessibility permission…");
 
@@ -491,11 +470,7 @@ mod macos_main {
             );
 
             let mut rt = DaemonRuntime {
-                event_loop: None,
-                event_tap: None,
-                click_tap: None,
-                workspace_observer: None,
-                display_hotplug: None,
+                activated: None,
                 drain_timer: None,
                 trust_timer: None,
                 pending: Some(PendingActivation {
@@ -511,23 +486,11 @@ mod macos_main {
             if macos::ax_element::is_process_trusted() {
                 activate_into_runtime(&mut rt);
             } else {
-                eprintln!("PengWM needs Accessibility permissions to control windows.");
-                eprintln!("Opening System Settings…\n");
-                macos::ax_element::request_trusted_access();
-
-                let block = RcBlock::new(|_timer: core::ptr::NonNull<NSTimer>| {
-                    poll_accessibility_trust();
-                });
-                let trust_timer = unsafe {
-                    let timer = NSTimer::timerWithTimeInterval_repeats_block(
-                        TRUST_POLL_INTERVAL_SECS,
-                        true,
-                        &block,
-                    );
-                    NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-                    timer
-                };
-                rt.trust_timer = Some(trust_timer);
+                prompt_for_accessibility();
+                rt.trust_timer = Some(schedule_repeating_timer(
+                    TRUST_POLL_INTERVAL_SECS,
+                    poll_accessibility_trust,
+                ));
             }
 
             DAEMON_LOOP.with(|cell| {
@@ -602,11 +565,7 @@ fn daemon_main() {
     pengwm_daemon::startup::configure_allocator();
     init_logger();
 
-    // Single-instance guard, before everything (including the Accessibility
-    // prompt): a second daemon — opened from Spotlight, relaunched by hand,
-    // or raced by launchd — used to silently steal the IPC socket from the
-    // first and both tiled at once. Exit 0 so KeepAlive doesn't resurrect
-    // the loser (SuccessfulExit=false restarts only on nonzero).
+    // Single-instance guard: exit 0 so launchd's KeepAlive doesn't respawn the loser.
     if ipc_server::daemon_already_running() {
         eprintln!(
             "error: another pengwm daemon is already running (it answers on {}).",
@@ -616,13 +575,7 @@ fn daemon_main() {
         std::process::exit(0);
     }
 
-    // One-copy guard. See location.rs for why (two daemons — installed +
-    // dev checkout — once fought over the IPC socket). Enforced before the
-    // Accessibility check so a bare dev run fails fast and quiet.
     pengwm_daemon::location::enforce_installed_location();
-
-    // One decode for both halves; recovery policy and logging live in
-    // `config::loader::resolve` (never quietly default).
     let (settings, keybind_config) = config::loader::resolve();
     let dispatcher = Arc::new(Mutex::new(KeyDispatcher::from_settings(
         &settings,

@@ -10,9 +10,9 @@
 //! re-registers it at the next login, and a crash while the job is registered
 //! still triggers the respawn, so nothing else is lost.
 
-pub const AGENT_LABEL: &str = "com.pengwm.daemon";
+const AGENT_LABEL: &str = "com.pengwm.daemon";
 
-pub fn agent_plist_path() -> Option<std::path::PathBuf> {
+fn agent_plist_path() -> Option<std::path::PathBuf> {
     let home = std::env::var("HOME").ok()?;
     Some(
         std::path::PathBuf::from(home)
@@ -33,10 +33,12 @@ pub fn remove_agent_job() {
         // No agent installed (manual run) — nothing to deregister.
         return;
     }
-    let sh = format!("launchctl bootout gui/$(id -u)/{AGENT_LABEL} 2>/dev/null || true");
-    match crate::startup::child_command("sh")
-        .arg("-c")
-        .arg(&sh)
+    let uid = unsafe { libc::getuid() };
+    let target = format!("gui/{uid}/{AGENT_LABEL}");
+    match crate::startup::child_command("launchctl")
+        .args(["bootout", &target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
     {
         Ok(_) => log::info!("LaunchAgent job deregistered ({AGENT_LABEL}) — quit stays quit"),

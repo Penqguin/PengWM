@@ -27,10 +27,10 @@ fn popup_not_counted_against_tiles_and_membership_idempotent() {
     assert!(!ws.add_popup(100), "refuses a tiled window");
     assert_eq!(ws.window_count(), 1, "popups don't consume max_tiles");
     assert!(ws.is_popup(300));
-    assert_eq!(ws.popup_ids(), vec![300]);
+    assert_eq!(ws.popups(), &[300]);
     assert!(ws.remove_popup(300));
     assert!(!ws.remove_popup(300), "remove idempotent");
-    assert!(ws.popup_ids().is_empty());
+    assert!(ws.popups().is_empty());
 }
 
 #[test]

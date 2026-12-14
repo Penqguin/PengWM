@@ -19,17 +19,17 @@ impl Rect {
             height,
         }
     }
+
+    /// Half-open containment on the far edges (right/bottom belong to the neighbor).
+    /// Hit-testing (`window_at_point`) keeps closed edges.
+    pub fn contains_point(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
 }
 
-/// Tolerance for "already at target" comparisons: matches the 8px the
-/// daemon's misplaced sweep and drag settle use. Anything within this is
-/// "at target" everywhere in the system. Single copy — the daemon's writer,
-/// layout-write cache and reconcile all import this instead of defining
-/// their own.
+/// Tolerance for "already at target" geometry comparisons (in points).
 pub const LAYOUT_EPSILON: f64 = 8.0;
 
-/// Pure epsilon comparison for verify-and-retry. No FFI so unit-testable
-/// on any platform.
 pub fn rects_close(a: Rect, b: Rect, eps: f64) -> bool {
     (a.x - b.x).abs() <= eps
         && (a.y - b.y).abs() <= eps
@@ -37,14 +37,9 @@ pub fn rects_close(a: Rect, b: Rect, eps: f64) -> bool {
         && (a.height - b.height).abs() <= eps
 }
 
-/// Grace before a displaced rect reads as external rather than animation
-/// settling. Shared by the moved-note and the misplaced sweep — one value
-/// everywhere in the system.
+/// Grace period before a displaced rect counts as external rather than animation settling.
 pub const DISPLACE_GRACE: Duration = Duration::from_millis(500);
 
-/// Full-rect displacement check: true when `actual` disagrees with `target`
-/// anywhere beyond `LAYOUT_EPSILON`. The one predicate behind both the
-/// moved-note and the misplaced sweep.
 pub fn rects_displaced(a: Rect, b: Rect) -> bool {
     !rects_close(a, b, LAYOUT_EPSILON)
 }
@@ -123,20 +118,7 @@ pub(crate) fn inset_rect(rect: Rect, gap: f64) -> Rect {
     }
 }
 
-impl Rect {
-    /// Whether the point `(x, y)` lies inside this rect, half-open on the
-    /// far edges (right/bottom belong to the neighbor — tiling adjacency).
-    /// Hit-testing (`window_at_point`) deliberately keeps its closed edges.
-    pub fn contains_point(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
-    }
-}
-
-/// The centered tmux-popup overlay inside `usable`: `ratio` of each
-/// dimension, centered. One computation for both overlays — the magnified
-/// pin and workspace-bound popups — so gap inset and centering cannot
-/// drift between them. The caller passes the
-/// already-inset usable rect; coordinates stay local to the monitor.
+/// Centered overlay inside an already-inset `usable` rect (monitor-local coords).
 pub fn centered_overlay_rect(usable: Rect, ratio: f64) -> Rect {
     let w = usable.width * ratio;
     let h = usable.height * ratio;

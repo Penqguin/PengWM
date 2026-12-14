@@ -97,6 +97,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --version)
+      [[ $# -lt 2 ]] && { echo "error: --version requires a value"; exit 1; }
       VERSION="$2"
       shift 2
       ;;
@@ -105,6 +106,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --repo)
+      [[ $# -lt 2 ]] && { echo "error: --repo requires a value"; exit 1; }
       REPO="$2"
       shift 2
       ;;
@@ -135,25 +137,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Pick a prefix that actually works without root. `curl ... | bash` has no
-# way to elevate (no re-promptable password on a clean pipe), and a plain
-# `./install.sh` run as the user can't write /usr/local either. Fall back to
-# a user-owned prefix instead of dying at `install:` time.
-if [[ "$EXPLICIT_PREFIX" == "1" ]]; then
-  if mkdir -p "$PREFIX" 2>/dev/null && [[ -w "$PREFIX" ]]; then
-    :
-  else
+# Pick a prefix that works without root (`curl ... | bash` cannot elevate).
+ensure_writable_prefix() {
+  if [[ "$EXPLICIT_PREFIX" == "1" ]]; then
+    if mkdir -p "$PREFIX" 2>/dev/null && [[ -w "$PREFIX" ]]; then
+      return
+    fi
     echo "error: --prefix '$PREFIX' is not writable. Re-run with sudo, or pick a user-owned directory (e.g. ~/.local/bin)."
     exit 1
   fi
-else
   if ! mkdir -p "$PREFIX" 2>/dev/null || ! [[ -w "$PREFIX" ]]; then
+    local orig_prefix="$PREFIX"
     PREFIX="$HOME/.local/bin"
     mkdir -p "$PREFIX"
-    echo "warning: default prefixes are not writable; installing to '$PREFIX' instead."
+    echo "warning: '$orig_prefix' not writable; installing CLI symlink in '$PREFIX' instead."
     echo "warning: make sure it is on your PATH:  export PATH=\"$PREFIX:\$PATH\""
   fi
-fi
+}
 
 # Only meaningful when running the script from a checkout. When piped
 # (`curl ... | bash`) there is no script file on disk, so BASH_SOURCE[0] is
@@ -201,14 +201,10 @@ uninstall() {
     rmdir "$BIN_DIR" 2>/dev/null || true
   fi
   for bin in pengwm pengwm-menubar pengwm-bar; do
-    if [[ -L "$PREFIX/$bin" || -f "$PREFIX/$bin" ]]; then
-      # Only remove symlinks pointing into PengWM's install root; a plain
-      # file at $PREFIX (someone's own copy) is left alone unless it is
-      # the symlink we made.
-      if [[ -L "$PREFIX/$bin" ]]; then
-        rm -f "$PREFIX/$bin"
-        echo "Removed $PREFIX/$bin"
-      fi
+    # Only remove symlinks we created; leave any plain user file in $PREFIX alone.
+    if [[ -L "$PREFIX/$bin" ]]; then
+      rm -f "$PREFIX/$bin"
+      echo "Removed $PREFIX/$bin"
     fi
   done
   # Legacy layout leftovers.
@@ -252,7 +248,7 @@ resolve_version() {
 # an IDE from a checkout): installing over it is safe, it restarts.
 check_copies() {
   local strays=()
-  local candidate toplevel pid ppid cmd
+  local candidate pid ppid cmd
   # Old-layout bundles (retired by ADR-0001) are strays unless the script
   # is about to remove them; PENGWM_DEV=1 skips the warning for checkouts.
   for candidate in "/Applications/PengWM.app" "$HOME/Applications/PengWM.app"; do
@@ -282,10 +278,8 @@ check_copies() {
       if [[ -z "$cmd" ]]; then
         continue
       fi
-      # The daemon is a compiled binary that takes no arguments; match its
-      # path end-anchored on the command line. That accepts interpreter
-      # prefixes but not loose `pengwm focus left` invocations (they take
-      # arguments) nor any legacy `pengwm-menubar` binary.
+      # Match `pengwm` processes (bare or with args like `pengwm daemon`),
+      # excluding the install target, Homebrew Cellar, and legacy `pengwm-menubar`.
       case "$cmd" in
         "$BIN_DIR"/pengwm | "$BIN_DIR"/pengwm\ *) continue ;;
         */Cellar/pengwm/*/bin/pengwm | */Cellar/pengwm/*/bin/pengwm\ *) continue ;;
@@ -370,16 +364,7 @@ install_binaries() {
   chmod 755 "$BIN_DIR/$bin"
   echo "Installed $BIN_DIR/$bin"
 
-  if [[ ! -w "$PREFIX" ]]; then
-    if [[ "$EXPLICIT_PREFIX" == "1" ]]; then
-      echo "error: --prefix '$PREFIX' is not writable. Re-run with sudo, or pick a user-owned directory (e.g. ~/.local/bin)."
-      exit 1
-    fi
-    PREFIX="$HOME/.local/bin"
-    mkdir -p "$PREFIX"
-    echo "warning: '$PREFIX' not writable; installing CLI symlink in '$PREFIX' instead."
-    echo "warning: make sure it is on your PATH:  export PATH=\"$PREFIX:\$PATH\""
-  fi
+  ensure_writable_prefix
   ln -sf "$BIN_DIR/$bin" "$PREFIX/$bin"
   retire_legacy_menubar
   echo "CLI: $PREFIX/pengwm -> $BIN_DIR/pengwm"

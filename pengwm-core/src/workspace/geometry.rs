@@ -102,17 +102,8 @@ impl Workspace {
         self.popups.contains(&window_id)
     }
 
-    /// Borrowed slice of popup member ids. Callers exclude these from tree-only
-    /// funnels (drag hit-testing, capacity, the misplaced sweep) and raise them
-    /// on switch-back reveal.
     pub fn popups(&self) -> &[WindowId] {
         &self.popups
-    }
-
-    /// The popup member ids.
-    #[cfg(test)]
-    pub fn popup_ids(&self) -> Vec<WindowId> {
-        self.popups.clone()
     }
 
     /// Toggle magnify on the focused window: pin it as the overlay, or
@@ -146,11 +137,7 @@ impl Workspace {
         self.monitor_size = size;
     }
 
-    /// Assign a seat to a live display: the output id and its geometry in
-    /// one call. Geometry-when-reseating is the invariant the split-brain
-    /// used to break — an assignment without the refresh tiled into no-
-    /// man's land (the stale-origin bug) — so callers reseat instead of
-    /// assigning, and the pair is unrepresentable.
+    /// Assign a workspace to a live display and update its geometry together.
     pub fn reseat(&mut self, monitor_id: u32, origin: (i32, i32), size: (u32, u32)) {
         self.monitor_id = monitor_id;
         self.monitor_origin = origin;

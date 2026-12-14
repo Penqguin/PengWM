@@ -1,23 +1,9 @@
-//! The release check, asked once and answered in one shape.
-//!
-//! One module owns the whole "is there a newer PengWM release?" question —
-//! curl, tag extraction, and version comparison — so the menubar's update
-//! watcher and the CLI's `pengwm update` ask the same seam instead of each
-//! carrying a private copy (they had drifted: one required a strictly newer
-//! numeric core, the other also counted equal-core/different-tag re-releases).
-//!
-//! Comparison semantics, unified: strip a `v` prefix and any prerelease /
-//! build suffix (`-rc.1`, `+build`), then compare the remaining dotted
-//! numbers component-wise. Only a strictly newer numeric core counts — an
-//! equal-core tag (a re-published same-version release) is *not* an update,
-//! so nobody is prompted for a rebuild they cannot distinguish from what
-//! they already run.
-//!
-//! Network fetches shell out to the system curl so core stays
-//! dependency-free; failures are values (`Failed`), never panics — the
-//! callers run unattended and simply show nothing / stay put.
+//! Check GitHub for a newer PengWM release using system `curl`.
+//! Only a strictly newer numeric core counts (prerelease/build suffixes are ignored).
 
 use std::process::Command;
+
+use serde::Deserialize;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/Penqguin/PengWM/releases/latest";
 
@@ -73,32 +59,28 @@ fn fetch(mut curl: Command) -> Result<String, String> {
         .map_err(|e| format!("curl failed to start: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "curl exited {} ({}{})",
+            "curl exited {} ({})",
             output.status.code().unwrap_or(-1),
-            "",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     String::from_utf8(output.stdout).map_err(|e| format!("non-UTF-8 response: {e}"))
 }
 
-/// Pull `"tag_name":"..."` out of the releases JSON with plain string ops —
-/// the payload is a single flat object and a serde dependency here would buy
-/// nothing.
 fn parse_tag(body: &str) -> Option<String> {
-    const KEY: &str = "\"tag_name\"";
-    let rest = &body[body.find(KEY)? + KEY.len()..];
-    let rest = &rest[rest.find(':')? + 1..];
-    let rest = &rest[rest.find('"')? + 1..];
-    let tag = &rest[..rest.find('"')?];
-    (!tag.is_empty()).then(|| tag.to_string())
+    #[derive(Deserialize)]
+    struct ReleaseTag {
+        tag_name: Option<String>,
+    }
+    serde_json::from_str::<ReleaseTag>(body)
+        .ok()?
+        .tag_name
+        .filter(|tag| !tag.is_empty())
 }
 
-/// Strip a `v` prefix and any prerelease/metadata suffix (`-rc.1`, `+build`)
-/// and compare the remaining dotted numbers component-wise. Unparseable tags
-/// yield `None`, i.e. "never report an update".
 fn numeric_core(tag: &str) -> Option<Vec<u64>> {
-    let tag = tag.trim().strip_prefix('v').unwrap_or(tag.trim());
+    let trimmed = tag.trim();
+    let tag = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let core = tag.split(['-', '+']).next().unwrap_or(tag);
     let parts: Vec<u64> = core
         .split('.')
