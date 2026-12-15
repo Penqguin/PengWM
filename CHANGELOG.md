@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.29 — Prevent post-wake window position swaps (2026-12-15)
+
+- Fix windows swapping positions inside a workspace after wake by deepening `DragState` into a pointer-grounded, workspace-bound module backed by the passive `ListenOnly` `ClickTap` (`PointerDragSignal`), preventing OS/wake `WindowMoved` notifications, hidden-workspace clamps, magnified overlays, or unreadable live geometry from triggering phantom swaps or blackout snap-backs.
+- Keep 10 s `WakeState` gone grace and suppress AX-inferred retirement, hidden/fullscreen reconciliation, and fullscreen entry probes throughout the entire post-commit `Wake settle` window (anchored after synchronous observer replacement and polling complete), with deferred fullscreen probes re-checked once settle expires.
+- Avoid AX observer churn during post-wake blackout probes via non-mutating `OsAdapter::probe_ax_ready`, replacing observers once on commit before the authoritative window poll.
+- Update `GLOSSARY.md`, `CONTEXT.md`, and `docs/architecture.md` with the deepened `WakeState` and `DragState` semantics.
+
 ## v0.6.28 — Codebase cleanup and reliability fixes (2026-12-14)
 
 - Fix `window_writer` reporting `Ok` instead of `Pinned` when the final geometry write attempt leaves the window frame unchanged, and avoid nudging on the last attempt.
