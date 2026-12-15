@@ -214,6 +214,10 @@ pub trait OsAdapter: ObserverRegistry {
     fn frontmost_pid(&self) -> Option<i32>;
     /// Batched `AXWindows` poll; returns one listing per pid in order.
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)>;
+    /// Non-mutating wake readiness probe: returns true when at least one PID
+    /// answers with a non-empty manageable window listing, without mutating
+    /// observer/element caches or authoritative poll history.
+    fn probe_ax_ready(&self, pids: &[i32]) -> bool;
     fn poll_windows_for_pid(&self, pid: i32) -> WindowListing {
         self.poll_windows_for_pids(std::slice::from_ref(&pid))
             .into_iter()

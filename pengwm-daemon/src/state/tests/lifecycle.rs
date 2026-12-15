@@ -680,7 +680,11 @@ fn on_app_terminated_retires_multi_window_pid_synchronously_when_event_tx_full()
 
     // Arm active drag and LayoutWriter state for 100.
     assert!(sm.layout_writer.has_state_for_test(100));
-    sm.on_window_moved(100, Rect::new(400.0, 0.0, 500.0, 800.0));
+    let drag_now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    begin_pointer_drag(&mut sm, &handle, 100, drag_now);
+    let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&400];
+    handle.inject_rect(100, target_rect);
+    sm.on_window_moved_at(100, target_rect, drag_now);
     assert!(!sm.drag.is_idle());
 
     // Drain any existing events, then fill event_tx completely so try_send would fail.

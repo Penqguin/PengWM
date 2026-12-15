@@ -241,7 +241,7 @@ impl StateManager {
                 "display {} entered a non-first native desktop — WM idle there until it returns",
                 monitor
             );
-            self.drag.clear();
+            self.cancel_drag_for_display(monitor);
         }
         for monitor in transition.left {
             if let Some(reason) = transition.fail_open_reason {

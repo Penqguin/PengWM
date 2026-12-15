@@ -65,6 +65,7 @@ pub trait OsAdapter: ObserverRegistry {
     fn running_app_pids(&self) -> Vec<i32>;
     fn frontmost_pid(&self) -> Option<i32>;
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)>;
+    fn probe_ax_ready(&self, pids: &[i32]) -> bool;
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId>;
     fn active_displays(&self) -> Vec<DisplayInfo>;
     fn primary_display_id(&self) -> u32;
@@ -130,10 +131,11 @@ Thin coordinator split by responsibility (`state/mod.rs` construction +
 layout/hide coordination, `lifecycle.rs` window/app lifecycle, `commands.rs`
 `Command` dispatch, private `membership.rs` membership transitions and
 placement execution, private `focus.rs` focus timing and acceptance,
-`blackout.rs` private `WakeState` + blackout judgment gate + unified
-topology heal, `reconcile.rs` tick path, `layout_writer.rs` write execution
-and policy across `OsAdapter`, `space_gate.rs` private `SpaceGate`, and
-private `persistence.rs` `SessionPersistence` owning placement seatbelt,
+`drag.rs` pointer-grounded `DragState` and lock-free `PointerDragSignal`,
+`blackout.rs` private three-phase `WakeState` + recovery/judgment gates +
+unified topology heal, `reconcile.rs` tick path, `layout_writer.rs` write
+execution and policy across `OsAdapter`, `space_gate.rs` private `SpaceGate`,
+and private `persistence.rs` `SessionPersistence` owning placement seatbelt,
 session persistence, and live recovery):
 
 ```
@@ -143,11 +145,13 @@ event → StateManager → mutate Workspace → call .layout()
 
 StateManager does not know about `NodeId`, `Arena`, or monitor geometry.
 It orchestrates at the level of intents: "window created", "focus right",
-"switch workspace". Narrow supporting modules own their state:
+"switch workspace". Deep supporting modules own their state:
 `DisplaySet` (workspace ↔ output assignment + routing), `WindowStore`
-(wid↔pid↔hidden), `DragState` (drag-to-swap gesture), `LayoutWriter`
-(write/sweep execution and policy maps), `WakeState` (wake probe/settle state),
-`SpaceGate` (limbo set, deferred hides, 100 ms poll throttle), and
+(wid↔pid↔hidden), `DragState` (pointer-grounded drag-to-swap gesture +
+`PointerDragSignal` seam), `LayoutWriter` (write/sweep execution,
+`DisplacementCheck`, and policy maps), `WakeState` (three-phase
+`Normal`/`Pending`/`Settling` wake policy and deferred fullscreen probes),
+`SpaceGate` (limbo set, deferred hides, two-tier poll throttle), and
 `SessionPersistence` (placement seatbelt, live recovery, and throttled session writes).
 
 The membership module executes admission, transfer, Park/return, and removal
@@ -159,9 +163,12 @@ focus and menubar publication. Layout can still promote pending windows or
 trigger removal; no transition queue or second membership record is added.
 
 The focus module owns quiet work, switch protection, delta-gated OS focus
-reconciliation, passive click intent, and settled focus memory in private
+reconciliation, click-focus classification, and settled focus memory in private
 `FocusState` (ADR-0013). Its intent-based operations execute immediate/settled
-acceptance using one explicit instant per decision. Workspace retains its
+acceptance using one explicit instant per decision. `on_mouse_clicked_with_gen_at`
+issues a single `OsAdapter::classify_click(x, y)` hit-test and shares the
+resulting `ClickTarget` with `DragState` (`on_mouse_clicked_classified`) so
+focus and **Click intent** never duplicate WindowServer queries. Workspace retains its
 remembered window; `DisplaySet` retains focused output (`active_workspace_idx`
 uses `focused_output` directly with deterministic fallback, and `StateManager`
 carries no `frontmost_pid` field). A successful workspace selection installs
@@ -175,9 +182,37 @@ and the 2 s sweep runs the same delta-gated check; explicit empty-output and
 desktop selections snapshot OS focus as the baseline so unchanged OS focus
 elsewhere never steals focus back. Cross-workspace `Untracked`/popped-out
 overlays update `focused_output` via their containing display, and wake
-judgment retains pending quiet work while refreshing the baseline on commit.
+recovery keeps pending quiet work armed while refreshing the baseline on commit.
 See [the focus timing spec](specs/0005-focus-timing.md) and
 [the multi-display focus spec](specs/0006-workspace-command-focus.md).
+
+### 4. Drag-to-swap (`state/drag.rs`)
+
+`DragState` pairs a lock-free `PointerDragSignal` (shared as
+`Arc<PointerDragSignal>` with `ClickTap` on the main `CFRunLoop`) with private
+`PointerPress` and `ActiveDrag` state so `WindowMoved` notifications can never
+trigger synthetic tile swaps or **SnapBack** writes during wake blackouts,
+animation settling, or programmatic moves:
+
+- **Fail-closed pointer grounding:** `PointerDragSignal` defaults to
+  `tap_available = false`, enables only while `ClickTap` is registered, assigns
+  a monotonic `generation` per `LeftMouseDown`, emits `MouseDragStarted(gen)` at
+  most once per press (`Pressed -> Dragging`), and resets on `LeftMouseUp` or
+  tap disablement/drop (`MouseDragCancelled`).
+- **Move eligibility:** `on_window_moved_at` always calls
+  `LayoutWriter::note_displaced` first (preserving Space-return resync), then
+  delegates to `handle_window_moved_for_drag`, which arms only when
+  `may_judge_ax`, `DisplacementCheck::past_grace` (beyond `DISPLACE_GRACE`),
+  matching live `PointerDragSignal`, visible/non-gated/non-magnified workspace
+  membership, and positional displacement beyond `LAYOUT_EPSILON` all hold.
+- **Guarded swap and SnapBack:** `advance_drag_at` runs every tick, revalidates
+  wake judgment, workspace eligibility, live `PointerDragSignal`, and live
+  `OsAdapter::window_rect` overlap before committing a 2 s hold swap (marking
+  that press `consumed` until the next press), and runs guarded **SnapBack** on
+  the bound workspace on early release (`on_mouse_released_at`), lost release,
+  or 500 ms idle. Scoped cancellations clear drags on wake, topology heal,
+  display Space limbo, config/gap reloads, workspace layout commands, slot
+  admission, and member detachment.
 
 ## Tree
 
@@ -243,9 +278,13 @@ Desktop 2 is idle while display B on Desktop 1 stays fully managed.
 - **Deferred hides:** a hide that cannot be written is queued by window +
   workspace; the return resync drains it before re-tiling. Stale entries
   (moved/destroyed/visible workspace) are dropped.
-- **Cadence:** 100 ms tick poll, forced by
-  `NSWorkspaceActiveSpaceDidChangeNotification` and by every command.
-  Entering limbo clears drag state; leaving runs a scoped resync.
+- **Cadence:** Two-tier poll throttle — 100 ms while any display is in Space
+  limbo or within the 1 s post-`NSWorkspaceActiveSpaceDidChangeNotification`
+  settle window, and 2 s idle safety-net cadence while every display rests on
+  Desktop 1 — forced immediately by `ActiveSpaceDidChange` and by every
+  command. Entering limbo cancels drags only on the entering display
+  (`cancel_drag_for_display`, preserving drags on other first-desktop
+  displays); leaving runs a scoped resync.
 - **Judgment shields:** listing-omission untracks, misplaced sweeps and
   hidden-state reconciles skip windows homed to a gated display; their
   AX evidence is ambiguous across a Space transition.
@@ -281,9 +320,12 @@ passed through `EventLoop` into `StateManager` and `macos::event_tap`
 (`config::watcher`) polls `std::fs::metadata` stamps directly from `EventLoop::pump`
 (500ms idle cadence, 100ms settle window, zero background threads) to trigger live
 reloads. `macos::event_tap` runs both the active keydown tap (`EventTap`) and
-the separate passive `ListenOnly` left mouse-down tap (`ClickTap`) on the
-shared `CFRunLoop` (zero new threads; `ClickTap` forwards raw `(x, y)`
-coordinates with no syscalls in its callback). It delegates every keydown to `KeyDispatcher::on_keydown` (prefix
+the separate passive `ListenOnly` left mouse-down/drag/up tap (`ClickTap`) on
+the shared `CFRunLoop` (zero new threads; `ClickTap` performs no WindowServer
+or AX queries in its callback, updating the lock-free `PointerDragSignal` and
+forwarding `MouseClicked(x, y, gen)`, one-shot `MouseDragStarted(gen)`,
+`MouseReleased(gen)`, and `MouseDragCancelled` via nonblocking `try_send` +
+main-loop wake, with automatic tap re-enablement on OS timeout). It delegates every keydown to `KeyDispatcher::on_keydown` (prefix
 arming/timeout, modifier masking, `SYSTEM_SAFE_SHORTCUTS` bypass, direct
 chords, and `!Command::is_repeatable()` autorepeat swallowing). The reply slot
 is nullable — only the IPC client gets one; keybinds and the config watcher
@@ -296,20 +338,39 @@ response channel.
 `OsAdapter` using explicit `Instant` timing and caller-supplied gone grace.
 Every `set_window_rect` returns a `WriteOutcome` and `LayoutWriter` decides
 what it means: skip-if-unchanged (no redundant AX writes), read-before-write
-claiming, gone grace (250 ms normal / 10 s while wake resync is pending; any
+claiming, post-write grace inspection (`note_displaced` returns
+`DisplacementCheck { past_grace }` before invalidating `applied_rects`), gone
+grace (250 ms normal / 10 s during `Pending` and `Settling` wake phases; any
 answering readback resets the timer), and pinned-write backoff (a window whose
 readbacks stop converging, e.g. a busy Firefox, is left alone for 15s after
-3 strikes and silenced at 5 strikes until its target changes).
+3 strikes and silenced at 5 strikes until its target changes). Refused or
+drifting writes emit `LayoutEffects::probe_fullscreen`, which `StateManager`
+probes immediately in `Normal` phase or queues into `WakeState` during wake
+protection.
 
 ## Wake Resync
 
-`SystemWoke` only **arms** `WakeState` — AX answers nothing for seconds after
+`SystemWoke` immediately cancels active drags (`cancel_drag`) and **arms**
+`WakeState` into `Pending` — AX answers nothing (`NoAnswer`) for seconds after
 wake, and resyncing into the blackout would mark every live window gone.
-`on_tick` re-probes every 500ms and commits (re-attach observers, run unified
-topology heal while retaining workspace pills, batch `App identity` for new
-windows, clear `LayoutWriter`, re-tile visible workspaces) once a poll returns
-windows, or at a 20s deadline regardless, opening a 10s post-commit settle
-window for unreadable elements.
+`on_tick` probes every 500 ms via `OsAdapter::probe_ax_ready` (non-mutating
+readiness check) **before** attaching observers (`attach_observer`) or polling
+PIDs (`poll_windows_for_pids`), committing once an app answers with non-empty
+windows or at a 20 s deadline regardless (clearing `LayoutWriter`, running
+unified topology healing while retaining workspace pills, batching `App
+identity` discovery, refreshing the focus baseline, and re-tiling visible
+workspaces). Committing transitions `WakeState` into a 10 s **Wake settle**
+window (`Settling`) before returning to `Normal`:
+
+| Phase | Duration / Exit | `may_recover` | `may_judge_ax` | Gone grace | Behavior |
+|-------|-----------------|---------------|----------------|------------|----------|
+| `Normal` | Steady state | `true` | `true` | 250 ms | Full discovery, sweeps, AX judgments, drag-to-swap, immediate fullscreen probes |
+| `Pending` | 500 ms probes up to 20 s deadline | `false` | `false` | 10 s | Recovery sweeps and AX judgments sit out the **AX blackout**; drag cancelled on arm |
+| `Settling` | 10 s post-commit (`WAKE_GONE_GRACE`) | `true` | `false` | 10 s | Recovery & layout writes run; unreadable elements, hidden/fullscreen reconciles, drags, and deferred fullscreen probes wait until settle expires |
+
+Any fullscreen entry probe triggered during `Pending` or `Settling` queues in
+`WakeState` and drains in deterministic sorted `WindowId` order on the first
+tick after `Settling` ends.
 
 ## Crate Layout
 

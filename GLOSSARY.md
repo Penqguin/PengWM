@@ -22,11 +22,35 @@ comes from the design skill, not this file.
   focus actually changed (or quiet settling is armed), closing event-tap
   races and missed notifications while preserving explicit empty-output
   selections.
-- **Click intent** — A passive, listen-only left mouse-down signal
-  classified through `OsAdapter` into a window, desktop, or ignored system
-  UI hit. Eligible window and desktop clicks clear switch protection and
-  select their display; visible managed window clicks also update workspace
-  focus immediately and arm quiet settling.
+- **Click intent** — A passive, listen-only pointer signal from `ClickTap`
+  (`LeftMouseDown`, one-shot `LeftMouseDragged` transition, `LeftMouseUp`,
+  and tap-disablement cancellation) paired with a single `OsAdapter::classify_click`
+  hit-test into a window, desktop, or ignored system UI target. Distinguishes
+  a plain click from a continued pointer drag via the lock-free
+  `PointerDragSignal` generation counter: eligible window and desktop clicks
+  clear switch protection and select their display, visible managed window
+  clicks also update workspace focus immediately and arm quiet settling, and
+  only a continued non-consumed drag on that press generation can authorize
+  **Drag-to-swap**.
+- **Drag-to-swap** — User-initiated tile reordering via pointer drag: requires
+  live `PointerDragSignal` confirmation for the pressed window, a `WindowMoved`
+  displacement past `DISPLACE_GRACE` and `LAYOUT_EPSILON` on an eligible
+  visible non-magnified workspace, and a sustained 2 s overlap hold over a
+  sibling tile verified against live OS geometry before swapping and marking
+  the press generation consumed. Cancelled immediately on wake, Space limbo,
+  workspace/layout mutations, release, or tap invalidation.
+- **DragState** — The deepened `state::drag` module owning the `PointerDragSignal`
+  seam, `PointerPress` intent, and bound `ActiveDrag` timer state alongside
+  `StateManager`'s drag handlers and scoped cancellation interfaces
+  (`cancel_drag`, `cancel_drag_for_workspace`, `cancel_drag_for_display`,
+  `cancel_drag_for_window`), keeping pointer grounding and swap/SnapBack
+  guards in one module with high locality.
+- **SnapBack** — Restoring a dragged window to its bound workspace's tiled
+  geometry via `LayoutWriter` (`apply_layout_at`) when a drag releases before
+  the 2 s overlap hold, loses its `PointerDragSignal` confirmation (lost
+  `MouseReleased` or tap disablement), or settles for 500 ms with no overlap
+  target, revalidating wake judgment, visibility, Space-gate eligibility, and
+  non-magnified membership on the bound workspace rather than the focused output.
 - **Settled focus memory** — The most recent window reported by a settled
   OS focus read. It may name a window that focus acceptance rejects; it
   supplies a fallback candidate only when a later read reports no focus.
@@ -121,25 +145,40 @@ comes from the design skill, not this file.
   sweep) across the `OsAdapter` seam behind `apply` and `sweep_misplaced`,
   with explicit `Instant` timing and caller-supplied gone grace.
 - **Listing** — An app's answer to the window poll (`WindowListing` at the
-  adapter seam): `Answered` (AX gave the app's window list, possibly
-  empty — a closed-only-window app's "zero windows" verdict) or
-  `NoAnswer` (AX could not answer at all). Judgment sweeps ask
-  `WindowListing::as_answered`: an answered listing is admissible death
-  evidence **only for windows whose element no longer answers** — macOS
-  Space transitions make apps answer without their off-Space windows (live
-  tiled members included), so a live element outranks the omission; a
-  dead one (unreadable rect) is judged dead on it. `NoAnswer` is never
-  judged on.
-- **AX blackout** — The post-wake window where AX answers nothing
-  (`NoAnswer` listings, unreadable attributes). No structural judgment
-  may run during a blackout; see **Wake resync**. Distinct from an
-  answered-empty listing, which IS judgment evidence.
-- **Wake resync** — The post-sleep probe-and-commit lifecycle owned by
-  `WakeState` in `state::blackout`. `SystemWoke` arms pending state (giving
-  `LayoutWriter` patient gone grace); ticks probe AX every 500 ms until an
-  app answers or a 20 s deadline commits, then run unified topology healing
-  (preserving workspace pills and batched `App identity` discovery) and open
-  the post-commit settle window before unreadable elements count as dead.
+  `OsAdapter` seam): `Answered(Vec<WindowId>)` or `NoAnswer` (AX could not
+  answer at all). Separates **readiness evidence** from **retirement evidence**:
+  the wake probe (`probe_ax_ready`) requires at least one `Answered` listing
+  with a non-empty manageable window list before committing a **Wake resync**,
+  whereas retirement sweeps ask `WindowListing::as_answered` so an `Answered`
+  listing (even empty — a closed-only-window app's "zero windows" verdict)
+  is admissible death evidence **only for windows whose element no longer
+  answers**, while `NoAnswer` is never judged on and live elements outrank
+  off-Space omissions.
+- **AX blackout** — The post-wake `Pending` blackout window where AX answers
+  nothing (`NoAnswer` listings, unreadable attributes). Both recovery sweeps
+  and AX-dependent judgments stay suppressed while `WakeState` waits for a
+  readiness probe or the 20 s deadline; see **Wake resync** and **Wake settle**.
+  Distinct from an answered-empty listing, which IS retirement evidence in
+  normal operation.
+- **Wake resync** — The post-sleep three-phase (`Normal` → `Pending` →
+  `Settling`) lifecycle owned by `WakeState` in `state::blackout`.
+  `SystemWoke` immediately cancels any in-flight drag and arms `Pending`
+  (granting `LayoutWriter` patient **Gone grace**); ticks probe AX every
+  500 ms via `probe_ax_ready` until an app answers with windows or a 20 s
+  deadline forces commit, then re-attach observers, poll PIDs, commit into
+  **Wake settle**, run unified topology healing (retaining workspace pills
+  and batching `App identity` discovery), and re-tile visible workspaces.
+- **Wake settle** — The 10 s `Settling` phase opened when a **Wake resync**
+  commits: recovery sweeps (`may_recover`) may run on fresh listings, while
+  AX-dependent judgments (`may_judge_ax` — element-unreadable retirement,
+  hidden-state reconcile, fullscreen entry/exit probes, drag-move/tick
+  evaluation) stay suppressed and deferred fullscreen probes queue until the
+  settle window expires back to `Normal`.
+- **Gone grace** — The write-path death timer in `LayoutWriter` supplied by
+  `WakeState::gone_grace_at(now)`: `NORMAL_GONE_GRACE` (250 ms) in `Normal`
+  operation, expanding to `WAKE_GONE_GRACE` (10 s) across both `Pending`
+  (**AX blackout**) and `Settling` (**Wake settle**) phases so slow-waking
+  window elements are never untracked on transient `Gone` writes.
 - **Skip** — The persisted "Not now" verdict for one release tag, recorded
   in `$PENGWM_HOME/skip-update` and owned by `pengwm-daemon/src/update_check.rs`
   (scheduled on thread 0 every 6 hours only while `menubar.enabled = true`,

@@ -49,6 +49,7 @@ impl StateManager {
             Command::MoveWindow { direction } => self.swap_command(direction),
             Command::Split { direction } => {
                 let idx = self.active_workspace_idx();
+                self.cancel_drag_for_workspace(idx);
                 let ws = &mut self.workspaces[idx];
                 ws.apply_split_direction(direction);
                 self.apply_layout(idx);
@@ -76,6 +77,7 @@ impl StateManager {
             }
             Command::CycleLayout => {
                 let idx = self.active_workspace_idx();
+                self.cancel_drag_for_workspace(idx);
                 let ratio = self.main_ratio;
                 self.workspaces[idx].cycle_preset(ratio);
                 self.apply_layout(idx);
@@ -83,30 +85,36 @@ impl StateManager {
             Command::TogglePopout => self.toggle_popout(),
             Command::ToggleMagnify => {
                 let idx = self.active_workspace_idx();
+                self.cancel_drag_for_workspace(idx);
                 let ws = &mut self.workspaces[idx];
                 ws.toggle_magnify();
                 self.apply_layout(idx);
             }
             Command::SelectLayout { preset } => {
                 let idx = self.active_workspace_idx();
+                self.cancel_drag_for_workspace(idx);
                 let ratio = self.main_ratio;
                 self.workspaces[idx].apply_preset(preset, ratio);
                 self.apply_layout(idx);
             }
             Command::ResizePane { direction } => {
                 let idx = self.active_workspace_idx();
+                self.cancel_drag_for_workspace(idx);
                 self.workspaces[idx].resize_focused(direction);
                 self.apply_layout(idx);
             }
             Command::SetGapOuter { pixels } => {
+                self.cancel_drag();
                 self.gap_outer = pixels.max(0) as f64;
                 self.apply_layout(self.active_workspace_idx());
             }
             Command::SetGapInner { pixels } => {
+                self.cancel_drag();
                 self.gap_inner = pixels.max(0) as f64;
                 self.apply_layout(self.active_workspace_idx());
             }
             Command::ReloadConfig => {
+                self.cancel_drag();
                 self.reload_config();
             }
             Command::QueryState => {
@@ -191,6 +199,15 @@ impl StateManager {
             return;
         };
 
+        self.cancel_drag_for_workspace(current_idx);
+        self.cancel_drag_for_workspace(dec.show);
+        if let Some(idx) = dec.hide {
+            self.cancel_drag_for_workspace(idx);
+        }
+        if let Some(idx) = dec.relayout {
+            self.cancel_drag_for_workspace(idx);
+        }
+
         let previous_window = self.workspaces[current_idx]
             .focused_window_id()
             .or_else(|| self.observed_os_window());
@@ -210,22 +227,22 @@ impl StateManager {
                     .is_some_and(|p| p.kind == pengwm_core::workspace::PendingKind::Traveling)
             });
 
-        self.carry_overflow(current_idx, dec.show);
+        self.carry_overflow_at(current_idx, dec.show, now);
         let focus = carried_focus
             .or(dec.focus)
             .or_else(|| self.workspaces[dec.show].focused_window_id());
         if let Some(idx) = dec.hide {
-            self.hide_workspace(idx);
+            self.hide_workspace_at(idx, now);
         }
         if let Some(wid) = focus {
             self.workspaces[dec.show].focus_window(wid);
         }
         if let Some(idx) = dec.relayout {
-            self.apply_layout(idx);
+            self.apply_layout_at(idx, now);
         }
         if dec.focus_only {
-            self.apply_layout(dec.show);
-            self.apply_layout(current_idx);
+            self.apply_layout_at(dec.show, now);
+            self.apply_layout_at(current_idx, now);
         }
         if let Some(wid) = focus.filter(|_| retained_overlay.is_none()) {
             self.os.focus_window(wid);
@@ -266,6 +283,7 @@ impl StateManager {
 
     pub(super) fn swap_command(&mut self, direction: Direction) {
         let idx = self.active_workspace_idx();
+        self.cancel_drag_for_workspace(idx);
         // A focused overlay is not a tree member — the tree swap has no
         // neighbor for it. The directional move carries it to the
         // neighboring workspace instead (spec 0003: every overlay is

@@ -19,6 +19,13 @@ pub(super) struct LayoutEffects {
     pub untrack: Vec<WindowId>,
 }
 
+/// Whether a `WindowMoved` notification fell outside `DISPLACE_GRACE`,
+/// captured before [`LayoutWriter::note_displaced`] invalidates `applied_rects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplacementCheck {
+    pub past_grace: bool,
+}
+
 /// Owns the layout-write and misplaced-sweep funnels across the `OsAdapter`
 /// seam: skip-if-unchanged (the Firefox reflow storm), read-before-write
 /// claim, post-write grace/epsilon so animation settling does not trip
@@ -181,22 +188,26 @@ impl LayoutWriter {
     }
 
     /// Invalidate when a move event genuinely disagrees with our applied rect
-    /// outside `DISPLACE_GRACE` (or when unreadable, to re-probe via write).
+    /// outside `DISPLACE_GRACE` (or when unreadable, to re-probe via write),
+    /// and report whether the move occurred past `DISPLACE_GRACE` before
+    /// clearing the cached write timestamp.
     pub(super) fn note_displaced(
         &mut self,
         window_id: WindowId,
         actual: Option<Rect>,
         now: Instant,
-    ) {
-        let (target, written_at) = match self.applied_rects.get(&window_id) {
-            Some(v) => *v,
-            None => return,
+    ) -> DisplacementCheck {
+        let Some(&(target, written_at)) = self.applied_rects.get(&window_id) else {
+            return DisplacementCheck { past_grace: true };
         };
+        if now.saturating_duration_since(written_at) < DISPLACE_GRACE {
+            return DisplacementCheck { past_grace: false };
+        }
         let displaced = match actual {
             Some(r) => rects_displaced(r, target),
             None => true,
         };
-        if displaced && now.saturating_duration_since(written_at) > DISPLACE_GRACE {
+        if displaced {
             log::debug!(
                 "layout_writer: window {} displaced (actual {:?}), invalidating",
                 window_id,
@@ -204,6 +215,7 @@ impl LayoutWriter {
             );
             self.invalidate(window_id);
         }
+        DisplacementCheck { past_grace: true }
     }
 
     /// Record where hidden windows were placed so switch-back does not compare

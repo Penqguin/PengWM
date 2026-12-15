@@ -12,7 +12,7 @@ use super::{AppIdentity, StateManager};
 impl StateManager {
     pub fn on_window_created(&mut self, window_id: WindowId, pid: i32) {
         let identity = self.os.app_identity(pid);
-        self.route_window_created(window_id, pid, &identity);
+        self.route_window_created_at(window_id, pid, &identity, Instant::now());
         #[cfg(test)]
         self.assert_identity_invariant();
     }
@@ -21,7 +21,13 @@ impl StateManager {
     /// discovery, decide once, note the verdict, place the window.
     /// `identity` is the pass's per-pid NSWorkspace resolution — see
     /// `AppIdentity`; the burst discovery loop passes one per pid.
-    fn route_window_created(&mut self, window_id: WindowId, pid: i32, identity: &AppIdentity) {
+    fn route_window_created_at(
+        &mut self,
+        window_id: WindowId,
+        pid: i32,
+        identity: &AppIdentity,
+        now: Instant,
+    ) {
         if self.excluded_pids.contains(&pid) {
             log::debug!("Ignoring window {} from excluded pid {}", window_id, pid);
             return;
@@ -122,7 +128,7 @@ impl StateManager {
         self.store.note_routed(window_id, RoutingVerdict::Tiled);
         self.store
             .note_identity(window_id, self.os.window_identity(window_id));
-        self.admit_window_with_identity(window_id, preferred, kind, Some((pid, identity)));
+        self.admit_window_with_identity_at(window_id, preferred, kind, Some((pid, identity)), now);
         // Remember pending overlay focus even when the workspace is hidden.
         self.workspaces[preferred].focus_window(window_id);
         if self.workspaces[preferred]
@@ -132,10 +138,10 @@ impl StateManager {
             && self.workspace_may_act(preferred)
         {
             self.os.focus_window(window_id);
-            self.note_wm_focused_window(window_id, Instant::now());
+            self.note_wm_focused_window(window_id, now);
         }
         // Windows discovered at startup may already be fullscreen.
-        self.try_park_fullscreen(window_id);
+        self.try_park_fullscreen_at(window_id, now);
         self.publish_bar_state();
     }
 
@@ -228,8 +234,17 @@ impl StateManager {
     }
 
     /// Park a native-fullscreen window out of the tree and reflow its siblings.
+    #[cfg(test)]
     pub(super) fn try_park_fullscreen(&mut self, window_id: WindowId) -> bool {
-        if !self.park_fullscreen_member(window_id) {
+        self.try_park_fullscreen_at(window_id, Instant::now())
+    }
+
+    pub(super) fn try_park_fullscreen_at(&mut self, window_id: WindowId, now: Instant) -> bool {
+        if !self.may_judge_ax("fullscreen probe", now) {
+            self.wake.record_deferred_fullscreen_probe(window_id);
+            return false;
+        }
+        if !self.park_fullscreen_member_at(window_id, now) {
             return false;
         }
         #[cfg(test)]
@@ -323,15 +338,10 @@ impl StateManager {
         {
             return;
         }
-        self.layout_writer
+        let displacement = self
+            .layout_writer
             .note_displaced(window_id, Some(rect), now);
-        let Some(ws_idx) = pengwm_core::workspace::position_of_window(&self.workspaces, window_id)
-        else {
-            return;
-        };
-        let rects = self.workspaces[ws_idx].layout_tiled(self.gap_inner, self.gap_outer);
-        self.drag
-            .on_moved(window_id, rect.x, rect.y, &self.workspaces, &rects, now);
+        self.handle_window_moved_for_drag(window_id, rect, displacement, now);
     }
 
     #[cfg(test)]
@@ -354,20 +364,21 @@ impl StateManager {
     /// Poll `pids` (already filtered against `excluded_pids`), untrack closed
     /// windows, and route any newly discovered windows.
     pub(super) fn sync_untracked_windows_filtered(&mut self, pids: &[i32], now: Instant) {
-        if !self.may_judge("discovery sweep") {
+        if !self.may_recover("discovery sweep") {
             return;
         }
         let listings = self.os.poll_windows_for_pids(pids);
         self.untrack_unlisted_windows_at(&listings, now);
-        self.discover_listed_windows(listings, "sync_untracked");
+        self.discover_listed_windows_at(listings, "sync_untracked", now);
     }
 
     /// Route untracked windows in `listings`, batching `app_identities` only
     /// for PIDs that actually have an untracked window.
-    pub(super) fn discover_listed_windows(
+    pub(super) fn discover_listed_windows_at(
         &mut self,
         listings: Vec<(i32, WindowListing)>,
         source: &str,
+        now: Instant,
     ) {
         let mut untracked_pids: Vec<i32> = listings
             .iter()
@@ -399,7 +410,7 @@ impl StateManager {
                         window_id,
                         pid
                     );
-                    self.route_window_created(window_id, pid, identity);
+                    self.route_window_created_at(window_id, pid, identity, now);
                 }
             }
         }
@@ -458,7 +469,7 @@ impl StateManager {
                     continue;
                 }
                 // Right after wake commit, listings may answer before element reads recover.
-                if self.wake.in_settle(now) {
+                if !self.wake.may_judge_ax(now) {
                     log::debug!(
                         "untrack_unlisted: window {} pid {} unlisted and unreadable inside the wake settle window — blackout signature, not a death",
                         window_id,
@@ -478,7 +489,7 @@ impl StateManager {
 
     /// Re-poll `pid` immediately when an unmapped destroyed notification arrives.
     pub fn on_unknown_window_destroyed(&mut self, pid: i32) {
-        if self.excluded_pids.contains(&pid) || !self.may_judge("unknown-destroyed probe") {
+        if self.excluded_pids.contains(&pid) || !self.may_recover("unknown-destroyed probe") {
             return;
         }
         let listing = self.os.poll_windows_for_pid(pid);

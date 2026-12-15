@@ -340,3 +340,61 @@ fn command_entry_forces_refresh_bypassing_two_second_throttle() {
     assert!(!sm.display_may_act(1));
     assert_eq!(sm.workspaces[0].focused_window_id(), focused);
 }
+
+#[test]
+fn space_limbo_on_display_2_cancels_display_2_drag_without_cancelling_display_1() {
+    let (mut sm, handle) = setup_with_handle(2);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let rect_100 = handle.rect(100).unwrap();
+    let rect_200 = handle.rect(200).unwrap();
+
+    sm.on_command(
+        Command::FocusDisplay {
+            direction: Direction::Right,
+        },
+        None,
+    );
+    handle.inject_window(42, 300);
+    handle.inject_window(42, 400);
+    sm.on_window_created(300, 42);
+    sm.on_window_created(400, 42);
+    let rect_400 = handle.rect(400).unwrap();
+
+    // 1. Active drag on display 1 survives display 2 entering Space limbo.
+    let t0 = std::time::Instant::now() + Duration::from_secs(1);
+    begin_pointer_drag(&mut sm, &handle, 100, t0);
+    handle.inject_rect(100, rect_200);
+    sm.on_window_moved_at(100, rect_200, t0);
+    assert_eq!(sm.drag.drag_window(), Some(100));
+
+    handle.set_first_desktop(2, false);
+    sm.refresh_space_gate_for_test();
+    assert_eq!(
+        sm.drag.drag_window(),
+        Some(100),
+        "Space limbo on display 2 must preserve active drag on display 1"
+    );
+    assert_eq!(sm.drag.overlap_target(), Some(200));
+
+    sm.on_tick_at(t0 + Duration::from_secs(2));
+    assert!(sm.drag.is_idle());
+    assert_eq!(handle.rect(100), Some(rect_200));
+    assert_eq!(handle.rect(200), Some(rect_100));
+
+    // 2. Active drag on display 2 is cancelled when display 2 enters Space limbo.
+    handle.set_first_desktop(2, true);
+    sm.refresh_space_gate_for_test();
+    let t1 = t0 + Duration::from_secs(3);
+    begin_pointer_drag(&mut sm, &handle, 300, t1);
+    handle.inject_rect(300, rect_400);
+    sm.on_window_moved_at(300, rect_400, t1);
+    assert_eq!(sm.drag.drag_window(), Some(300));
+
+    handle.set_first_desktop(2, false);
+    sm.refresh_space_gate_for_test();
+    assert!(
+        sm.drag.is_idle(),
+        "Space limbo on display 2 must cancel active drag on display 2"
+    );
+}

@@ -151,13 +151,15 @@ fn layout_triggered_removal_promotes_pending_and_retires_the_gone_element() {
 
 #[test]
 fn remove_member_clears_active_drag_state() {
-    let (mut sm, _handle) = setup_with_handle(1);
+    let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
-    let now = std::time::Instant::now();
+    let now = std::time::Instant::now() + Duration::from_secs(1);
     let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
 
     // Drag window 100 onto overlap target 200, then destroy 100.
+    begin_pointer_drag(&mut sm, &handle, 100, now);
+    handle.inject_rect(100, target_rect);
     sm.on_window_moved_at(100, target_rect, now);
     assert_eq!(sm.drag.drag_window(), Some(100));
     assert_eq!(sm.drag.overlap_target(), Some(200));
@@ -170,8 +172,11 @@ fn remove_member_clears_active_drag_state() {
     // Re-create 100 (200 is now left tile, 100 is right tile), drag 100 onto
     // overlap target 200, then destroy overlap target 200.
     sm.on_window_created(100, 42);
+    let now2 = std::time::Instant::now() + Duration::from_secs(1);
     let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
-    sm.on_window_moved_at(100, target_rect, now);
+    begin_pointer_drag(&mut sm, &handle, 100, now2);
+    handle.inject_rect(100, target_rect);
+    sm.on_window_moved_at(100, target_rect, now2);
     assert_eq!(sm.drag.drag_window(), Some(100));
     assert_eq!(sm.drag.overlap_target(), Some(200));
     sm.remove_member(200, true);
@@ -257,8 +262,10 @@ fn multi_monitor_apply_layout_on_monitor_2_preserves_drag_hit_testing_on_monitor
     // Applying layout on monitor 2 must not clobber drag hit-testing on monitor 1.
     sm.apply_layout(1);
 
-    let now = std::time::Instant::now();
+    let now = std::time::Instant::now() + Duration::from_secs(1);
     let target_rect = sm.workspaces[0].layout_tiled(sm.gap_inner, sm.gap_outer)[&200];
+    begin_pointer_drag(&mut sm, &handle, 100, now);
+    handle.inject_rect(100, target_rect);
     sm.on_window_moved_at(100, target_rect, now);
     assert_eq!(sm.drag.drag_window(), Some(100));
     assert_eq!(
@@ -270,7 +277,7 @@ fn multi_monitor_apply_layout_on_monitor_2_preserves_drag_hit_testing_on_monitor
 
 #[test]
 fn magnifying_right_tile_settle_move_does_not_arm_overlap_against_left_tile() {
-    let (mut sm, _handle) = setup_with_handle(1);
+    let (mut sm, handle) = setup_with_handle(1);
     sm.on_window_created(100, 42);
     sm.on_window_created(200, 42);
     // Focus right tile (200) and magnify it.
@@ -280,9 +287,11 @@ fn magnifying_right_tile_settle_move_does_not_arm_overlap_against_left_tile() {
 
     let rects = sm.workspaces[0].layout(sm.gap_inner, sm.gap_outer);
     let mag_rect = rects[&200];
-    let now = std::time::Instant::now();
+    let now = std::time::Instant::now() + Duration::from_secs(1);
+    begin_pointer_drag(&mut sm, &handle, 200, now);
     sm.on_window_moved_at(200, mag_rect, now);
 
+    assert!(sm.drag.is_idle());
     assert_eq!(
         sm.drag.overlap_target(),
         None,

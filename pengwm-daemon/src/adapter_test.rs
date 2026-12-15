@@ -38,6 +38,8 @@ pub struct TestAdapter {
     pub focused_windows: RefCell<HashMap<i32, WindowId>>,
     pub last_focused: Cell<Option<WindowId>>,
     pub observers: RefCell<HashSet<i32>>,
+    /// Observer replacements performed through the fake adapter.
+    pub observer_attach_calls: RefCell<Vec<i32>>,
     pub bundle_ids: RefCell<HashMap<i32, String>>,
     pub app_names: RefCell<HashMap<i32, String>>,
     pub hidden_windows: RefCell<HashSet<WindowId>>,
@@ -114,6 +116,9 @@ pub struct TestAdapter {
     /// Recorded `poll_windows_for_pids` pids in order (verifies 2 s sweep
     /// never polls identity-only cached pids).
     pub polled_pids: RefCell<Vec<i32>>,
+    /// Recorded `probe_ax_ready` pids in order (kept separate from
+    /// authoritative `polled_pids` and never mutating `cached_elements`).
+    pub probed_pids: RefCell<Vec<i32>>,
     /// Target returned by `classify_click` in tests.
     pub click_target: Cell<ClickTarget>,
     /// When true, `focus_window` records `last_focused` without updating
@@ -134,6 +139,7 @@ impl Default for TestAdapter {
             focused_windows: RefCell::new(HashMap::new()),
             last_focused: Cell::new(None),
             observers: RefCell::new(HashSet::new()),
+            observer_attach_calls: RefCell::new(Vec::new()),
             bundle_ids: RefCell::new(HashMap::new()),
             app_names: RefCell::new(HashMap::new()),
             hidden_windows: RefCell::new(HashSet::new()),
@@ -162,6 +168,7 @@ impl Default for TestAdapter {
             ensure_observer_calls: RefCell::new(Vec::new()),
             cached_identity_pids: RefCell::new(HashSet::new()),
             polled_pids: RefCell::new(Vec::new()),
+            probed_pids: RefCell::new(Vec::new()),
             click_target: Cell::new(ClickTarget::SystemUi),
             defer_focus_window: Cell::new(false),
         }
@@ -177,6 +184,7 @@ impl TestAdapter {
     /// mutability). Both the `ObserverRegistry` impl and the shared
     /// adapter delegate here.
     pub fn attach(&self, pid: i32) {
+        self.observer_attach_calls.borrow_mut().push(pid);
         self.observers.borrow_mut().insert(pid);
         // Replace-on-attach resets the age, as prod re-attach does.
         self.observer_age
@@ -615,6 +623,14 @@ impl TestHandle {
         self.0.observers.borrow().iter().copied().collect()
     }
 
+    pub fn observer_attach_calls(&self) -> Vec<i32> {
+        self.0.observer_attach_calls.borrow().clone()
+    }
+
+    pub fn clear_observer_attach_calls(&self) {
+        self.0.observer_attach_calls.borrow_mut().clear();
+    }
+
     /// Reset the eviction logs so a later episode starts empty.
     pub fn clear_forgotten_for_test(&self) {
         self.0.forgotten.borrow_mut().clear();
@@ -660,6 +676,10 @@ impl OsAdapter for SharedTestAdapter {
 
     fn poll_windows_for_pids(&self, pids: &[i32]) -> Vec<(i32, WindowListing)> {
         self.0.poll_windows_for_pids(pids)
+    }
+
+    fn probe_ax_ready(&self, pids: &[i32]) -> bool {
+        self.0.probe_ax_ready(pids)
     }
 
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId> {
@@ -820,6 +840,16 @@ impl OsAdapter for TestAdapter {
                 (pid, WindowListing::Answered(windows))
             })
             .collect()
+    }
+
+    fn probe_ax_ready(&self, pids: &[i32]) -> bool {
+        self.probed_pids.borrow_mut().extend(pids.iter().copied());
+        if self.ax_blackout.get() {
+            return false;
+        }
+        let windows = self.windows.borrow();
+        pids.iter()
+            .any(|pid| windows.get(pid).is_some_and(|wins| !wins.is_empty()))
     }
 
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId> {
@@ -1081,6 +1111,14 @@ impl TestHandle {
 
     pub fn clear_polled_pids(&self) {
         self.0.polled_pids.borrow_mut().clear();
+    }
+
+    pub fn probed_pids(&self) -> Vec<i32> {
+        self.0.probed_pids.borrow().clone()
+    }
+
+    pub fn clear_probed_pids(&self) {
+        self.0.probed_pids.borrow_mut().clear();
     }
 
     pub fn app_identities_calls(&self) -> usize {

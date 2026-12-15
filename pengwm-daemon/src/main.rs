@@ -204,7 +204,8 @@ mod macos_main {
 
         eprintln!("Starting global keybind tap…");
         let event_tap = macos::event_tap::start(tx.clone(), Arc::clone(&dispatcher));
-        let click_tap = macos::event_tap::start_click_observer(tx.clone());
+        let click_tap =
+            macos::event_tap::start_click_observer(tx.clone(), event_loop.pointer_drag_signal());
 
         eprintln!("Registering display hotplug callback…");
         let display_hotplug = macos::cg_display::register_hotplug_callback(tx.clone());

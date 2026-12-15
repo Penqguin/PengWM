@@ -20,7 +20,7 @@ enum PendingTransfer {
 
 impl StateManager {
     pub(super) fn toggle_popout(&mut self) {
-        if !self.may_judge("toggle pop-out") {
+        if !self.may_recover("toggle pop-out") {
             return;
         }
         let Some(id) = self.os_focused_window() else {
@@ -76,14 +76,16 @@ impl StateManager {
     }
 
     fn clear_window_ephemeral_state(&mut self, id: WindowId) {
-        self.drag.clear_for_window(id);
+        self.cancel_drag_for_window(id);
         self.layout_writer.forget(id);
         self.space_gate.cancel_deferred_hide(id);
+        self.wake.forget_window(id);
     }
 
     /// Move `wid` from workspace `from` to `to`, re-laying-out visible ends
     /// and hiding at hidden destinations.
     pub(super) fn transfer_window(&mut self, from: usize, to: usize, wid: WindowId) {
+        self.cancel_drag_for_workspace(from);
         let popup = self.detach_member(from, wid);
         if self.displays.is_visible(from, &self.workspaces) {
             self.apply_layout(from);
@@ -99,6 +101,12 @@ impl StateManager {
     /// Callers capture placement/Park first and decide when to re-layout.
     fn detach_member(&mut self, idx: usize, id: WindowId) -> bool {
         let popup = self.workspaces[idx].is_popup(id);
+        let was_tiled = !popup && self.workspaces[idx].find_window(id).is_some();
+        if was_tiled {
+            self.cancel_drag_for_workspace(idx);
+        } else {
+            self.cancel_drag_for_window(id);
+        }
         if popup {
             self.workspaces[idx].remove_popup(id);
         } else {
@@ -171,6 +179,17 @@ impl StateManager {
         kind: PendingKind,
         known: Option<(i32, &super::AppIdentity)>,
     ) {
+        self.admit_window_with_identity_at(id, target, kind, known, std::time::Instant::now());
+    }
+
+    pub(super) fn admit_window_with_identity_at(
+        &mut self,
+        id: WindowId,
+        target: usize,
+        kind: PendingKind,
+        known: Option<(i32, &super::AppIdentity)>,
+        now: std::time::Instant,
+    ) {
         if target >= self.workspaces.len() || self.find_workspace_of_any(id).is_some() {
             return;
         }
@@ -180,21 +199,26 @@ impl StateManager {
             kind,
             order,
         });
-        self.fill_workspace_slots_with_identity(target, known);
+        self.fill_workspace_slots_with_identity_at(target, known, now);
         self.note_where_with_identity(id, known);
         self.place_admitted(id, target);
     }
 
     pub(super) fn fill_workspace_slots(&mut self, idx: usize) {
-        self.fill_workspace_slots_with_identity(idx, None);
+        self.fill_workspace_slots_at(idx, std::time::Instant::now());
     }
 
-    fn fill_workspace_slots_with_identity(
+    pub(super) fn fill_workspace_slots_at(&mut self, idx: usize, now: std::time::Instant) {
+        self.fill_workspace_slots_with_identity_at(idx, None, now);
+    }
+
+    fn fill_workspace_slots_with_identity_at(
         &mut self,
         idx: usize,
         known: Option<(i32, &super::AppIdentity)>,
+        now: std::time::Instant,
     ) {
-        if !self.workspace_may_act(idx) || !self.may_judge("overflow admission") {
+        if !self.workspace_may_act(idx) || !self.may_recover("overflow admission") {
             return;
         }
         if self.workspaces[idx].window_count() >= self.displays.max_tiles()
@@ -202,23 +226,26 @@ impl StateManager {
         {
             return;
         }
-        self.park_hidden_pending(idx);
+        self.park_hidden_pending(idx, now);
         let admitted = self.workspaces[idx].fill_slots(self.displays.max_tiles());
+        if !admitted.is_empty() {
+            self.cancel_drag_for_workspace(idx);
+        }
         for id in admitted {
             self.note_where_with_identity(id, known);
             self.layout_writer.invalidate(id);
         }
     }
 
-    pub(super) fn carry_overflow(&mut self, from: usize, to: usize) {
+    pub(super) fn carry_overflow_at(&mut self, from: usize, to: usize, now: std::time::Instant) {
         if from == to
             || !self.workspace_may_act(from)
             || !self.workspace_may_act(to)
-            || !self.may_judge("overflow carry")
+            || !self.may_recover("overflow carry")
         {
             return;
         }
-        self.park_hidden_pending(from);
+        self.park_hidden_pending(from, now);
         let traveling: Vec<_> = self.workspaces[from]
             .pending
             .iter()
@@ -228,7 +255,7 @@ impl StateManager {
         for window in traveling {
             self.transfer_pending_member(from, to, window, PendingTransfer::Carry);
         }
-        self.fill_workspace_slots(to);
+        self.fill_workspace_slots_at(to, now);
     }
 
     /// Carry a pending member to a resolved display workspace, preserving intent.
@@ -251,7 +278,10 @@ impl StateManager {
         true
     }
 
-    fn park_hidden_pending(&mut self, idx: usize) {
+    fn park_hidden_pending(&mut self, idx: usize, now: std::time::Instant) {
+        if !self.may_judge_ax("pending hidden check", now) {
+            return;
+        }
         let ids: Vec<_> = self.workspaces[idx]
             .pending
             .iter()
@@ -394,7 +424,11 @@ impl StateManager {
         );
     }
 
-    pub(super) fn park_fullscreen_member(&mut self, window_id: WindowId) -> bool {
+    pub(super) fn park_fullscreen_member_at(
+        &mut self,
+        window_id: WindowId,
+        now: std::time::Instant,
+    ) -> bool {
         if !self.fullscreen_parking_enabled() {
             return false;
         }
@@ -426,7 +460,7 @@ impl StateManager {
             idx
         );
         if self.displays.is_visible(idx, &self.workspaces) {
-            self.apply_layout(idx);
+            self.apply_layout_at(idx, now);
         }
         true
     }

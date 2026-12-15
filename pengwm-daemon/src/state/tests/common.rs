@@ -103,3 +103,42 @@ pub(in crate::state) fn setup_with_display_layout(
         handle,
     )
 }
+
+/// Simulate a real passive pointer press + drag-start on `window_id` so tests
+/// exercise the pointer-grounded drag interface without test-only bypasses.
+pub(in crate::state) fn begin_pointer_drag(
+    sm: &mut StateManager,
+    handle: &TestHandle,
+    window_id: pengwm_core::tree::WindowId,
+    now: std::time::Instant,
+) -> u64 {
+    let signal = sm.pointer_drag_signal();
+    signal.set_tap_available(true);
+    let display_id = sm
+        .find_workspace_of_any(window_id)
+        .map(|idx| sm.workspaces[idx].monitor_id)
+        .unwrap_or(1);
+    let click_rect = handle
+        .rect(window_id)
+        .or_else(|| {
+            sm.find_workspace_of_any(window_id).and_then(|idx| {
+                sm.workspaces[idx]
+                    .layout_tiled(sm.gap_inner, sm.gap_outer)
+                    .get(&window_id)
+                    .copied()
+            })
+        })
+        .unwrap_or_else(|| pengwm_core::layout::Rect::new(10.0, 10.0, 100.0, 100.0));
+    handle.set_click_target(crate::adapter::ClickTarget::Window {
+        window_id,
+        display_id,
+    });
+    let gen = signal.begin_press();
+    sm.on_mouse_clicked_with_gen_at(click_rect.x + 10.0, click_rect.y + 10.0, gen, now);
+    let dragged_gen = signal
+        .mark_dragged()
+        .expect("fresh press must transition Pressed -> Dragging");
+    assert_eq!(dragged_gen, gen);
+    sm.on_mouse_drag_started(gen);
+    gen
+}

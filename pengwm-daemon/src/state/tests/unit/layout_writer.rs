@@ -268,7 +268,10 @@ fn note_displaced_and_sweep_misplaced_enforce_grace_and_skips() {
 
     // Inside DISPLACE_GRACE: displacement neither invalidates nor reads.
     handle.inject_rect(7, far());
-    writer.note_displaced(7, Some(far()), now);
+    assert_eq!(
+        writer.note_displaced(7, Some(far()), now),
+        DisplacementCheck { past_grace: false }
+    );
     assert!(!writer.sweep_misplaced(&targets, &*os, now, |wid| wid == 10));
     writer.apply(&targets, &HashSet::new(), &*os, NORMAL_GRACE, now);
     assert_eq!(handle.writes(), writes_initial);
@@ -289,8 +292,16 @@ fn note_displaced_and_sweep_misplaced_enforce_grace_and_skips() {
 
     // note_displaced with None (unreadable) invalidates placed entries past grace.
     now += Duration::from_secs(5);
-    writer.note_displaced(7, None, now);
+    assert_eq!(
+        writer.note_displaced(7, None, now),
+        DisplacementCheck { past_grace: true }
+    );
     assert!(writer.sweep_misplaced(&HashMap::from([(7, t)]), &*os, now, |_| false));
+    // Already-invalidated / uncached window still reports past_grace: true.
+    assert_eq!(
+        writer.note_displaced(7, Some(far()), now),
+        DisplacementCheck { past_grace: true }
+    );
 }
 
 #[test]

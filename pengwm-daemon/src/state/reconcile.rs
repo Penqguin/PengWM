@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 
 use pengwm_core::tree::WindowId;
 
-use super::drag::DragTickAction;
 use super::StateManager;
 
 /// Replace observers attached longer than this (ADR-0010). Window
@@ -21,18 +20,36 @@ pub(super) fn immediate_sweep_timestamp(now: Instant) -> Instant {
 
 impl StateManager {
     pub fn on_tick(&mut self) {
-        self.on_tick_at(Instant::now());
+        self.on_tick_with_clock(Instant::now(), Instant::now);
     }
 
+    #[cfg(test)]
     pub(super) fn on_tick_at(&mut self, now: Instant) {
+        self.on_tick_with_clock(now, || now);
+    }
+
+    pub(super) fn on_tick_with_clock(
+        &mut self,
+        now: Instant,
+        post_poll_clock: impl FnOnce() -> Instant,
+    ) {
         self.refresh_space_gate(now, false);
-        self.drive_wake_resync(now);
+        let now = self.drive_wake_resync_with_clock(now, post_poll_clock);
+        let deferred = self.wake.drain_deferred_fullscreen_probes_if_settled(now);
+        for wid in deferred {
+            if self.store.contains(wid)
+                && !self.store.is_parked(wid)
+                && self.find_workspace_of_any(wid).is_some()
+            {
+                self.try_park_fullscreen_at(wid, now);
+            }
+        }
         self.commit_settled_focus(now);
         self.save_session_if_dirty(now);
 
         if self.store.should_reconcile(now) {
-            self.reconcile_hidden_windows();
-            self.reconcile_fullscreen_windows();
+            self.reconcile_hidden_windows(now);
+            self.reconcile_fullscreen_windows(now);
             self.reconcile_dead_pids();
             self.reconcile_aged_observers();
         }
@@ -47,34 +64,12 @@ impl StateManager {
             self.reap_autostart_children();
         }
 
-        match self
-            .drag
-            .on_tick(now, &self.workspaces, self.active_workspace_idx())
-        {
-            DragTickAction::Swap {
-                workspace_idx,
-                drag,
-                target,
-            } => {
-                // A drag straddling a Space change must not keep swapping
-                // tiles on the desktop the user just left.
-                if self.workspace_may_act(workspace_idx) {
-                    let ws = &mut self.workspaces[workspace_idx];
-                    if ws.swap_windows_by_id(drag, target) {
-                        self.apply_layout_at(workspace_idx, now);
-                    }
-                }
-            }
-            DragTickAction::SnapBack { workspace_idx } => {
-                self.apply_layout_at(workspace_idx, now);
-            }
-            DragTickAction::None => {}
-        }
+        self.advance_drag_at(now);
     }
 
     /// Recover from missed `AppTerminated` notifications using OS liveness.
     fn reconcile_dead_pids(&mut self) {
-        if !self.may_judge("dead-pid sweep") {
+        if !self.may_recover("dead-pid sweep") {
             return;
         }
         let mut suspect: HashSet<i32> = self.os.cached_pids().into_iter().collect();
@@ -94,7 +89,7 @@ impl StateManager {
     }
 
     fn reconcile_aged_observers(&mut self) {
-        if !self.may_judge("observer age refresh") {
+        if !self.may_recover("observer age refresh") {
             return;
         }
         self.os.refresh_aged_observers(OBSERVER_MAX_AGE);
@@ -115,8 +110,8 @@ impl StateManager {
     /// Reconcile OS hidden/minimized state against workspace membership.
     /// Suppressed during wake blackout: AX reads "not hidden" for everything
     /// while blacked out, which would mass-reveal parked windows.
-    fn reconcile_hidden_windows(&mut self) {
-        if !self.may_judge("hidden reconcile") {
+    fn reconcile_hidden_windows(&mut self, now: Instant) {
+        if !self.may_judge_ax("hidden reconcile", now) {
             return;
         }
         // Only poll current members and Hide-parked windows (skipping
@@ -151,8 +146,8 @@ impl StateManager {
 
     /// Reveal fullscreen-parked windows once `AXFullScreen` clears.
     /// Suppressed during wake blackout because unreadable attributes read `false`.
-    fn reconcile_fullscreen_windows(&mut self) {
-        if !self.may_judge("fullscreen reconcile") {
+    fn reconcile_fullscreen_windows(&mut self, now: Instant) {
+        if !self.may_judge_ax("fullscreen reconcile", now) {
             return;
         }
         for window_id in self.store.fullscreen_parked() {
@@ -165,7 +160,7 @@ impl StateManager {
     /// Poll observed/tracked PIDs every 2 s (and all running PIDs every 10 s)
     /// to catch windows that missed `WindowCreated` (e.g. Firefox tear-offs).
     fn reconcile_new_windows_at(&mut self, now: Instant) {
-        if !self.may_judge("discovery sweep") {
+        if !self.may_recover("discovery sweep") {
             return;
         }
         const FULL_PID_DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
@@ -193,7 +188,7 @@ impl StateManager {
     /// displacement detection, backoff skipping, and read minimization live in
     /// `LayoutWriter::sweep_misplaced`.
     fn reconcile_misplaced_windows(&mut self, now: Instant) {
-        if !self.may_judge("misplaced sweep") {
+        if !self.may_recover("misplaced sweep") {
             return;
         }
         let drag_window = self.drag.drag_window();

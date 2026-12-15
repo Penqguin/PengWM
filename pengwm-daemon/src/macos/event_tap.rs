@@ -14,6 +14,7 @@ use core_foundation_sys::runloop::{
 use crate::event_loop::DaemonEvent;
 use crate::key_dispatch::{KeyDecision, KeyDispatcher};
 use crate::macos::cf::CFRef;
+use crate::state::PointerDragSignal;
 
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
@@ -21,6 +22,10 @@ type CGEventMask = u64;
 
 #[allow(non_upper_case_globals)]
 const kCGEventLeftMouseDown: u32 = 1;
+#[allow(non_upper_case_globals)]
+const kCGEventLeftMouseUp: u32 = 2;
+#[allow(non_upper_case_globals)]
+const kCGEventLeftMouseDragged: u32 = 6;
 #[allow(non_upper_case_globals)]
 const kCGEventKeyDown: u32 = 10;
 #[allow(non_upper_case_globals)]
@@ -133,8 +138,19 @@ unsafe fn create_tap_handle<C>(
 /// pointers keep this guard on the thread that owns the run loop.
 pub struct EventTap(#[allow(dead_code)] TapHandle<Context>);
 
-/// Passive listen-only left mouse-down tap on the main `CFRunLoop`.
-pub struct ClickTap(#[allow(dead_code)] TapHandle<ClickContext>);
+/// Passive listen-only left mouse-down/drag/up tap on the main `CFRunLoop`.
+pub struct ClickTap {
+    #[allow(dead_code)]
+    handle: TapHandle<ClickContext>,
+    pointer_signal: Arc<PointerDragSignal>,
+}
+
+impl Drop for ClickTap {
+    fn drop(&mut self) {
+        self.pointer_signal.invalidate();
+        self.pointer_signal.set_tap_available(false);
+    }
+}
 
 pub fn start(
     event_tx: mpsc::SyncSender<DaemonEvent>,
@@ -173,11 +189,21 @@ pub fn start(
     Some(EventTap(handle))
 }
 
-/// Start a passive `ListenOnly` tap for left mouse-down events on the current
-/// `CFRunLoop`. Zero new threads; callback performs no allocations or syscalls.
-pub fn start_click_observer(event_tx: mpsc::SyncSender<DaemonEvent>) -> Option<ClickTap> {
-    let ctx = ClickContext { event_tx };
-    let event_mask = CGEventMaskBit(kCGEventLeftMouseDown);
+/// Start a passive `ListenOnly` tap for left mouse-down/drag/up events on the
+/// current `CFRunLoop`. Zero new threads; the callback performs no WindowServer
+/// or AX queries, doing only lock-free atomic updates, bounded nonblocking
+/// `try_send` enqueueing + main-loop wake (and `CGEventTapEnable` on OS timeout).
+pub fn start_click_observer(
+    event_tx: mpsc::SyncSender<DaemonEvent>,
+    pointer_signal: Arc<PointerDragSignal>,
+) -> Option<ClickTap> {
+    let ctx = ClickContext {
+        event_tx,
+        pointer_signal: Arc::clone(&pointer_signal),
+    };
+    let event_mask = CGEventMaskBit(kCGEventLeftMouseDown)
+        | CGEventMaskBit(kCGEventLeftMouseDragged)
+        | CGEventMaskBit(kCGEventLeftMouseUp);
     let handle = unsafe {
         create_tap_handle(
             kCGEventTapOptionListenOnly,
@@ -186,12 +212,16 @@ pub fn start_click_observer(event_tx: mpsc::SyncSender<DaemonEvent>) -> Option<C
             ctx,
         )
     };
-    if handle.is_none() {
+    let Some(handle) = handle else {
         log::warn!("Failed to create passive click-intent CGEventTap");
         return None;
-    }
+    };
+    pointer_signal.set_tap_available(true);
     log::info!("Passive click-intent CGEventTap started");
-    handle.map(ClickTap)
+    Some(ClickTap {
+        handle,
+        pointer_signal,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -244,8 +274,10 @@ struct Context {
 
 struct ClickContext {
     event_tx: mpsc::SyncSender<DaemonEvent>,
+    pointer_signal: Arc<PointerDragSignal>,
 }
 
+#[allow(non_upper_case_globals)]
 unsafe extern "C" fn click_tap_callback(
     _proxy: CGEventTapProxy,
     etype: u32,
@@ -255,18 +287,54 @@ unsafe extern "C" fn click_tap_callback(
     let boxed = &*refcon.cast::<TapBox<ClickContext>>();
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
         CGEventTapEnable(boxed.tap, true);
-        return event;
-    }
-    if etype == kCGEventLeftMouseDown {
-        let point = CGEventGetLocation(event);
+        boxed.inner.pointer_signal.invalidate();
         if boxed
             .inner
             .event_tx
-            .try_send(DaemonEvent::MouseClicked(point.x, point.y))
+            .try_send(DaemonEvent::MouseDragCancelled)
             .is_ok()
         {
             crate::ui::wake_main_loop();
         }
+        return event;
+    }
+    match etype {
+        kCGEventLeftMouseDown => {
+            let gen = boxed.inner.pointer_signal.begin_press();
+            let point = CGEventGetLocation(event);
+            if boxed
+                .inner
+                .event_tx
+                .try_send(DaemonEvent::MouseClicked(point.x, point.y, gen))
+                .is_ok()
+            {
+                crate::ui::wake_main_loop();
+            }
+        }
+        kCGEventLeftMouseDragged => {
+            if let Some(gen) = boxed.inner.pointer_signal.mark_dragged() {
+                if boxed
+                    .inner
+                    .event_tx
+                    .try_send(DaemonEvent::MouseDragStarted(gen))
+                    .is_ok()
+                {
+                    crate::ui::wake_main_loop();
+                }
+            }
+        }
+        kCGEventLeftMouseUp => {
+            let gen = boxed.inner.pointer_signal.end_press();
+            if boxed
+                .inner
+                .event_tx
+                .try_send(DaemonEvent::MouseReleased(gen))
+                .is_ok()
+            {
+                crate::ui::wake_main_loop();
+            }
+        }
+        _ => {}
     }
     event
 }

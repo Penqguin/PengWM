@@ -4,7 +4,7 @@ use crate::config::watcher::ConfigWatcher;
 use crate::config::Settings;
 use crate::ipc_server::IpcServer;
 use crate::key_dispatch::KeyDispatcher;
-use crate::state::StateManager;
+use crate::state::{PointerDragSignal, StateManager};
 use crate::ui::UiHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -34,8 +34,14 @@ pub enum DaemonEvent {
     AppTerminated(i32),
     AppActivated(i32),
 
-    /// Passive left mouse-down coordinate from `ClickTap`.
-    MouseClicked(f64, f64),
+    /// Passive left mouse-down coordinate and press generation from `ClickTap`.
+    MouseClicked(f64, f64, u64),
+    /// First `LeftMouseDragged` transition for press generation `gen` from `ClickTap`.
+    MouseDragStarted(u64),
+    /// Passive left mouse-up for press generation `gen` from `ClickTap`.
+    MouseReleased(u64),
+    /// Passive `ClickTap` was disabled by timeout or user input.
+    MouseDragCancelled,
 
     MonitorAdded(u32),
     MonitorRemoved(u32),
@@ -136,6 +142,10 @@ impl EventLoop {
         self.quit_flag = Some(flag);
     }
 
+    pub fn pointer_drag_signal(&self) -> Arc<PointerDragSignal> {
+        self.state.pointer_drag_signal()
+    }
+
     fn flush_if_shutting_down(&mut self) -> bool {
         if !self.state.shutdown_requested() {
             return false;
@@ -228,7 +238,10 @@ impl EventLoop {
             DaemonEvent::AppLaunched(pid) => self.state.on_app_launched(pid),
             DaemonEvent::AppTerminated(pid) => self.state.on_app_terminated(pid),
             DaemonEvent::AppActivated(pid) => self.state.on_app_activated(pid),
-            DaemonEvent::MouseClicked(x, y) => self.state.on_mouse_clicked(x, y),
+            DaemonEvent::MouseClicked(x, y, gen) => self.state.on_mouse_clicked_with_gen(x, y, gen),
+            DaemonEvent::MouseDragStarted(gen) => self.state.on_mouse_drag_started(gen),
+            DaemonEvent::MouseReleased(gen) => self.state.on_mouse_released(gen),
+            DaemonEvent::MouseDragCancelled => self.state.on_mouse_drag_cancelled(),
             DaemonEvent::MonitorAdded(id) => self.state.on_monitor_added(id),
             DaemonEvent::MonitorRemoved(id) => self.state.on_monitor_removed(id),
             DaemonEvent::MonitorResized(id) => self.state.on_monitor_resized(id),

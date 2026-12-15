@@ -206,8 +206,18 @@ impl StateManager {
         self.on_mouse_clicked_at(x, y, Instant::now());
     }
 
+    pub fn on_mouse_clicked_with_gen(&mut self, x: f64, y: f64, gen: u64) {
+        self.on_mouse_clicked_with_gen_at(x, y, gen, Instant::now());
+    }
+
     pub(super) fn on_mouse_clicked_at(&mut self, x: f64, y: f64, now: Instant) {
-        match self.os.classify_click(x, y) {
+        self.on_mouse_clicked_with_gen_at(x, y, 0, now);
+    }
+
+    pub(super) fn on_mouse_clicked_with_gen_at(&mut self, x: f64, y: f64, gen: u64, now: Instant) {
+        let target = self.os.classify_click(x, y);
+        self.on_mouse_clicked_classified(target, gen, now);
+        match target {
             ClickTarget::SystemUi => {}
             ClickTarget::Desktop { display_id } => {
                 self.focus.last_window = None;
@@ -268,7 +278,7 @@ impl StateManager {
     /// and accept only when `(frontmost_pid, focused_window)` changed or
     /// command-time dirty settling is armed.
     fn reconcile_os_focus_at(&mut self, now: Instant, for_command: bool) {
-        if !self.may_judge("focus reconcile") {
+        if !self.may_recover("focus reconcile") {
             return;
         }
         let current = self.read_os_focus();
@@ -379,7 +389,7 @@ impl StateManager {
             return;
         }
         // Fast path into fullscreen parking when entering fullscreen fires focus.
-        if self.try_park_fullscreen(window_id) {
+        if self.try_park_fullscreen_at(window_id, now) {
             return;
         }
         if let Some(i) = self.find_workspace_of_any(window_id) {
@@ -446,7 +456,7 @@ impl StateManager {
         let Some(since) = self.focus.dirty_since else {
             return;
         };
-        if !self.may_judge("focus settle") {
+        if !self.may_recover("focus settle") {
             return;
         }
         if now.saturating_duration_since(since) < FOCUS_QUIET_PERIOD {

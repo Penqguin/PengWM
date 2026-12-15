@@ -527,9 +527,20 @@ fn hidden_reconcile_sits_out_the_blackout() {
     assert!(sm.store.is_hidden(200), "still hidden, so still parked");
     assert!(sm.workspaces[0].find_window(200).is_none());
 
+    // A false/unreadable hidden attribute during settle must not consume the
+    // Hide park or park live siblings based on blackout evidence.
+    handle.clear_hidden_window(200);
+    handle.set_ax_blackout(true);
+    sm.store.force_reconcile_for_test();
+    now += Duration::from_secs(2);
+    sm.on_tick_at(now);
+    assert!(sm.store.is_hidden(200));
+    assert!(sm.workspaces[0].find_window(200).is_none());
+    assert!(sm.workspaces[0].find_window(100).is_some());
+    handle.set_ax_blackout(false);
+
     // The user un-minimizes: the reveal happens through the sweep or the
     // event path the moment judgment is free.
-    handle.clear_hidden_window(200);
     now += WakeState::WAKE_GONE_GRACE + Duration::from_millis(1);
     sm.on_tick_at(now);
     assert!(
@@ -662,5 +673,321 @@ fn focus_settle_sits_out_the_blackout() {
         sm.workspaces[0].focused_window_id(),
         Some(200),
         "OS truth lands once AX is healthy"
+    );
+}
+
+#[test]
+fn failed_wake_probes_do_not_replace_observers_and_ready_probe_commits_once() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    handle.clear_observer_attach_calls();
+    handle.clear_polled_pids();
+    handle.clear_probed_pids();
+    let mut now = Instant::now();
+    handle.set_ax_blackout(true);
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    assert_eq!(handle.probed_pids(), vec![42]);
+    assert!(
+        handle.polled_pids().is_empty(),
+        "readiness probe must not run authoritative poll during blackout"
+    );
+    assert!(handle.observer_attach_calls().is_empty());
+    assert!(sm.wake_resync_pending());
+
+    handle.set_ax_blackout(false);
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
+    assert_eq!(handle.observer_attach_calls(), vec![42]);
+    assert!(
+        !handle.polled_pids().is_empty() && handle.polled_pids().iter().all(|&p| p == 42),
+        "commit runs authoritative poll after observer replacement (and immediate tick sweep)"
+    );
+    assert!(!sm.wake_resync_pending());
+}
+
+#[test]
+fn slow_wake_attach_and_poll_anchors_settle_after_poll_completion() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    handle.inject_fullscreen_window(100);
+
+    let t0 = Instant::now();
+    sm.on_system_woke_at(t0);
+    // Simulate observer attachment + authoritative polling stalling for 12 s
+    // (> WAKE_GONE_GRACE). Settle must anchor at t0 + 12 s, not t0.
+    let post_poll = t0 + Duration::from_secs(12);
+    sm.on_tick_with_clock(t0, || post_poll);
+    assert!(!sm.wake_resync_pending());
+
+    // 5 s after poll completion (17 s after wake tick start): still in settle!
+    assert!(
+        !sm.may_judge_ax("post-slow-poll check", post_poll + Duration::from_secs(5)),
+        "slow attach/poll must not consume the 10 s post-commit settle window"
+    );
+    assert!(!sm.try_park_fullscreen_at(100, post_poll + Duration::from_secs(5)));
+    assert!(!sm.store.is_parked(100));
+
+    // Once 10 s have elapsed AFTER post_poll, settle expires and deferred probe fires.
+    sm.on_tick_at(post_poll + WakeState::WAKE_GONE_GRACE);
+    assert!(sm.store.is_fullscreen_parked(100));
+}
+
+#[test]
+fn settling_preserves_slow_waking_window_tile_order_until_element_recovers() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let ws_idx = sm.active_workspace_idx();
+    let expected = sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer);
+    assert!(expected[&100].x < expected[&200].x);
+
+    // Displace window 100 and inject `Fault::Gone` BEFORE wake commit so the
+    // commit layout and subsequent settle-window layouts actually attempt
+    // writes and genuinely exercise `Gone` + `gone_grace_at(now)`.
+    handle.displace(100, 500.0, 500.0);
+    handle.set_fault(100, Fault::Gone);
+
+    let mut now = Instant::now();
+    let writes_before_wake = handle.writes();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    assert!(!sm.wake_resync_pending());
+    assert!(
+        handle.writes() > writes_before_wake,
+        "commit layout must attempt writing the displaced Gone window"
+    );
+
+    let mut prev_writes = handle.writes();
+    for step_secs in [2, 3] {
+        now += Duration::from_secs(step_secs);
+        sm.apply_layout_at(ws_idx, now);
+        assert!(
+            handle.writes() > prev_writes,
+            "uncached Gone window must be retried on settle layout pass"
+        );
+        prev_writes = handle.writes();
+        assert!(
+            sm.store.contains(100),
+            "slow AX window must remain tracked during Wake settle"
+        );
+        assert!(sm.workspaces[ws_idx].find_window(100).is_some());
+        assert!(sm.workspaces[ws_idx].find_window(200).is_some());
+        assert_eq!(handle.rect(200), Some(expected[&200]));
+    }
+
+    handle.clear_fault(100);
+    now += Duration::from_secs(2);
+    sm.apply_layout_at(ws_idx, now);
+    assert!(sm.workspaces[ws_idx].find_window(100).is_some());
+    assert!(sm.workspaces[ws_idx].find_window(200).is_some());
+    assert_eq!(handle.rect(100), Some(expected[&100]));
+    assert_eq!(handle.rect(200), Some(expected[&200]));
+}
+
+#[test]
+fn deferred_fullscreen_probe_survives_overlapping_second_wake() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    let mut now = Instant::now();
+
+    // First wake commits and enters Settling; fullscreen probe is deferred.
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    handle.inject_fullscreen_window(100);
+    assert!(!sm.try_park_fullscreen_at(100, now));
+    assert!(!sm.store.is_parked(100));
+
+    // A second wake arrives during Settling before the deferred probe drained.
+    now += Duration::from_secs(2);
+    sm.on_system_woke_at(now);
+    assert!(sm.wake_resync_pending());
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
+    assert!(!sm.wake_resync_pending());
+    assert!(
+        !sm.store.is_parked(100),
+        "deferred fullscreen probe stays queued during second wake's settle"
+    );
+
+    // Once the second wake's settle expires, the preserved probe parks 100.
+    now += WakeState::WAKE_GONE_GRACE;
+    sm.on_tick_at(now);
+    assert!(
+        sm.store.is_fullscreen_parked(100),
+        "deferred fullscreen probe must survive an overlapping second wake"
+    );
+}
+
+#[test]
+fn fullscreen_probe_suppressed_during_settle_is_retried_after_settle() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    handle.inject_fullscreen_window(100);
+
+    assert!(!sm.try_park_fullscreen_at(100, now));
+    assert!(!sm.store.is_parked(100));
+
+    now += WakeState::WAKE_GONE_GRACE;
+    sm.on_tick_at(now);
+    assert!(sm.store.is_fullscreen_parked(100));
+}
+
+#[test]
+fn fullscreen_park_is_not_revealed_by_false_ax_during_settle() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    handle.inject_fullscreen_window(100);
+    assert!(sm.try_park_fullscreen(100));
+    assert!(sm.store.is_fullscreen_parked(100));
+
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    assert!(sm.store.is_fullscreen_parked(100));
+    handle.clear_fullscreen_window(100);
+    sm.store.force_reconcile_for_test();
+    now += Duration::from_secs(2);
+    sm.on_tick_at(now);
+    assert!(sm.store.is_fullscreen_parked(100));
+    assert!(sm.workspaces[0].find_window(100).is_none());
+
+    now += WakeState::WAKE_GONE_GRACE;
+    sm.on_tick_at(now);
+    assert!(!sm.store.is_fullscreen_parked(100));
+    assert!(sm.workspaces[0].find_window(100).is_some());
+}
+
+#[test]
+fn wake_during_settle_rearms_blackout_and_extends_protection() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    let mut now = Instant::now();
+    sm.on_system_woke_at(now);
+    sm.on_tick_at(now);
+    assert!(!sm.wake_resync_pending());
+
+    now += Duration::from_secs(1);
+    sm.on_system_woke_at(now);
+    assert!(sm.wake_resync_pending());
+    handle.set_ax_blackout(true);
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
+    assert!(sm.wake_resync_pending());
+    assert!(sm.store.contains(100));
+}
+
+#[test]
+fn wake_window_moved_without_pointer_drag_never_arms_or_swaps_across_all_phases() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    sm.pointer_drag_signal().set_tap_available(true);
+
+    let ws_idx = sm.active_workspace_idx();
+    let rect_100 = handle.rect(100).unwrap();
+    let rect_200 = handle.rect(200).unwrap();
+    assert!(rect_100.x < rect_200.x);
+
+    // 1. AX blackout phase: WindowMoved without pointer drag must not arm or swap.
+    let mut now = Instant::now() + Duration::from_secs(1);
+    handle.set_ax_blackout(true);
+    sm.on_system_woke_at(now);
+    let writes_at_wake = handle.writes();
+    now += Duration::from_secs(1);
+    sm.on_window_moved_at(100, rect_200, now);
+    assert!(sm.drag.is_idle());
+    now += Duration::from_secs(3);
+    sm.on_tick_at(now);
+    assert!(sm.drag.is_idle());
+    assert_eq!(handle.writes(), writes_at_wake);
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&100],
+        rect_100
+    );
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&200],
+        rect_200
+    );
+
+    // 2. Wake settle phase: resync commits, still inside WAKE_GONE_GRACE.
+    handle.set_ax_blackout(false);
+    now += WakeState::PROBE_INTERVAL;
+    sm.on_tick_at(now);
+    assert!(!sm.wake_resync_pending());
+    assert!(!sm.may_judge_ax("test check", now));
+
+    let writes_after_commit = handle.writes();
+    sm.on_window_moved_at(100, rect_200, now + Duration::from_millis(100));
+    assert!(sm.drag.is_idle());
+    // Tick before 2 s sweep: no blackout SnapBack write, no swap.
+    sm.on_tick_at(now + Duration::from_millis(700));
+    assert_eq!(handle.writes(), writes_after_commit);
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&100],
+        rect_100
+    );
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&200],
+        rect_200
+    );
+    // Tick past 2 s hold inside settle: still never swaps.
+    sm.on_tick_at(now + Duration::from_secs(3));
+    assert!(sm.drag.is_idle());
+    assert_eq!(handle.rect(100), Some(rect_100));
+    assert_eq!(handle.rect(200), Some(rect_200));
+
+    // 3. Normal phase (past settle & DISPLACE_GRACE): WindowMoved without pointer
+    // drag still never arms drag or swaps [A, B] into [B, A].
+    now += WakeState::WAKE_GONE_GRACE + Duration::from_secs(2);
+    assert!(sm.may_judge_ax("test check", now));
+    sm.on_window_moved_at(100, rect_200, now);
+    assert!(sm.drag.is_idle());
+    sm.on_tick_at(now + Duration::from_secs(3));
+    assert!(sm.drag.is_idle());
+    assert_eq!(handle.rect(100), Some(rect_100));
+    assert_eq!(handle.rect(200), Some(rect_200));
+}
+
+#[test]
+fn active_drag_at_system_woke_is_cancelled_immediately_and_never_swaps() {
+    let (mut sm, handle) = setup_with_handle(1);
+    sm.on_window_created(100, 42);
+    sm.on_window_created(200, 42);
+    let ws_idx = sm.active_workspace_idx();
+    let rect_100 = handle.rect(100).unwrap();
+    let rect_200 = handle.rect(200).unwrap();
+
+    let mut now = Instant::now() + Duration::from_secs(1);
+    begin_pointer_drag(&mut sm, &handle, 100, now);
+    handle.inject_rect(100, rect_200);
+    sm.on_window_moved_at(100, rect_200, now);
+    assert!(!sm.drag.is_idle());
+    assert_eq!(sm.drag.overlap_target(), Some(200));
+
+    now += Duration::from_millis(500);
+    sm.on_system_woke_at(now);
+    assert!(
+        sm.drag.is_idle(),
+        "SystemWoke must cancel an active drag immediately"
+    );
+
+    // Resync commits and 2 s+ pass: [100, 200] never swaps.
+    sm.on_tick_at(now);
+    now += Duration::from_secs(3);
+    sm.on_tick_at(now);
+    assert!(sm.drag.is_idle());
+    assert_eq!(handle.rect(100), Some(rect_100));
+    assert_eq!(handle.rect(200), Some(rect_200));
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&100],
+        rect_100
+    );
+    assert_eq!(
+        sm.workspaces[ws_idx].layout_tiled(sm.gap_inner, sm.gap_outer)[&200],
+        rect_200
     );
 }

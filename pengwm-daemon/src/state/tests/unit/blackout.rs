@@ -13,12 +13,16 @@ fn wake_state_arms_once_paces_probes_and_enforces_deadline() {
     let mut wake = WakeState::default();
     let t0 = Instant::now();
     assert!(!wake.is_pending());
-    assert_eq!(wake.gone_grace(), WakeState::NORMAL_GONE_GRACE);
+    assert_eq!(wake.gone_grace_at(t0), WakeState::NORMAL_GONE_GRACE);
+    assert!(wake.may_recover());
+    assert!(wake.may_judge_ax(t0));
 
     assert!(wake.arm(t0));
     assert!(!wake.arm(t0 + ms(10)), "duplicate wake stays one-shot");
     assert!(wake.is_pending());
-    assert_eq!(wake.gone_grace(), WakeState::WAKE_GONE_GRACE);
+    assert_eq!(wake.gone_grace_at(t0), WakeState::WAKE_GONE_GRACE);
+    assert!(!wake.may_recover());
+    assert!(!wake.may_judge_ax(t0));
 
     // First probe fires immediately; second inside 500ms is throttled.
     assert_eq!(
@@ -56,10 +60,34 @@ fn wake_state_arms_once_paces_probes_and_enforces_deadline() {
     let commit_t = t0 + WakeState::DEADLINE + ms(500);
     wake.commit(commit_t);
     assert!(!wake.is_pending());
-    assert_eq!(wake.gone_grace(), WakeState::NORMAL_GONE_GRACE);
-    assert!(wake.in_settle(commit_t));
-    assert!(wake.in_settle(commit_t + WakeState::WAKE_GONE_GRACE - ms(1)));
-    assert!(!wake.in_settle(commit_t + WakeState::WAKE_GONE_GRACE));
+    assert!(wake.may_recover());
+    assert!(!wake.may_judge_ax(commit_t));
+    assert_eq!(wake.gone_grace_at(commit_t), WakeState::WAKE_GONE_GRACE);
+    assert!(!wake.may_judge_ax(commit_t + WakeState::WAKE_GONE_GRACE - ms(1)));
+    assert_eq!(
+        wake.gone_grace_at(commit_t + WakeState::WAKE_GONE_GRACE - ms(1)),
+        WakeState::WAKE_GONE_GRACE
+    );
+    assert!(wake.may_judge_ax(commit_t + WakeState::WAKE_GONE_GRACE));
+    assert_eq!(
+        wake.gone_grace_at(commit_t + WakeState::WAKE_GONE_GRACE),
+        WakeState::NORMAL_GONE_GRACE
+    );
+
+    wake.record_deferred_fullscreen_probe(42);
+    assert!(
+        wake.arm(commit_t + ms(1)),
+        "wake during settling starts a new blackout"
+    );
+    assert!(wake.is_pending());
+    assert!(!wake.may_judge_ax(commit_t + WakeState::WAKE_GONE_GRACE));
+    let commit2 = commit_t + WakeState::PROBE_INTERVAL;
+    wake.commit(commit2);
+    assert_eq!(
+        wake.drain_deferred_fullscreen_probes_if_settled(commit2 + WakeState::WAKE_GONE_GRACE),
+        vec![42],
+        "re-arming during settle must preserve deferred fullscreen probes"
+    );
 }
 
 #[test]
@@ -95,15 +123,46 @@ fn an_unreadable_element_inside_the_wake_settle_window_is_not_a_death() {
 fn may_judge_gates_on_the_resync_state() {
     let (mut sm, _handle) = setup_with_handle(1);
     let mut now = Instant::now();
-    assert!(sm.may_judge("test sweep"), "no blackout — judgment is free");
+    assert!(
+        sm.may_recover("test sweep"),
+        "normal state permits recovery"
+    );
+    assert!(
+        sm.may_judge_ax("test sweep", now),
+        "normal state permits AX judgments"
+    );
     sm.on_system_woke_at(now);
     assert!(
-        !sm.may_judge("test sweep"),
-        "while a resync is pending, no structural judgment"
+        !sm.may_recover("test sweep"),
+        "while a resync is pending, recovery is paused"
     );
+    assert!(!sm.may_judge_ax("test sweep", now));
     now += WakeState::DEADLINE;
     sm.drive_wake_resync(now);
-    assert!(sm.may_judge("test sweep"));
+    assert!(sm.may_recover("test sweep"));
+    assert!(!sm.may_judge_ax("test sweep", now));
+    assert!(sm.may_judge_ax("test sweep", now + WakeState::WAKE_GONE_GRACE));
+}
+
+#[test]
+fn deferred_fullscreen_probes_drain_sorted_once_after_settle() {
+    let mut wake = WakeState::default();
+    let commit_t = Instant::now();
+    wake.commit(commit_t);
+    wake.record_deferred_fullscreen_probe(3);
+    wake.record_deferred_fullscreen_probe(1);
+    wake.record_deferred_fullscreen_probe(2);
+
+    assert!(wake
+        .drain_deferred_fullscreen_probes_if_settled(commit_t + WakeState::WAKE_GONE_GRACE - ms(1))
+        .is_empty());
+    assert_eq!(
+        wake.drain_deferred_fullscreen_probes_if_settled(commit_t + WakeState::WAKE_GONE_GRACE),
+        vec![1, 2, 3]
+    );
+    assert!(wake
+        .drain_deferred_fullscreen_probes_if_settled(commit_t + WakeState::WAKE_GONE_GRACE)
+        .is_empty());
 }
 
 #[test]

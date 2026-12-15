@@ -680,6 +680,37 @@ impl OsAdapter for MacOsAdapter {
             .collect()
     }
 
+    fn probe_ax_ready(&self, pids: &[i32]) -> bool {
+        let mut levels: Option<HashMap<WindowId, i32>> = None;
+        for &pid in pids {
+            let Some(app) = (unsafe { ax_element::create_app_element(pid) }) else {
+                continue;
+            };
+            let Some(windows) = (unsafe { ax_element::windows_for_app_element_raw(app.ptr()) })
+            else {
+                continue;
+            };
+            for (element, wid) in windows {
+                let class = match self.observation.cached_class_status_for_pid(wid, pid) {
+                    Some((class, _)) => class,
+                    None => {
+                        unsafe { ax_element::apply_messaging_timeout(element.ptr()) };
+                        resolve_uncached_class(
+                            wid,
+                            &mut levels,
+                            cg_window_level::window_levels,
+                            || unsafe { ax_element::classify(element.ptr()) },
+                        )
+                    }
+                };
+                if class.is_manageable() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn focused_window_for_pid(&self, pid: i32) -> Option<WindowId> {
         let app = self.app_element_for(pid)?;
         unsafe { ax_element::focused_window_for_app_element(app.ptr()) }

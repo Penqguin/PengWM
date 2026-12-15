@@ -31,6 +31,7 @@ mod tests;
 mod untracked;
 use self::display::DisplaySet;
 use self::drag::DragState;
+pub use self::drag::PointerDragSignal;
 use self::layout_writer::LayoutWriter;
 use self::store::WindowStore;
 
@@ -516,7 +517,7 @@ impl StateManager {
     }
 
     pub(super) fn apply_layout_at(&mut self, workspace_idx: usize, now: Instant) {
-        self.fill_workspace_slots(workspace_idx);
+        self.fill_workspace_slots_at(workspace_idx, now);
         let rects = self.workspaces[workspace_idx].layout(self.gap_inner, self.gap_outer);
         let top_edge_tiles = self.workspaces[workspace_idx].top_edge_tiles(&rects);
 
@@ -551,14 +552,20 @@ impl StateManager {
             &rects,
             &top_edge_tiles,
             &*self.os,
-            self.wake.gone_grace(),
+            self.wake.gone_grace_at(now),
             now,
         );
-        for window_id in effects.probe_fullscreen {
-            self.try_park_fullscreen(window_id);
-        }
-        for window_id in effects.untrack {
-            self.on_window_unlisted(window_id);
+        if self.wake.may_judge_ax(now) {
+            for window_id in effects.probe_fullscreen {
+                self.try_park_fullscreen_at(window_id, now);
+            }
+            for window_id in effects.untrack {
+                self.on_window_unlisted(window_id);
+            }
+        } else {
+            for window_id in effects.probe_fullscreen {
+                self.wake.record_deferred_fullscreen_probe(window_id);
+            }
         }
     }
 
