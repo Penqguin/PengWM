@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.30 — Fullscreen Space limbo and locked workspace indicator (2026-12-18)
+
+- Treat macOS native fullscreen Spaces (`type 4`) as Space limbo alongside non-first user desktops (keeping `type 2` system Spaces such as Mission Control exempt), locking that display's Desktop-1 workspace so accidental workspace switches while in fullscreen cannot trap hidden workspaces behind a fullscreen app.
+- Fix `workspace-N` and `move-window-to-workspace-N` gating across global-pool workspaces: refuse pulling hidden workspaces onto a Space-limbo display and refuse targeting a locked visible workspace, while allowing focus-only jumps to managed displays and allowing managed displays to pull or move windows into hidden workspaces whose last monitor entered Space limbo.
+- Skip Space-limbo displays in directional monitor commands (`focus-display-*`, `move-window-to-display-*`) on 3+ monitor setups while keeping escape from Space-limbo displays working.
+- Track `focused_output` when `Cmd+Tab` / app activation focuses a fullscreen-parked window (matching clicks) and defer fullscreen exit reconciliation while its display is in Space limbo.
+- Add hot-reloadable top-level `locked_indicator = true` setting that flashes a monochrome `"{number} · {name} · locked"` pill on refused `workspace-N` requests and shows a muted monochrome `locked` badge in the Menubar dropdown.
+- Amend `ADR-0007` and update `CONTEXT.md`, `GLOSSARY.md`, architecture, specs, and user documentation.
+
 ## v0.6.29 — Prevent post-wake window position swaps (2026-12-15)
 
 - Fix windows swapping positions inside a workspace after wake by deepening `DragState` into a pointer-grounded, workspace-bound module backed by the passive `ListenOnly` `ClickTap` (`PointerDragSignal`), preventing OS/wake `WindowMoved` notifications, hidden-workspace clamps, magnified overlays, or unreadable live geometry from triggering phantom swaps or blackout snap-backs.
