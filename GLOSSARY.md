@@ -13,9 +13,10 @@ comes from the design skill, not this file.
   Workspace's remembered window and, when switch protection permits,
   DisplaySet's focused output. Activation and delta-gated reconciliation
   supersede switch protection when OS focus moved to a different visible
-  window; store-tracked Untracked overlays update focused output via their
-  display without altering workspace focus. Acceptance never reveals a
-  hidden workspace.
+  window; store-tracked Untracked overlays and fullscreen-parked windows
+  update focused output via their display without altering workspace focus
+  (while hidden/minimized parks remain ignored and switch protection blocks
+  late notifications). Acceptance never reveals a hidden workspace.
 - **Focus reconciliation** — Delta-gated OS focus sync owned by
   `state::focus` at command entry and on the periodic sweep: reads live OS
   `(frontmost pid, focused window)` and runs focus acceptance only when OS
@@ -66,14 +67,16 @@ comes from the design skill, not this file.
   to its cause; it does not reclassify the window's routing verdict.
 
 - **Native-Space gate / Space limbo** — The per-display transition between
-  the first user desktop, which PengWM manages, and later user desktops,
-  where it preserves window membership but pauses management actions. Owned
+  the first user desktop, which PengWM manages, and later user desktops or
+  native fullscreen Spaces (`type 4`), where it preserves window membership
+  and locks the Desktop-1 workspace while pausing management actions (system
+  Spaces `type 2` stay exempt). Owned
   privately by `SpaceGate` in `state::space_gate` (limbo displays,
   deferred hides, two-tier poll throttle — 100 ms while in limbo or within
   the 1 s post-`ActiveSpaceDidChange` settle window, 2 s idle safety-net on
   Desktop 1 — plus immediate notification/command refresh and fail-open
   recovery), with all hide actuation executing through unified
-  `hide_windows_for_workspace`.
+  `hide_windows_for_workspace` and optional `locked_indicator` UI feedback.
 
 - **Routing verdict** — The store's durable answer to "what is this window
   to me": `Tiled`, `Popup`, or `Untracked`. Recorded once at routing in

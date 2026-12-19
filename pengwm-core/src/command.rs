@@ -202,11 +202,16 @@ pub struct PillCard {
     pub number: usize,
     pub name: String,
     pub focused: bool,
+    pub locked: bool,
 }
 
 impl PillCard {
     pub fn label(&self) -> String {
-        format!("{} · {}", self.number, self.name)
+        if self.locked {
+            format!("{} · {} · locked", self.number, self.name)
+        } else {
+            format!("{} · {}", self.number, self.name)
+        }
     }
 }
 
@@ -215,6 +220,7 @@ pub struct BarWorkspace {
     pub name: String,
     pub window_count: usize,
     pub active: bool,
+    pub locked: bool,
     /// Display names of the apps owning each window in this workspace (e.g.
     /// `["Safari", "Terminal"]`). One entry per window; consumers that only
     /// need counts ignore it.

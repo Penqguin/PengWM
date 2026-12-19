@@ -2,8 +2,9 @@
 //!
 //! PengWM manages only the first user desktop of each display. macOS
 //! Spaces are per display (with "Displays have separate Spaces"), so the
-//! gate is per display too: while display A shows Desktop 2, its windows
-//! are not touched, while display B on Desktop 1 stays fully managed.
+//! gate is per display too: while display A is in Space limbo (Desktop 2+
+//! or a native fullscreen Space), its windows are not touched, while
+//! display B on Desktop 1 stays fully managed.
 //!
 //! The rule is an *action* gate, not a membership filter: the model keeps
 //! tracking windows wherever they are, and every OS-visible write
@@ -235,10 +236,11 @@ impl StateManager {
 
         if !transition.entered.is_empty() {
             self.retain_workspace_pills();
+            self.publish_bar_state();
         }
         for monitor in transition.entered {
             log::info!(
-                "display {} entered a non-first native desktop — WM idle there until it returns",
+                "display {} entered Space limbo (non-first desktop or fullscreen) — WM idle there until it returns",
                 monitor
             );
             self.cancel_drag_for_display(monitor);
@@ -300,7 +302,7 @@ impl StateManager {
         self.publish_bar_state();
     }
 
-    fn drain_deferred_hides(&mut self, now: Instant) {
+    pub(super) fn drain_deferred_hides(&mut self, now: Instant) {
         let workspaces = &self.workspaces;
         let displays = &self.displays;
         let ready = self

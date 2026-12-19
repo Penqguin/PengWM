@@ -25,6 +25,7 @@ pub const SCROLL_THUMB_MIN_HEIGHT: f64 = 24.0;
 /// Height of one strip of cached menu rows in points. Small strips keep the
 /// maximum allocation within two strips of the viewport height.
 pub const ROW_TILE_HEIGHT: f64 = 128.0;
+pub const LOCKED_LABEL: &str = "locked";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect2D {
@@ -135,6 +136,7 @@ pub struct RowLayout {
 pub struct WorkspaceRow<'a> {
     pub label: &'a str,
     pub active: bool,
+    pub locked: bool,
     pub count: Option<usize>,
 }
 
@@ -188,6 +190,7 @@ impl DropdownLayout {
         Some(WorkspaceRow {
             label: &ws.name,
             active: ws.active,
+            locked: ws.locked,
             count: (ws.window_count > 0).then_some(ws.window_count),
         })
     }

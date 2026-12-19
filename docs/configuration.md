@@ -28,6 +28,7 @@ Run `pengwm reload-config` to reload explicitly.
 | `prefix_timeout_ms`    | int    | `1000`  | How long the prefix stays armed for follow-ups, in milliseconds |
 | `pill_enabled`         | bool   | `true`  | Show centered workspace pills after explicit workspace requests |
 | `pill_duration_ms`     | int    | `500`   | How long workspace pills remain visible, in milliseconds |
+| `locked_indicator`     | bool   | `true`  | Show a monochrome locked pill (`"{number} · {name} · locked"`) on refused workspace switches and a muted `locked` indicator in the menubar for displays in Space limbo (respects `pill_enabled` and `[menubar] enabled`; hot-reloadable) |
 
 For example, start with smaller gaps and room for six tiles per workspace.
 
@@ -134,8 +135,10 @@ skeleton metadata, plus verified live-window homes and pending overflow order.
 
 ## Menubar & Headless Mode
 
-The menu-bar item lists workspaces and their apps, marks the active workspace,
-and switches workspaces when you click one. **Quit PengWM** behaves like
+The menu-bar item lists workspaces and their apps, marks the active workspace
+(and shows a muted monochrome `locked` indicator on rows locked to a
+Space-limbo display when `locked_indicator = true`), and switches workspaces when
+you click one. **Quit PengWM** behaves like
 [`pengwm quit`](commands.md#quit). Long lists scroll within a panel up to 400 points tall
 or 70% of the usable screen height, whichever is smaller.
 
@@ -177,20 +180,44 @@ magnify_ratio = 0.75
 
 ### Native Spaces
 
-PengWM manages only the first user desktop of each display; later native
-Spaces are left untouched (per display, so a first-desktop monitor stays
-fully managed while another is away). Fullscreen spaces are exempt. This
-is always on and has no config key — see
-[ADR-0007](adr/0007-native-space-gate.md). The detector is a read-only
-SkyLight query; if it is unavailable the WM fails open and manages every
-display.
+PengWM manages only the first user desktop of each display. Both later user
+desktops (Desktop 2+) and native fullscreen Spaces put that display in **Space
+limbo** while system Spaces (such as Mission Control) remain exempt. This is
+per display, so a first-desktop monitor stays fully managed while another is in
+Space limbo (and single-monitor setups freeze actions and lock the Desktop-1
+workspace while away).
+
+While a display is in Space limbo, its Desktop-1 workspace stays locked there
+and commands acting on it are refused. From a managed display, you can still
+pull or move windows to any hidden workspace in the global pool (even if it was
+last shown on a now-limbo display); from a Space-limbo display, switching to a
+workspace already visible on a managed display moves focus there, and
+directional monitor commands (`focus-display-*`, `move-window-to-display-*`)
+can escape limbo or skip over limbo displays on 3+ monitor setups.
+
+The Space gate itself is always on and has no disable key — see
+[ADR-0007](adr/0007-native-space-gate.md). Top-level `locked_indicator`
+(default `true`, hot-reloadable) toggles the monochrome locked pill flashed on
+refused `workspace-N` requests and the muted `locked` indicator in the menubar
+dropdown (respecting `pill_enabled` and `[menubar] enabled`). The detector is
+a read-only SkyLight query; if it is unavailable the WM fails open and manages
+every display.
 
 ### Fullscreen
 
-With `fullscreen = "park"` (default), entering macOS fullscreen frees the
-window's tile slot so the remaining windows fill the space. Leaving fullscreen
-returns the window to its workspace. If the workspace filled up in the
-meantime, the window waits there as an overlay.
+Entering macOS native fullscreen moves the display to a native fullscreen Space,
+putting that display in **Space limbo** alongside Desktop 2+ Spaces (see
+[Native Spaces](#native-spaces) and [ADR-0007](adr/0007-native-space-gate.md)).
+PengWM locks the display's Desktop-1 workspace and refuses layout, focus,
+close, resize, and workspace actions on that display while it remains in
+fullscreen, though focusing a fullscreen-parked window via click or `Cmd+Tab`
+still updates `focused_output` to that display.
+
+With `fullscreen = "park"` (default), entering macOS fullscreen still frees the
+window's tile slot in the model so remaining siblings reflow when the display
+returns to Desktop 1; exit reconciliation waits until the display leaves Space
+limbo before returning the window to its workspace (as an overlay if the
+workspace filled up in the meantime).
 While fullscreened macOS owns the window's geometry; PengWM makes no writes
 to it. Hiding or minimizing a fullscreened window hands it to the normal
 hide flow (it returns through un-hide, not through un-fullscreen). Popups

@@ -29,7 +29,7 @@ impl StateManager {
         }
         if self.command_refused_by_space_gate(&cmd) {
             log::info!(
-                "command {:?} refused — the acting display shows a non-first native desktop",
+                "command {:?} refused — the acting display is in Space limbo",
                 cmd
             );
             if let Some(tx) = tx {
@@ -179,11 +179,17 @@ impl StateManager {
             );
             return;
         };
-        if !self.workspace_may_act(target) {
+        let acting_mon = self
+            .displays
+            .visible_monitor_of(target)
+            .unwrap_or(self.workspaces[current_idx].monitor_id);
+        if !self.display_may_act(acting_mon) {
             log::info!(
-                "Workspace switch to {} refused — its display shows a non-first native desktop",
-                n
+                "Workspace switch to {} refused — display {} is in Space limbo",
+                n,
+                acting_mon
             );
+            self.flash_locked_pill(acting_mon);
             return;
         }
         let display_snapshot = self.os.active_displays();
@@ -208,9 +214,14 @@ impl StateManager {
             self.cancel_drag_for_workspace(idx);
         }
 
-        let previous_window = self.workspaces[current_idx]
-            .focused_window_id()
-            .or_else(|| self.observed_os_window());
+        let previous_window = if self.workspace_may_act(current_idx) {
+            self.workspaces[current_idx]
+                .focused_window_id()
+                .or_else(|| self.observed_os_window())
+        } else {
+            self.observed_os_window()
+                .or_else(|| self.workspaces[current_idx].focused_window_id())
+        };
         let retained_overlay = (!dec.focus_only)
             .then(|| {
                 self.focused_cross_workspace_overlay_on(
@@ -228,6 +239,12 @@ impl StateManager {
             });
 
         self.carry_overflow_at(current_idx, dec.show, now);
+        // Only focus a carried traveling overlay if `carry_overflow_at`
+        // actually moved it to `dec.show` (it skips Space-limbo / blackout ends).
+        let carried_focus = carried_focus.filter(|id| {
+            self.workspaces[dec.show].find_window(*id).is_some()
+                || self.workspaces[dec.show].pending_window(*id).is_some()
+        });
         let focus = carried_focus
             .or(dec.focus)
             .or_else(|| self.workspaces[dec.show].focused_window_id());
@@ -301,22 +318,49 @@ impl StateManager {
 
     pub(super) fn move_focused_to_workspace(&mut self, target: usize) {
         let current = self.active_workspace_idx();
-        if target == current {
+        if target == current || current >= self.workspaces.len() || target >= self.workspaces.len()
+        {
             return;
         }
-        // Both ends must be managed surfaces: the source acts, and the
-        // destination would receive (and be hidden on) a gated display.
-        if !self.workspace_may_act(current) || !self.workspace_may_act(target) {
+        if !self.workspace_may_act(current) {
             log::info!(
-                "move to workspace {} refused — a display shows a non-first native desktop",
-                target
+                "move to workspace {} refused — source display {} is in Space limbo",
+                target,
+                self.workspaces[current].monitor_id
             );
             return;
         }
-        if let Some(wid) = self.workspaces[current].focused_window_id() {
-            self.transfer_window(current, target, wid);
-            self.workspaces[target].focus_window(wid);
+        let target_visible_mon = self.displays.visible_monitor_of(target);
+        if let Some(target_mon) = target_visible_mon {
+            if !self.display_may_act(target_mon) {
+                log::info!(
+                    "move to workspace {} refused — target display {} is in Space limbo",
+                    target,
+                    target_mon
+                );
+                return;
+            }
         }
+        let Some(wid) = self.workspaces[current].focused_window_id() else {
+            return;
+        };
+        if target_visible_mon.is_none() && !self.workspace_may_act(target) {
+            let mon_id = self.workspaces[current].monitor_id;
+            let origin = self.workspaces[current].monitor_origin();
+            let size = self.workspaces[current].monitor_size();
+            self.workspaces[target].reseat(mon_id, origin, size);
+            self.drain_deferred_hides(Instant::now());
+        }
+        self.transfer_window(current, target, wid);
+        self.workspaces[target].focus_window(wid);
+    }
+
+    fn managed_direction_target(&self, current_idx: usize, direction: Direction) -> Option<usize> {
+        let displays = self.os.active_displays();
+        self.displays
+            .direction_target(&self.workspaces, current_idx, direction, &displays, |mon| {
+                self.display_may_act(mon)
+            })
     }
 
     /// Move a focused pending overlay to the display in `direction`.
@@ -328,11 +372,7 @@ impl StateManager {
         id: WindowId,
         now: Instant,
     ) {
-        let displays = self.os.active_displays();
-        let Some(target) =
-            self.displays
-                .direction_target(&self.workspaces, idx, direction, &displays)
-        else {
+        let Some(target) = self.managed_direction_target(idx, direction) else {
             return;
         };
         if !self.transfer_pending_window(idx, target, id) {
@@ -350,28 +390,19 @@ impl StateManager {
         if current_idx >= self.workspaces.len() {
             return;
         }
-        let displays = self.os.active_displays();
-        let target_idx = match self.displays.direction_target(
-            &self.workspaces,
-            current_idx,
-            direction,
-            &displays,
-        ) {
-            Some(idx) => idx,
-            None => {
-                log::debug!(
-                    "focus_display {:?} no target from workspace {}",
-                    direction,
-                    current_idx
-                );
-                return;
-            }
+        let Some(target_idx) = self.managed_direction_target(current_idx, direction) else {
+            log::debug!(
+                "focus_display {:?} no target from workspace {}",
+                direction,
+                current_idx
+            );
+            return;
         };
         // Always land focused_output even when the target workspace is empty.
         let target_mon = self.workspaces[target_idx].monitor_id;
         if !self.display_may_act(target_mon) {
             log::info!(
-                "focus_display {:?} refused — display {} shows a non-first native desktop",
+                "focus_display {:?} refused — display {} is in Space limbo",
                 direction,
                 target_mon
             );
@@ -405,11 +436,7 @@ impl StateManager {
         if current_idx >= self.workspaces.len() {
             return;
         }
-        let displays = self.os.active_displays();
-        let Some(target_idx) =
-            self.displays
-                .direction_target(&self.workspaces, current_idx, direction, &displays)
-        else {
+        let Some(target_idx) = self.managed_direction_target(current_idx, direction) else {
             return;
         };
         self.move_focused_to_workspace(target_idx);
@@ -435,9 +462,9 @@ impl StateManager {
         )
     }
 
-    /// Refuse active-workspace commands while the focused display shows a
-    /// non-first native desktop. Commands with their own target resolution
-    /// (`Workspace`, `FocusDisplay`, `MoveWindowToDisplay`,
+    /// Refuse active-workspace commands while the focused display is in Space
+    /// limbo (non-first desktop or fullscreen). Commands with their own target
+    /// resolution (`Workspace`, `FocusDisplay`, `MoveWindowToDisplay`,
     /// `MoveWindowToWorkspace`, `TogglePopout`) gate at the resolved ends.
     fn command_refused_by_space_gate(&self, cmd: &Command) -> bool {
         let acts_on_active = matches!(

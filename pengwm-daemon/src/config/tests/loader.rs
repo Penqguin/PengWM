@@ -203,6 +203,7 @@ restore_last_session = false
 focus_first_on_switch = true
 pill_enabled = false
 pill_duration_ms = 750
+locked_indicator = false
 main_ratio = 0.7
 prefix = "ctrl-a"
 prefix_timeout_ms = 2000
@@ -241,6 +242,7 @@ monitor = "Built-in Retina Display"
     assert!(settings.focus_first_on_switch);
     assert!(!settings.pill_enabled);
     assert_eq!(settings.pill_duration_ms, 750);
+    assert!(!settings.locked_indicator);
     assert!((settings.main_ratio - 0.7).abs() < f64::EPSILON);
     assert_eq!(settings.prefix, "ctrl-a");
     assert_eq!(settings.prefix_timeout_ms, 2000);
@@ -287,6 +289,7 @@ restore_last_session = true
 focus_first_on_switch = false
 pill_enabled = true
 pill_duration_ms = 500
+locked_indicator = true
 main_ratio = 0.6
 prefix = "alt-space"
 prefix_timeout_ms = 1000
@@ -312,6 +315,7 @@ apps = ["Ghostty"]
         load_from(&path).expect("default settings keys must never collide with keybinds");
     assert_eq!(settings.prefix, "alt-space");
     assert_eq!(settings.gap_outer, 10);
+    assert!(settings.locked_indicator);
     assert!(
         keybinds
             .bindings
@@ -319,6 +323,14 @@ apps = ["Ghostty"]
             .any(|b| matches!(b.action, Command::Workspace { id: 1 })),
         "keybindless settings file carries default keybinds"
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn locked_indicator_defaults_to_true_when_omitted() {
+    let path = temp_config("locked-indicator-default.toml", "gap_outer = 10\n");
+    let (settings, _) = load_from(&path).expect("omitted locked_indicator decodes");
+    assert!(settings.locked_indicator);
     let _ = std::fs::remove_file(&path);
 }
 

@@ -71,6 +71,14 @@ impl DisplaySet {
         self.active.get(&monitor).copied()
     }
 
+    /// Monitor currently displaying workspace `idx`, if it is visible anywhere.
+    pub fn visible_monitor_of(&self, idx: usize) -> Option<u32> {
+        self.active
+            .iter()
+            .find(|(_, &active_idx)| active_idx == idx)
+            .map(|(&mon, _)| mon)
+    }
+
     /// Whether flat workspace `idx` is the visible one on its monitor.
     pub fn is_visible(&self, idx: usize, workspaces: &[Workspace]) -> bool {
         if idx >= workspaces.len() {
@@ -115,11 +123,7 @@ impl DisplaySet {
         if target == current || current >= workspaces.len() {
             return None;
         }
-        let other_output = self
-            .active
-            .iter()
-            .find(|(_, &idx)| idx == target)
-            .map(|(&mon, _)| mon);
+        let other_output = self.visible_monitor_of(target);
         match other_output {
             Some(other) if other != here => {
                 // i3 rule: a workspace stays attached to the output it is
@@ -174,23 +178,24 @@ impl DisplaySet {
         }
     }
 
-    /// Visible-or-first workspace on the display in `direction` from
-    /// `current`'s monitor. `None` when there is no display that way, or it
-    /// owns no workspace. Answers the first half of both cross-display
-    /// commands so neither re-branches on direction + fallback. Pure over
-    /// the display snapshot the caller already fetched.
+    /// Visible-or-first workspace on the closest allowed display in `direction`
+    /// from `current`'s monitor, skipping displays where `allow_monitor` is false.
+    /// `None` when there is no allowed display that way, or it owns no workspace.
+    /// Pure over the display snapshot the caller already fetched.
     pub fn direction_target(
         &self,
         workspaces: &[Workspace],
         current: usize,
         direction: Direction,
         displays: &[DisplayInfo],
+        allow_monitor: impl Fn(u32) -> bool,
     ) -> Option<usize> {
         if current >= workspaces.len() {
             return None;
         }
         let current_mon = workspaces[current].monitor_id;
-        let target_mon = Self::display_in_direction(displays, current_mon, direction)?;
+        let target_mon =
+            Self::display_in_direction(displays, current_mon, direction, allow_monitor)?;
         self.visible_or_first(target_mon, workspaces)
     }
 
@@ -246,18 +251,19 @@ impl DisplaySet {
         self.index_of_name(workspaces, name)
     }
 
-    /// Closest display in `direction` from `from`, by center-to-center vector.
+    /// Closest allowed display in `direction` from `from`, by center-to-center vector.
     fn display_in_direction(
         displays: &[DisplayInfo],
         from: u32,
         direction: Direction,
+        allow_monitor: impl Fn(u32) -> bool,
     ) -> Option<u32> {
         let from_disp = displays.iter().find(|d| d.id == from)?;
         let from_cx = from_disp.origin.0 as f64 + from_disp.size.0 as f64 / 2.0;
         let from_cy = from_disp.origin.1 as f64 + from_disp.size.1 as f64 / 2.0;
         let mut best: Option<(u32, f64)> = None;
         for d in displays {
-            if d.id == from {
+            if d.id == from || !allow_monitor(d.id) {
                 continue;
             }
             let cx = d.origin.0 as f64 + d.size.0 as f64 / 2.0;

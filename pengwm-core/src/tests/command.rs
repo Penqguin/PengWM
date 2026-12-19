@@ -126,6 +126,19 @@ fn pill_card_label_formats_number_and_name() {
         number: 2,
         name: "work".into(),
         focused: true,
+        locked: false,
     };
     assert_eq!(card.label(), "2 · work");
+}
+
+#[test]
+fn pill_card_label_appends_locked_when_locked() {
+    let card = PillCard {
+        display_id: 1,
+        number: 2,
+        name: "work".into(),
+        focused: true,
+        locked: true,
+    };
+    assert_eq!(card.label(), "2 · work · locked");
 }

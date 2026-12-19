@@ -120,10 +120,13 @@ See [window settings](configuration.md#windows).
 
 ## "PengWM doesn't manage my other desktops"
 
-Switch the affected display back to its first desktop in Mission Control.
-PengWM keeps tracking windows while the display shows a later desktop and
-resumes managing them on return. Other displays on their first desktop
-keep working, and fullscreen apps follow their own handling.
+Switch the affected display back to its first desktop in Mission Control (or
+exit macOS native fullscreen on that display). Both non-first desktops and
+native fullscreen Spaces put the display in **Space limbo**: PengWM locks its
+Desktop-1 workspace there, refuses commands acting on it (optionally flashing
+a monochrome `locked` pill on refused workspace switches), keeps tracking
+windows in the background, and resumes managing the display on return. Other
+displays on their first desktop keep working.
 See [Native Spaces](configuration.md#native-spaces).
 
 ## "Displays have separate Spaces" keeps coming up

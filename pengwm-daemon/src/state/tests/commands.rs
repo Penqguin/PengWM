@@ -66,22 +66,20 @@ fn workspace_pills_exclude_gated_displays_and_refused_requests() {
     let (mut sm, handle) = setup_with_handle(2);
     handle.set_first_desktop(2, false);
     sm.refresh_space_gate_for_test();
-    let (tx, rx) = mpsc::sync_channel(64);
-    sm.ui = UiHandle::from_channel(tx);
+    let rx = attach_bar_channel(&mut sm);
 
     sm.on_command(Command::Workspace { id: 1 }, None);
-    let cards = std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|message| match message {
-            BarMessage::Pill { cards, .. } => Some(cards),
-            _ => None,
-        })
-        .expect("allowed display should flash");
+    let cards = drain_pill_cards(&rx).expect("allowed display should flash");
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].display_id, 1);
 
     sm.on_command(Command::Workspace { id: 2 }, None);
-    assert!(!std::iter::from_fn(|| rx.try_recv().ok())
-        .any(|message| matches!(message, BarMessage::Pill { .. })));
+    let locked_cards =
+        drain_pill_cards(&rx).expect("refused switch to gated display should flash a locked pill");
+    assert_eq!(locked_cards.len(), 1);
+    assert_eq!(locked_cards[0].display_id, 2);
+    assert!(locked_cards[0].locked);
+    assert_eq!(locked_cards[0].label(), "2 · ws-2 · locked");
 }
 
 #[test]

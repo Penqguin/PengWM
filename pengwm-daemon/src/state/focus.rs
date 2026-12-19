@@ -382,10 +382,33 @@ impl StateManager {
         now: Instant,
         supersede_switch: bool,
     ) {
-        // Ignore focus from parked windows (hidden parks steal focus via
-        // clamped title bars; fullscreen parks have no tree slot to focus).
-        if self.store.is_parked(window_id) {
-            log::debug!("on_window_focused: ignoring parked window {}", window_id);
+        // Ignore focus from hidden-parked windows (hidden parks steal focus
+        // via clamped title bars).
+        if self.store.is_hidden(window_id) {
+            log::debug!(
+                "on_window_focused: ignoring hidden-parked window {}",
+                window_id
+            );
+            return;
+        }
+        // Fullscreen-parked windows live on their own native Space: track
+        // `focused_output` on Cmd+Tab / app activation without touching trees.
+        if self.store.is_fullscreen_parked(window_id) {
+            let displays = self.os.active_displays();
+            let mon_id = self
+                .os
+                .window_rect(window_id)
+                .and_then(|rect| super::untracked::display_containing_point(&displays, rect))
+                .or_else(|| {
+                    self.store
+                        .parked_idx(window_id)
+                        .and_then(|idx| self.workspaces.get(idx))
+                        .map(|ws| ws.monitor_id)
+                });
+            if let Some(mon_id) = mon_id {
+                self.apply_output_focus_with_switch_guard(window_id, mon_id, now, supersede_switch);
+                self.publish_bar_state();
+            }
             return;
         }
         // Fast path into fullscreen parking when entering fullscreen fires focus.
@@ -437,8 +460,9 @@ impl StateManager {
         // hidden members, even after this deadline has expired.
         if let Some(until) = self.focus.switch_until {
             if now < until {
-                let is_previous = self.is_switch_previous_window(window_id);
-                if supersede_switch && !is_previous {
+                let suppressed =
+                    self.is_switch_previous_window(window_id) || self.store.is_parked(window_id);
+                if supersede_switch && !suppressed {
                     self.clear_switch_protection();
                 } else {
                     return;

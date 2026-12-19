@@ -264,17 +264,38 @@ strip of their own monitor by default, far offscreen if configured).
 ## Native-Space gate
 
 PengWM manages only each display's **first user desktop** (ADR-0007).
-macOS Spaces are per display, so the gate is per display: display A on
-Desktop 2 is idle while display B on Desktop 1 stays fully managed.
+macOS Spaces are per display, so the gate is per display: display A in
+**Space limbo** is frozen while display B on Desktop 1 stays fully managed.
+Single-monitor setups follow the same freeze/lock rules when entering Space
+limbo.
 
 - **Detector:** `macos/spaces.rs` reads SkyLight's
   `SLSCopyManagedDisplaySpaces` (read-only SPI; no SIP changes). A display
-  is gated when its current space is type `0` and is not the first type-`0`
-  space in that display's ordered list. Fullscreen (`4`) and system (`2`)
-  spaces are exempt. Detector unavailable → fail open, log once.
+  enters **Space limbo** when its current space is a non-first type-`0`
+  desktop or a native fullscreen space (`type 4`). System (`type 2`, e.g.
+  Mission Control) spaces remain exempt. Detector unavailable → fail open,
+  log once.
 - **Action gate, not membership filter:** `apply_layout`, hide placements,
-  raises, focus calls and commands are suppressed on a gated display;
-  windows stay tracked and routed so the model is intact on return.
+  raises, focus calls and acting commands are suppressed on a gated display
+  and its Desktop-1 workspace stays locked there; windows stay tracked and
+  routed (including `ParkReason::Fullscreen`) so the model is intact on
+  return.
+- **Command gating & global pool:**
+  - `workspace-N` refuses hidden-workspace requests when `focused_output` is
+    in Space limbo (never silently redirects) and refuses switching to a
+    workspace locked behind a Space-limbo display; it allows focus-only
+    jumps from a limbo display to a workspace visible on another managed
+    display, and allows pulling any hidden workspace onto a managed display
+    (even if last shown on a now-limbo display, reseating it).
+  - `move-window-to-workspace-N` requires a managed source display and a
+    managed visible destination display, while allowing moves from a managed
+    display into any hidden workspace (reseating onto the source display so
+    the moved window hides immediately).
+  - Directional monitor commands (`focus-display-*`,
+    `move-window-to-display-*`) allow escaping a limbo display to a managed
+    display, refuse targeting a limbo display, and skip over intermediate
+    limbo displays on 3+ monitors to land on the next managed display in
+    that direction.
 - **Deferred hides:** a hide that cannot be written is queued by window +
   workspace; the return resync drains it before re-tiling. Stale entries
   (moved/destroyed/visible workspace) are dropped.
@@ -285,9 +306,21 @@ Desktop 2 is idle while display B on Desktop 1 stays fully managed.
   command. Entering limbo cancels drags only on the entering display
   (`cancel_drag_for_display`, preserving drags on other first-desktop
   displays); leaving runs a scoped resync.
-- **Judgment shields:** listing-omission untracks, misplaced sweeps and
-  hidden-state reconciles skip windows homed to a gated display; their
-  AX evidence is ambiguous across a Space transition.
+- **Judgment shields & focus tracking:** listing-omission untracks,
+  misplaced sweeps, hidden-state reconciles, and fullscreen exit reconciles
+  skip windows homed to a gated display until it returns to Desktop 1; their
+  AX evidence is ambiguous across a Space transition. Focusing a
+  fullscreen-parked window (via click or `Cmd+Tab` / app activation) still
+  updates `focused_output` to that display (while hidden/minimized parks
+  remain ignored and switch protection still blocks late notifications).
+- **Locked indicator:** when `locked_indicator = true` (default,
+  hot-reloadable), a `workspace-N` request refused due to a Space-limbo
+  display flashes a monochrome locked pill (`"{number} · {name} · locked"`)
+  only on that locked display (respecting `pill_enabled`, leaving unrelated
+  switches on other displays quiet on locked displays, and keeping
+  non-workspace refused commands silent), and the menubar dropdown shows a
+  muted monochrome `locked` indicator on locked workspace rows (respecting
+  `[menubar] enabled`).
 
 ## Data Flow
 
@@ -417,5 +450,9 @@ StateManager ── UiHandle ──▶ macos::menubar (NSStatusItem + CPU-drawn 
   `setReleasedWhenClosed(false)` and closes/orders out windows on hide so no
   backing store lingers while idle; `NSScreen::screens()` stays fresh on
   hotplug via `NSApplication.run()` +
-  `NSApplicationDidChangeScreenParametersNotification`.
+  `NSApplicationDidChangeScreenParametersNotification`. When
+  `locked_indicator = true`, `macos::hud` also renders monochrome locked
+  pills on Space-limbo displays for refused `workspace-N` requests, and
+  `macos::menubar` shows a muted monochrome `locked` indicator on locked
+  workspace rows.
 

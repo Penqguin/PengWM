@@ -9,10 +9,9 @@
 //!
 //! Gate semantics: a display is on its first desktop iff its current space
 //! is the first user desktop (`type 0`) in that display's ordered space
-//! list. Fullscreen (`type 4`) and system (`type 2`) spaces are exempt —
-//! the existing fullscreen parking machinery owns those transitions. A
-//! display missing from the snapshot is treated as allowed by the state
-//! layer (fail open).
+//! list. Fullscreen (`type 4`) spaces enter Space limbo (gated), while
+//! system (`type 2`) spaces stay exempt. A display missing from the snapshot
+//! is treated as allowed by the state layer (fail open).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,6 +29,9 @@ const SKYLIGHT_PATH: &str =
 /// SkyLight's space type for a normal user desktop.
 pub const SPACE_TYPE_USER: u32 = 0;
 
+/// SkyLight's space type for a native-fullscreen space.
+pub const SPACE_TYPE_FULLSCREEN: u32 = 4;
+
 /// One display's native-space state, as answered by the WindowServer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplaySpaceState {
@@ -44,6 +46,9 @@ pub struct DisplaySpaceState {
 impl DisplaySpaceState {
     /// The gate decision: true when the WM may act on this display.
     pub fn on_first_desktop(&self) -> bool {
+        if self.current_type == SPACE_TYPE_FULLSCREEN {
+            return false;
+        }
         if self.current_type != SPACE_TYPE_USER {
             return true;
         }

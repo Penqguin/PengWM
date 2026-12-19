@@ -19,9 +19,14 @@ Status: Implemented, 2026-11-04; interactive macOS validation pending.
 - On each explicit workspace request, show each managed monitor's current
   workspace and highlight only the destination monitor. This applies to one,
   two, or more monitors and to empty destination workspaces.
-- Respect the native-Space gate in ADR-0007: excluded displays receive no pill;
-  refused workspace requests do not flash. Background workspace changes do not
-  trigger pills.
+- Respect the native-Space gate in [ADR-0007](../adr/0007-native-space-gate.md):
+  displays in Space limbo (Desktop 2+ or native fullscreen `type 4`) receive
+  no regular workspace pills during unrelated switches, and non-workspace
+  refused commands stay silent. When top-level `locked_indicator = true`
+  (default, hot-reloadable, respecting `pill_enabled`), a `workspace-N`
+  request refused because of a Space-limbo display flashes a monochrome locked
+  pill (`"{number} · {name} · locked"`) only on that locked display.
+  Background workspace changes do not trigger pills.
 - Restore reloadable enable/disable and duration settings, defaulting to enabled
   and 500 ms. Keep the previous appearance without additional styling settings.
 
@@ -55,8 +60,10 @@ the previous labels and deadline; old expiry work must not hide a newer flash.
 Disconnecting a monitor removes its pill. Reconnecting a monitor
 does not trigger a flash; wait for the next explicit workspace request. Unaffected
 displays keep their existing pills and deadlines. A display
-entering an excluded native desktop loses its pill without flashing other
-displays. Disabling the feature dismisses visible pills immediately.
+entering an excluded native desktop or fullscreen Space loses its pill without
+flashing other displays. Disabling `pill_enabled` dismisses visible pills
+immediately; disabling `locked_indicator` suppresses only the refused-switch
+locked pills while keeping normal workspace pills enabled.
 
 Match displays by stable display identity using current geometry. Never silently
 place an unmatched display's pill on the primary monitor. Validate positioning

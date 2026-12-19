@@ -49,10 +49,33 @@ impl StateManager {
                 number: index + 1,
                 name: workspace.name.clone(),
                 focused: focused == Some(display.id),
+                locked: false,
             });
         }
         self.ui.send(BarMessage::Pill {
             cards,
+            duration_ms: self.pill_duration_ms.max(1),
+        });
+    }
+
+    pub(super) fn flash_locked_pill(&self, monitor_id: u32) {
+        if !self.pill_enabled || !self.locked_indicator {
+            return;
+        }
+        let Some(index) = self.displays.visible_on(monitor_id) else {
+            return;
+        };
+        let Some(workspace) = self.workspaces.get(index) else {
+            return;
+        };
+        self.ui.send(BarMessage::Pill {
+            cards: vec![PillCard {
+                display_id: monitor_id,
+                number: index + 1,
+                name: workspace.name.clone(),
+                focused: true,
+                locked: true,
+            }],
             duration_ms: self.pill_duration_ms.max(1),
         });
     }

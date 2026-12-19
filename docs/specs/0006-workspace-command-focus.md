@@ -14,7 +14,10 @@ workspace. A focus change does not move windows or swap visible workspaces.
   displays, including immediately after a workspace switch.
 - A confirmed window focus change also selects the window's output without a
   click, for example after `Cmd+Tab`. The pointer position is irrelevant in
-  this case.
+  this case. This includes fullscreen-parked windows (`ParkReason::Fullscreen`):
+  focusing a fullscreen-parked window via click or `Cmd+Tab` / app activation
+  updates `focused_output` to that display, while hidden/minimized parks remain
+  ignored and switch protection still blocks late notifications.
 - Hovering, finishing a drag, or clicking the Dock or menu bar does not select
   an output by itself. If an action in system UI actually changes window focus,
   that focus change still counts.
@@ -22,11 +25,15 @@ workspace. A focus change does not move windows or swap visible workspaces.
   selection. Late notifications from the previous selection do not. Selecting
   an empty output remains valid even while the OS still focuses an old window
   elsewhere; that unchanged OS focus is not a new focus change.
-- If the selected output is on an unmanaged native desktop, refuse commands
-  that would act there under [ADR-0007](../adr/0007-native-space-gate.md).
-  Never fall back to another display for a workspace-relative command. A
-  workspace shortcut whose target is already visible elsewhere keeps its
-  existing focus-only behavior, subject to the gate.
+- If the selected output is in **Space limbo** (a non-first native desktop or a
+  native fullscreen Space under [ADR-0007](../adr/0007-native-space-gate.md)),
+  refuse commands that would act there. Never fall back or silently redirect a
+  hidden-workspace request from a Space-limbo `focused_output` to another
+  display. A `workspace-N` shortcut whose target is already visible on a
+  managed display still jumps focus there (even from a Space-limbo display),
+  and directional monitor commands (`focus-display-*`,
+  `move-window-to-display-*`) can escape a Space-limbo display or skip over
+  Space-limbo displays on 3+ monitor setups.
 
 ## Limits
 
@@ -35,7 +42,8 @@ result does not prove a desktop click, and the pointer's position at keybind
 time does not prove intent. Observe eligible clicks without intercepting them.
 When neither the click nor the focus change reliably identifies an output,
 retain the last reliable selection. Untracked windows remain untracked, and
-stale focus from a parked or hidden workspace must not reveal it.
+stale focus from a hidden/minimized-parked window or hidden workspace must not
+reveal it.
 
 The [existing focus timing spec](0005-focus-timing.md) documents protection
 against delayed notifications. Preserve that protection without letting it

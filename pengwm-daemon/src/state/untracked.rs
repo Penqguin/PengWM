@@ -31,7 +31,7 @@ impl StateManager {
         if let Some(monitor) = monitor {
             if !self.display_may_act(monitor) {
                 log::debug!(
-                    "reveal_stack: display {} on a non-first native desktop — deferred",
+                    "reveal_stack: display {} in Space limbo — deferred",
                     monitor
                 );
                 return;

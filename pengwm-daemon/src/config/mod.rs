@@ -196,6 +196,8 @@ pub struct Settings {
     pub pill_enabled: bool,
     #[serde(default = "default_pill_duration_ms")]
     pub pill_duration_ms: u64,
+    #[serde(default = "default_true")]
+    pub locked_indicator: bool,
     /// Share of the split the first window takes in the `main-horizontal` /
     /// `main-vertical` presets. Clamped to 0.2–0.8 at use.
     #[serde(default = "default_main_ratio")]
@@ -383,6 +385,7 @@ impl Default for Settings {
             focus_first_on_switch: false,
             pill_enabled: true,
             pill_duration_ms: default_pill_duration_ms(),
+            locked_indicator: true,
             main_ratio: default_main_ratio(),
             prefix: default_prefix(),
             prefix_timeout_ms: default_prefix_timeout_ms(),

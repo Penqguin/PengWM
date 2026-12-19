@@ -9,7 +9,37 @@ use crate::config::Settings;
 use crate::key_dispatch::{KeyDispatcher, PrefixConfig};
 use crate::ui::UiHandle;
 
+use pengwm_core::command::{BarMessage, BarState, PillCard};
+
 pub(super) use crate::adapter_test::Fault;
+
+pub(super) fn attach_bar_channel(sm: &mut StateManager) -> mpsc::Receiver<BarMessage> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    sm.ui = UiHandle::from_channel(tx);
+    rx
+}
+
+pub(super) fn clear_bar_messages(rx: &mpsc::Receiver<BarMessage>) {
+    while rx.try_recv().is_ok() {}
+}
+
+pub(super) fn drain_pill_cards(rx: &mpsc::Receiver<BarMessage>) -> Option<Vec<PillCard>> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|msg| match msg {
+            BarMessage::Pill { cards, .. } => Some(cards),
+            _ => None,
+        })
+        .last()
+}
+
+pub(super) fn drain_bar_state(rx: &mpsc::Receiver<BarMessage>) -> Option<BarState> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|msg| match msg {
+            BarMessage::State(state) => Some(state),
+            _ => None,
+        })
+        .last()
+}
 
 pub(super) fn make_adapter(display_count: u32) -> TestAdapter {
     let mut adapter = TestAdapter::new();

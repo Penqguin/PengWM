@@ -10,12 +10,14 @@ fn sample_bar_state() -> Arc<BarState> {
                 name: "1 · Term".into(),
                 window_count: 2,
                 active: true,
+                locked: false,
                 windows: vec![Arc::from("Ghostty"), Arc::from("Zed")],
             },
             BarWorkspace {
                 name: "2 · Web".into(),
                 window_count: 0,
                 active: false,
+                locked: false,
                 windows: vec![],
             },
         ],
@@ -31,6 +33,7 @@ fn many_workspaces_state(count: usize) -> Arc<BarState> {
             name: format!("{} · WS{}", i + 1, i + 1),
             window_count: 2,
             active: i == 0,
+            locked: false,
             windows: vec![Arc::clone(&safari), Arc::clone(&terminal)],
         })
         .collect();
@@ -263,6 +266,7 @@ fn build_layout_update_banner_and_populated_workspaces_parity() {
                 workspace: Some(WorkspaceRow {
                     label: "1 · Term",
                     active: true,
+                    locked: false,
                     count: Some(2),
                 }),
             },
@@ -291,6 +295,7 @@ fn build_layout_update_banner_and_populated_workspaces_parity() {
                 workspace: Some(WorkspaceRow {
                     label: "2 · Web",
                     active: false,
+                    locked: false,
                     count: None,
                 }),
             },
@@ -708,6 +713,7 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
             name: "1 · Code".into(),
             window_count: 1,
             active: true,
+            locked: false,
             windows: vec![Arc::from("Alacritty")],
         }],
         active_workspace: 0,
@@ -722,6 +728,7 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
         Some(WorkspaceRow {
             label: "1 · Term",
             active: true,
+            locked: false,
             count: Some(2),
         })
     );
@@ -749,6 +756,7 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
         Some(WorkspaceRow {
             label: "1 · Code",
             active: true,
+            locked: false,
             count: Some(1),
         })
     );
@@ -766,4 +774,64 @@ fn open_snapshot_stays_frozen_across_subsequent_publication_and_releases_on_clos
         weak_v1.upgrade().is_none(),
         "frozen v1 snapshot must be freed once dropdown 1 closes"
     );
+}
+
+#[test]
+fn workspace_row_reflects_locked_state_alongside_active_and_count() {
+    let state = Arc::new(BarState {
+        workspaces: vec![
+            BarWorkspace {
+                name: "1 · Term".into(),
+                window_count: 3,
+                active: true,
+                locked: true,
+                windows: vec![Arc::from("Ghostty"), Arc::from("Zed"), Arc::from("Safari")],
+            },
+            BarWorkspace {
+                name: "2 · Empty".into(),
+                window_count: 0,
+                active: true,
+                locked: true,
+                windows: vec![],
+            },
+            BarWorkspace {
+                name: "3 · Web".into(),
+                window_count: 1,
+                active: false,
+                locked: false,
+                windows: vec![Arc::from("Firefox")],
+            },
+        ],
+        active_workspace: 0,
+    });
+    let layout = build_layout(false, Some(state), None, 1000.0);
+
+    assert_eq!(
+        layout.workspace_row(0),
+        Some(WorkspaceRow {
+            label: "1 · Term",
+            active: true,
+            locked: true,
+            count: Some(3),
+        })
+    );
+    assert_eq!(
+        layout.workspace_row(1),
+        Some(WorkspaceRow {
+            label: "2 · Empty",
+            active: true,
+            locked: true,
+            count: None,
+        })
+    );
+    assert_eq!(
+        layout.workspace_row(2),
+        Some(WorkspaceRow {
+            label: "3 · Web",
+            active: false,
+            locked: false,
+            count: Some(1),
+        })
+    );
+    assert_eq!(LOCKED_LABEL, "locked");
 }

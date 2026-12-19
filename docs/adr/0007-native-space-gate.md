@@ -1,7 +1,7 @@
 # ADR-0007: Native-Space gate — manage only each display's first desktop
 
 Date: 2026-11-03
-Status: Accepted
+Status: Accepted (amended 2026-12-16)
 
 ## Context
 
@@ -29,9 +29,12 @@ SkyLight's read-only SPI — the same source yabai and AeroSpace use.
 ### Gate model: display-level action freeze
 
 While a display's current space is a **user desktop other than the first
-user desktop** in that display's ordered space list, the WM performs no
-OS-visible action on that display. The model keeps tracking windows
-(births, notifications, membership bookkeeping) — only the writes are
+user desktop** in that display's ordered space list, or a **native
+fullscreen space** (`type 4`) — together called **Space limbo** — the WM
+performs no OS-visible action on that display and keeps its Desktop-1
+workspace locked on that display (single-monitor and multi-monitor alike).
+The model keeps tracking windows (births, notifications, membership
+bookkeeping, including `ParkReason::Fullscreen`) — only the writes are
 suppressed:
 
 - `apply_layout` computes targets and updates the drag hit-test rects,
@@ -39,8 +42,9 @@ suppressed:
 - `hide_workspace` / `hide_window_in_workspace` queue the hide instead of
   writing it (the deferred-hide queue).
 - `reveal_stack` / `raise_untracked_windows` skip the display.
-- Misplaced, hidden-state and listing-omission judgments skip windows
-  homed to the display (their AX evidence is ambiguous across a Space
+- Misplaced, hidden-state, listing-omission, and fullscreen-exit
+  reconciliation judgments skip windows homed to the display until it
+  returns to Desktop 1 (their AX evidence is ambiguous across a Space
   transition).
 - Commands acting on the display are refused (see below).
 - `focus_window` is never called for it.
@@ -58,10 +62,12 @@ display's own list. Each display is compared independently, so the rule
 works with separate Spaces and degrades naturally in span mode (each
 display's current space is judged against its own list).
 
-Fullscreen (`type 4`) and system (`type 2`) spaces are **exempt**: the
-existing fullscreen parking machinery owns those transitions, and a
-display showing a fullscreen app is not "off in another desktop". A
-display missing from the snapshot is treated as allowed (fail open).
+Native fullscreen (`type 4`) spaces enter **Space limbo** alongside
+non-first user desktops (`type 0`); system (`type 2`, e.g. Mission Control)
+spaces remain **exempt**. Fullscreen parking (`ParkReason::Fullscreen`)
+still tracks model membership, while exit reconciliation defers revealing
+windows homed to a gated display until it returns to Desktop 1. A display
+missing from the snapshot is treated as allowed (fail open).
 
 ### Detector: read-only SkyLight, no SIP changes
 
@@ -101,22 +107,58 @@ The gate is per acting display:
 
 - Commands that act on the focused workspace (`Focus`, `MoveWindow`,
   `Split`, moves to a workspace, `Close`, layout presets, magnify,
-  resize) are refused when that display is gated.
-- `Workspace` gates at the resolved target; `FocusDisplay` and
-  `MoveWindowToDisplay` gate at every display they would act on;
-  `MoveWindowToWorkspace` gates source and destination.
+  resize) are refused when `focused_output` is in Space limbo.
+- `Workspace` (`workspace-N`):
+  - Hidden workspace requested while `focused_output` is in Space limbo →
+    **refused** (never silently redirected to another display).
+  - Workspace already visible on another managed display requested from a
+    Space-limbo display → **allowed** (focus-only jump to that managed display).
+  - Workspace sitting behind a Space-limbo display requested from a managed
+    display → **refused** (stays locked on the Space-limbo display until it
+    returns to Desktop 1).
+  - Hidden workspace requested from a managed display → **allowed**, even
+    if that hidden workspace was last shown on a now-limbo display (reseats
+    onto the acting managed display).
+- `MoveWindowToWorkspace` (`move-window-to-workspace-N`):
+  - Source display must be managed, and any visible destination display must
+    be managed.
+  - Moving into any hidden workspace from a managed display is **allowed**,
+    even if that hidden workspace was last shown on a now-limbo display
+    (reseats onto the source display so the moved window hides immediately).
+- Directional monitor commands (`FocusDisplay`, `MoveWindowToDisplay`):
+  - Escaping from a Space-limbo display to a managed display is **allowed**;
+    targeting a Space-limbo display is **refused**.
+  - On 3+ monitors, directional monitor commands **skip over** Space-limbo
+    displays to land on the next managed display in that direction.
 - Global, model-only commands stay available: `SetGap*`, `ReloadConfig`,
   `RevealAll`, `QueryState`, `Quit`. Their OS writes still
   go through the gated write paths, so `RevealAll` reveals windows on
   allowed displays and defers the rest.
 - Refused commands still ack the caller.
 
+### Focus tracking and locked indicator
+
+- Focusing a fullscreen-parked window (via click or `Cmd+Tab` / app
+  activation) updates `focused_output` to that display, while hidden/minimized
+  parks remain ignored and switch protection still blocks late notifications.
+- Top-level hot-reloadable setting `locked_indicator` (bool, default
+  `true`) controls optional UI feedback for Space-limbo displays (both
+  `type 4` fullscreen and Desktop 2+ `type 0`), respecting `pill_enabled` and
+  `[menubar] enabled` as master switches:
+  - **Workspace pill:** flashes a monochrome locked pill
+    (`"{number} · {name} · locked"`) on the locked display *only* when a
+    `workspace-N` request is refused because of that locked display. Unrelated
+    workspace switches on other managed displays stay quiet on locked
+    displays, and non-workspace refused commands stay silent.
+  - **Menubar dropdown:** shows a muted monochrome `locked` indicator on
+    workspace rows currently locked on a Space-limbo display.
+
 ### Startup and scope
 
 The gate is armed in `StateManager::new` **before** the initial
 hide/layout pass, so starting the daemon while a display shows Desktop 2
-does not tile or hide anything there. The feature is always on — no
-config key in v1.
+does not tile or hide anything there. The gate itself is always on (no
+config key to disable gating); `locked_indicator` only controls UI feedback.
 
 ## Rejected alternatives
 
@@ -147,8 +189,45 @@ config key in v1.
   macOS that removes it degrades to the old "manage everything"
   behavior with one warning, not a crash.
 - `docs/architecture.md` (Native-Space gate), `CONTEXT.md` (glossary),
-  `docs/getting-started.md` and `docs/troubleshooting.md` describe the
-  behavior.
+  `docs/configuration.md` (`locked_indicator`, Native Spaces, Fullscreen),
+  `docs/specs/0002-workspace-pill.md`,
+  `docs/specs/0006-workspace-command-focus.md`, `docs/getting-started.md`,
+  and `docs/troubleshooting.md` describe the behavior.
+
+## Amendment (2026-12-16)
+
+- **Native fullscreen Spaces (`type 4`) enter Space limbo:** Previously
+  exempt, `type 4` fullscreen Spaces now gate the display identically to
+  non-first user desktops (`type 0`) on single-monitor and multi-monitor
+  setups alike. System Spaces (`type 2`) remain exempt. The Desktop-1
+  workspace stays locked on the limbo display, OS writes and acting commands
+  are frozen/refused, `ParkReason::Fullscreen` continues tracking membership,
+  and fullscreen exit reconciliation skips windows homed to a gated display
+  until it returns to Desktop 1.
+- **Global-pool hidden-workspace gating:** From a managed display, pulling
+  or moving into any hidden workspace is allowed even if that workspace was
+  last shown on a now-limbo display (reseats onto the acting/source managed
+  display). Requesting a hidden workspace from a Space-limbo
+  `focused_output` is refused (never silently redirected), while jumping to a
+  workspace visible on another managed display is allowed. Workspaces locked
+  behind a Space-limbo display remain unreachable from other displays until
+  that display returns to Desktop 1.
+- **3+ monitor directional skipping:** `focus-display-*` and
+  `move-window-to-display-*` allow escaping a Space-limbo display to a
+  managed display, refuse targeting a Space-limbo display, and skip over
+  intermediate Space-limbo displays to land on the next managed display in
+  the requested direction.
+- **`Cmd+Tab` fullscreen output tracking:** Focusing a fullscreen-parked
+  window via click or `Cmd+Tab` / app activation updates `focused_output` to
+  that display while hidden/minimized parks remain ignored and switch
+  protection still blocks late notifications.
+- **Locked indicator feedback (`locked_indicator = true`):** Added a
+  top-level hot-reloadable setting (default `true`, respecting
+  `pill_enabled` and `[menubar] enabled`) that flashes a monochrome
+  `"{number} · {name} · locked"` pill only on a locked display when a
+  `workspace-N` request is refused because of it, and marks locked
+  workspace rows with a muted monochrome `locked` indicator in the menubar
+  dropdown.
 
 Refs: `macos/spaces.rs`, `state/space_gate.rs`, `state/tests/space_gate.rs`,
 `native_space_snapshot_matches_active_displays` integration test.

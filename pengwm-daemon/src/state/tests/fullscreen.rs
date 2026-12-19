@@ -473,3 +473,39 @@ fn park_reasons_coexist_side_by_side() {
     assert!(sm.store.is_hidden(200));
     assert!(sm.store.is_parked(100) && sm.store.is_parked(200));
 }
+
+#[test]
+fn reconcile_fullscreen_skips_limbo_display_and_unparks_on_return_to_desktop_1() {
+    let (mut sm, handle) = setup_with_handle(1);
+    seed_tiles(&mut sm);
+    handle.inject_fullscreen_window(100);
+    sm.on_window_focused(100);
+    assert!(sm.store.is_fullscreen_parked(100));
+
+    // Display 1 enters Space limbo (e.g., fullscreen Space or Desktop 2).
+    handle.set_first_desktop(1, false);
+    sm.refresh_space_gate_for_test();
+    assert!(!sm.display_may_act(1));
+
+    // Even if AX reports non-fullscreen transiently while away, reconcile must
+    // skip windows homed to a gated display.
+    handle.clear_fullscreen_window(100);
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+    assert!(
+        sm.store.is_fullscreen_parked(100),
+        "fullscreen-parked window must stay parked while its display is in Space limbo"
+    );
+    assert!(sm.workspaces[0].find_window(100).is_none());
+
+    // Returning to Desktop 1 clears the gate and the next reconcile unparks 100.
+    handle.set_first_desktop(1, true);
+    sm.refresh_space_gate_for_test();
+    sm.store.force_reconcile_for_test();
+    sm.on_tick();
+    assert!(
+        !sm.store.is_parked(100),
+        "returning to Desktop 1 must unpark 100 on the next reconcile"
+    );
+    assert!(sm.workspaces[0].find_window(100).is_some());
+}

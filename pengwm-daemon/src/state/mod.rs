@@ -90,6 +90,7 @@ pub struct StateManager {
     menubar_enabled: bool,
     pill_enabled: bool,
     pill_duration_ms: u64,
+    locked_indicator: bool,
     /// Last time `on_tick` swept `poll_windows_for_pid` for windows whose
     /// `WindowCreated` notification was missed (Firefox tear-offs / incognito:
     /// no AX notification, or a transient non-manageable subrole at creation).
@@ -215,6 +216,7 @@ impl StateManager {
             menubar_enabled,
             pill_enabled,
             pill_duration_ms: settings.pill_duration_ms,
+            locked_indicator: settings.locked_indicator,
             // Force an immediate background sweep on the first tick: login-time
             // Firefox is often still transient (not manageable / not resizable)
             // during the bootstrap poll, and apps launching concurrently may
@@ -350,6 +352,7 @@ impl StateManager {
         self.float_level_overlays = updated_settings.windows.float_level_overlays;
         self.new_window_placement = updated_settings.windows.new_window_placement;
         self.focus_first_on_switch = updated_settings.focus_first_on_switch;
+        self.locked_indicator = updated_settings.locked_indicator;
         self.displays
             .set_entries(if updated_settings.workspaces.is_empty() {
                 crate::config::default_workspaces()
@@ -400,7 +403,7 @@ impl StateManager {
         }
         if !self.workspace_may_act(workspace_idx) {
             log::debug!(
-                "hide_windows_for_workspace idx={} deferred — display {} on a non-first native desktop",
+                "hide_windows_for_workspace idx={} deferred — display {} in Space limbo",
                 workspace_idx,
                 self.workspaces[workspace_idx].monitor_id
             );
@@ -541,7 +544,7 @@ impl StateManager {
         let monitor = self.workspaces[workspace_idx].monitor_id;
         if !self.display_may_act(monitor) {
             log::debug!(
-                "apply_layout ws={} mon={} deferred — display on a non-first native desktop",
+                "apply_layout ws={} mon={} deferred — display in Space limbo",
                 workspace_idx,
                 monitor
             );
@@ -595,7 +598,10 @@ impl StateManager {
             .iter()
             .enumerate()
             .map(|(i, ws)| {
-                let is_active = self.displays.is_visible(i, &self.workspaces);
+                let visible_mon = self.displays.visible_monitor_of(i);
+                let is_active = visible_mon.is_some();
+                let locked = self.locked_indicator
+                    && visible_mon.is_some_and(|mon| !self.display_may_act(mon));
                 let windows = ws
                     .owned_iter()
                     .filter_map(|wid| self.store.pid_for(wid))
@@ -616,6 +622,7 @@ impl StateManager {
                     name: ws.name.clone(),
                     window_count: ws.owned_count(),
                     active: is_active,
+                    locked,
                     windows,
                 }
             })

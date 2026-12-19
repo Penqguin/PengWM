@@ -9,6 +9,7 @@ mod hud_tests {
             number: id as usize,
             name: format!("Workspace {id}"),
             focused: id == 1,
+            locked: false,
         }
     }
 
@@ -60,6 +61,45 @@ mod hud_tests {
         };
         assert!(expired.visible_cards(now).is_none());
     }
+
+    #[test]
+    fn locked_pill_card_formats_label_and_triggers_slot_diff() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(500);
+        let unlocked = PillCard {
+            locked: false,
+            ..card(1)
+        };
+        let locked = PillCard {
+            locked: true,
+            ..card(1)
+        };
+
+        assert_eq!(unlocked.label(), "1 · Workspace 1");
+        assert_eq!(locked.label(), "1 · Workspace 1 · locked");
+        assert_ne!(unlocked, locked);
+
+        let mut slot = HudSlot::Show {
+            cards: vec![unlocked.clone()],
+            expires: deadline,
+        };
+        let applied = Some(slot.visible_cards(now).unwrap().to_vec());
+
+        // Switching the same display from unlocked to locked changes equality so
+        // DrainState detects the diff and replaces the rendered card.
+        slot = HudSlot::Show {
+            cards: vec![locked.clone()],
+            expires: deadline + Duration::from_millis(200),
+        };
+        let updated = slot.visible_cards(now).unwrap();
+        assert_ne!(applied.as_deref(), Some(updated));
+        assert_eq!(updated, std::slice::from_ref(&locked));
+        assert!(updated[0].locked);
+
+        // Retaining displays keeps locked cards intact on active displays.
+        slot.retain_displays(&[1]);
+        assert_eq!(slot.visible_cards(now).unwrap(), &[locked]);
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +115,7 @@ mod reconnect_tests {
                 number: 1,
                 name: "one".into(),
                 focused: true,
+                locked: false,
             }],
             expires: now + std::time::Duration::from_millis(500),
         };

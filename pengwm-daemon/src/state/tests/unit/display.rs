@@ -333,11 +333,11 @@ fn direction_target_resolves_visible_or_first() {
     // Two workspaces, two outputs: mon 1 shows 0, mon 2 shows 1.
     // From 0 rightward → visible workspace on monitor 2 (idx 1).
     assert_eq!(
-        ds.direction_target(&wss, 0, Direction::Right, &test_displays_two()),
+        ds.direction_target(&wss, 0, Direction::Right, &test_displays_two(), |_| true),
         Some(1)
     );
     assert!(ds
-        .direction_target(&wss, 0, Direction::Left, &test_displays_two())
+        .direction_target(&wss, 0, Direction::Left, &test_displays_two(), |_| true)
         .is_none());
 }
 
@@ -366,10 +366,84 @@ fn direction_uses_height_for_source_center() {
     use pengwm_core::tree::Direction;
     // True center (960, 540): display 2 is rightward, not up.
     assert!(ds
-        .direction_target(&wss, 0, Direction::Up, &lopsided)
+        .direction_target(&wss, 0, Direction::Up, &lopsided, |_| true)
         .is_none());
     assert_eq!(
-        ds.direction_target(&wss, 0, Direction::Right, &lopsided),
+        ds.direction_target(&wss, 0, Direction::Right, &lopsided, |_| true),
         Some(1)
+    );
+}
+
+#[test]
+fn direction_target_skips_disallowed_displays_and_allows_escape() {
+    let entries = vec![
+        WorkspaceEntry {
+            name: "a".into(),
+            apps: vec![],
+            monitor: None,
+            autostart: vec![],
+        },
+        WorkspaceEntry {
+            name: "b".into(),
+            apps: vec![],
+            monitor: None,
+            autostart: vec![],
+        },
+        WorkspaceEntry {
+            name: "c".into(),
+            apps: vec![],
+            monitor: None,
+            autostart: vec![],
+        },
+    ];
+    let three_displays = vec![
+        DisplayInfo {
+            id: 1,
+            origin: (0, 0),
+            size: (1920, 1080),
+        },
+        DisplayInfo {
+            id: 2,
+            origin: (1920, 0),
+            size: (1920, 1080),
+        },
+        DisplayInfo {
+            id: 3,
+            origin: (3840, 0),
+            size: (1920, 1080),
+        },
+    ];
+    let mut ds3 = DisplaySet::new(entries.clone());
+    let mut wss3 = Vec::new();
+    ds3.init_workspaces(&mut wss3, &three_displays, 1);
+
+    use pengwm_core::tree::Direction;
+    // Display 2 (middle) is disallowed: 1 -> Right skips 2 and lands on 3,
+    // 3 -> Left skips 2 and lands on 1, and 2 -> Left escapes to 1.
+    let allow = |mon: u32| mon != 2;
+    assert_eq!(
+        ds3.direction_target(&wss3, 0, Direction::Right, &three_displays, allow),
+        Some(2)
+    );
+    assert_eq!(
+        ds3.direction_target(&wss3, 2, Direction::Left, &three_displays, allow),
+        Some(0)
+    );
+    assert_eq!(
+        ds3.direction_target(&wss3, 1, Direction::Left, &three_displays, allow),
+        Some(0)
+    );
+
+    // On 2 monitors with display 2 disallowed, 1 -> Right returns None, while 2 -> Left escapes.
+    let mut ds2 = DisplaySet::new(entries_two());
+    let mut wss2 = Vec::new();
+    ds2.init_workspaces(&mut wss2, &test_displays_two(), 1);
+    assert_eq!(
+        ds2.direction_target(&wss2, 0, Direction::Right, &test_displays_two(), allow),
+        None
+    );
+    assert_eq!(
+        ds2.direction_target(&wss2, 1, Direction::Left, &test_displays_two(), allow),
+        Some(0)
     );
 }

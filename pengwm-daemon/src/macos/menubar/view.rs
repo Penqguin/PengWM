@@ -21,6 +21,7 @@ use crate::macos::{menubar_layout as layout, overlay};
 
 const COUNT_RESERVED_WIDTH: f64 = 28.0;
 const CHECKMARK_RESERVED_WIDTH: f64 = 14.0;
+const LOCKED_RESERVED_WIDTH: f64 = 44.0;
 const INLINE_SLOT_GAP: f64 = 4.0;
 const SUBITEM_INDENT: f64 = 12.0;
 const SEPARATOR_EXTRA_INSET: f64 = 6.0;
@@ -148,6 +149,21 @@ unsafe fn draw_single_line(
     );
 }
 
+/// Draws one right-aligned inline slot and advances `right_cursor` leftward past it.
+unsafe fn draw_right_slot(
+    text: &str,
+    reserved_width: f64,
+    right_cursor: &mut f64,
+    row_y: f64,
+    row_height: f64,
+    attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+) {
+    let slot_x = (*right_cursor - reserved_width).max(layout::ITEM_PADDING_X);
+    let slot_w = (*right_cursor - slot_x).max(0.0);
+    draw_single_line(text, slot_x, slot_w, row_y, row_height, attrs);
+    *right_cursor = (slot_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
+}
+
 impl DropdownArtwork {
     // SAFETY: requires a current flipped AppKit graphics context.
     unsafe fn draw_rows(&self, top: f64, height: f64) {
@@ -185,27 +201,36 @@ impl DropdownArtwork {
                     };
                     let mut right_cursor = text_right;
                     if let Some(n) = ws.count {
-                        let count_x =
-                            (right_cursor - COUNT_RESERVED_WIDTH).max(layout::ITEM_PADDING_X);
-                        let count_w = (right_cursor - count_x).max(0.0);
                         let mut count_buf = [0u8; 20];
                         let count_str = layout::format_count(n, &mut count_buf);
-                        draw_single_line(count_str, count_x, count_w, y, row.height, &styles.count);
-                        right_cursor = (count_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
+                        draw_right_slot(
+                            count_str,
+                            COUNT_RESERVED_WIDTH,
+                            &mut right_cursor,
+                            y,
+                            row.height,
+                            &styles.count,
+                        );
                     }
                     if ws.active {
-                        let check_x =
-                            (right_cursor - CHECKMARK_RESERVED_WIDTH).max(layout::ITEM_PADDING_X);
-                        let check_w = (right_cursor - check_x).max(0.0);
-                        draw_single_line(
+                        draw_right_slot(
                             "\u{2713}",
-                            check_x,
-                            check_w,
+                            CHECKMARK_RESERVED_WIDTH,
+                            &mut right_cursor,
                             y,
                             row.height,
                             &styles.checkmark,
                         );
-                        right_cursor = (check_x - INLINE_SLOT_GAP).max(layout::ITEM_PADDING_X);
+                    }
+                    if ws.locked {
+                        draw_right_slot(
+                            layout::LOCKED_LABEL,
+                            LOCKED_RESERVED_WIDTH,
+                            &mut right_cursor,
+                            y,
+                            row.height,
+                            &styles.count,
+                        );
                     }
                     let label_w = (right_cursor - layout::ITEM_PADDING_X).max(0.0);
                     draw_single_line(

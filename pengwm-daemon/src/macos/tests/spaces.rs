@@ -24,8 +24,8 @@ fn later_user_desktop_is_gated() {
 }
 
 #[test]
-fn fullscreen_space_is_exempt() {
-    assert!(state(4, 12, Some(10)).on_first_desktop());
+fn fullscreen_space_is_gated() {
+    assert!(!state(SPACE_TYPE_FULLSCREEN, 12, Some(10)).on_first_desktop());
 }
 
 #[test]

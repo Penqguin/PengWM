@@ -151,6 +151,9 @@ impl StateManager {
             return;
         }
         for window_id in self.store.fullscreen_parked() {
+            if !self.window_may_act(window_id) {
+                continue;
+            }
             if !self.os.window_is_fullscreen(window_id) {
                 self.on_fullscreen_exit(window_id);
             }

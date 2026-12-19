@@ -806,3 +806,101 @@ fn command_during_pending_transition_repairs_bounce_poisoned_focus() {
         "bounce-repaired MoveWindow must move 200, not stale 100"
     );
 }
+
+#[test]
+fn cmd_tab_app_activation_on_fullscreen_parked_updates_focused_output_with_switch_guard() {
+    let (mut sm, handle) = setup_with_handle(2);
+    sm.on_window_created(100, 42);
+    handle.inject_window(77, 200);
+    sm.workspaces[1].add_window(200, None);
+    sm.store.register(200, 77);
+    handle.inject_fullscreen_window(200);
+    assert!(sm.try_park_fullscreen(200));
+    assert!(sm.store.is_fullscreen_parked(200));
+
+    // Also keep a tiled sibling on display 2's Desktop-1 workspace so
+    // `workspaces[1].focused_window_id()` differs from fullscreen-parked 200.
+    handle.inject_window(42, 250);
+    sm.workspaces[1].add_window(250, None);
+    sm.workspaces[1].focus_window(250);
+    sm.store.register(250, 42);
+
+    // Also keep a hidden-parked window on display 2 to prove hidden parks remain ignored.
+    handle.inject_window(88, 300);
+    sm.workspaces[1].add_window(300, None);
+    sm.store.register(300, 88);
+    sm.on_window_hidden(300);
+    assert!(sm.store.is_hidden(300));
+
+    sm.on_window_focused(100);
+    assert_eq!(sm.displays.focused_output(), Some(1));
+
+    // Cmd+Tab to pid 77 whose focused window 200 is fullscreen-parked on display 2.
+    handle.inject_rect(200, Rect::new(1920.0, 0.0, 1920.0, 1080.0));
+    handle.set_frontmost(Some(77));
+    handle.set_focused_window(77, Some(200));
+    let t0 = Instant::now();
+    sm.on_app_activated_at(77, t0);
+    assert_eq!(
+        sm.displays.focused_output(),
+        Some(2),
+        "Cmd+Tab onto fullscreen-parked window must update focused_output to its display"
+    );
+
+    // Jump away to workspace 1 (on display 1) — arms 150 ms switch protection.
+    handle.set_first_desktop(2, false);
+    sm.on_command_at(Command::Workspace { id: 1 }, None, t0);
+    assert_eq!(sm.displays.focused_output(), Some(1));
+
+    // Late activation, focus, and command-time OS reconciliation from 200 within
+    // 150 ms must all be suppressed (never snapping back to display 2).
+    sm.on_app_activated_at(77, t0 + Duration::from_millis(50));
+    sm.on_window_focused_event_at(200, t0 + Duration::from_millis(80));
+    sm.reconcile_os_focus_for_command(t0 + Duration::from_millis(100));
+    assert_eq!(
+        sm.displays.focused_output(),
+        Some(1),
+        "switch protection must block late activation/focus/reconcile from fullscreen-parked window 200"
+    );
+
+    // After 150 ms switch protection expires, Cmd+Tab again tracks display 2 even via parked_idx fallback.
+    handle.unlist_window(77, 200);
+    handle.inject_window(77, 200); // window_rect is None -> falls back to parked_idx (ws 1 -> mon 2)
+    handle.set_focused_window(77, Some(200));
+    sm.on_app_activated_at(77, t0 + Duration::from_millis(200));
+    assert_eq!(
+        sm.displays.focused_output(),
+        Some(2),
+        "parked_idx fallback must resolve display 2 after switch protection expires"
+    );
+
+    // Direct window-focused event and command-time reconciliation also track display 2 once expired.
+    sm.on_command_at(
+        Command::Workspace { id: 1 },
+        None,
+        t0 + Duration::from_millis(250),
+    );
+    assert_eq!(sm.displays.focused_output(), Some(1));
+    sm.on_window_focused_event_at(200, t0 + Duration::from_millis(450));
+    assert_eq!(
+        sm.displays.focused_output(),
+        Some(2),
+        "window focus event on fullscreen-parked window must update focused_output after switch protection"
+    );
+
+    // Hidden-parked window activation stays ignored and leaves focused_output untouched.
+    sm.on_command_at(
+        Command::Workspace { id: 1 },
+        None,
+        t0 + Duration::from_millis(500),
+    );
+    assert_eq!(sm.displays.focused_output(), Some(1));
+    handle.set_frontmost(Some(88));
+    handle.set_focused_window(88, Some(300));
+    sm.on_app_activated_at(88, t0 + Duration::from_millis(700));
+    assert_eq!(
+        sm.displays.focused_output(),
+        Some(1),
+        "hidden-parked windows must remain ignored on app activation"
+    );
+}

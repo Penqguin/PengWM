@@ -8,7 +8,8 @@
 - Turn on **Displays have separate Spaces** in **System Settings → Desktop &
   Dock**. If macOS asks you to log out and back in, do that before testing.
 - Start on the first macOS desktop on your display. PengWM tiles windows
-  there and handles fullscreen windows separately. See [Native Spaces](configuration.md#native-spaces).
+  there and pauses management while a display is on another desktop or in
+  native fullscreen (Space limbo). See [Native Spaces](configuration.md#native-spaces).
 
 ## Install and grant access
 
