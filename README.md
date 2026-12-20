@@ -1,4 +1,4 @@
-# PengWM 🐧
+<h1><img src="docs/images/pengwm-logo.png" alt="PengWM" width="357" height="117"></h1>
 
 PengWM is a tiling window manager for macOS. It arranges windows as you open
 them and lets you move between tiles, workspaces, and displays with the
